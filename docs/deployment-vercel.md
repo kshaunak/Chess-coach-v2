@@ -44,10 +44,12 @@ Verified by reading the repo copy at `~/workspace/chesscoach-review`:
   `gemini-helium` → `gemini-4-hydrogen` → `gemini-flash-latest` →
   `gemini-flash-lite-latest` → `gemini-3.5-flash-lite`; only the first
   2 chain positions are tried per action at the default cap.
-- `api/auth.ts`: verifies tokens via Google's `tokeninfo` endpoint (5 s
-  timeout), checks `aud`/`iss`/`exp`/`sub` against the Firebase project
-  id from env `FIREBASE_PROJECT_ID`, falling back to reading
-  `firebase-applet-config.json` from disk at runtime.
+- `api/auth.ts`: verifies tokens LOCALLY — RS256 signature against
+  Google's public JWKS for Firebase, then checks `aud`/`iss`/`exp`/`sub`
+  against the Firebase project id from env `FIREBASE_PROJECT_ID`,
+  falling back to reading `firebase-applet-config.json` from disk at
+  runtime. (Was Google's `tokeninfo` endpoint; it rejected every
+  Firebase ID token with HTTP 400, so it was replaced — see §8.)
 - `src/firebase.ts`: imports `firebase-applet-config.json` directly — the
   Firebase **client** config is bundled into the browser JS at build time.
   That is the normal Firebase web pattern: the `apiKey` in that file is a
@@ -272,7 +274,7 @@ Run in this order; every step must pass before calling a deploy done.
 ## 8. Known limitations accepted for this deploy (not blockers)
 
 - **Timeout math is tight:** worst case is 2 attempts × 30 s Gemini
-  timeout = 60 s, **plus** up to 5 s token verification via `tokeninfo`
+  timeout = 60 s, **plus** up to 5 s token verification (JWKS fetch)
   ≈ **65 s**, against `maxDuration: 60`. A slow second attempt can
   therefore hit the function timeout (504) even when Gemini itself would
   have answered. The browser client aborts at 35 s anyway, so most users
@@ -283,10 +285,12 @@ Run in this order; every step must pass before calling a deploy done.
   restarts and are not shared across serverless instances — on Vercel they
   are a cost tripwire, not enforcement. Platform-level controls (Vercel
   Firewall / rate limiting) are the hard enforcement path if abuse appears.
-- **Token verification is via Google's `tokeninfo` endpoint**, not the
-  Firebase Admin SDK — it cannot check revocation and costs a Google
-  round-trip on every cache miss (5 s timeout, fail-closed to 503). The
-  Admin SDK migration is a later hardening step, not a deploy blocker.
+- **Token verification is local JWKS verification**, not the Firebase
+  Admin SDK — it cannot check revocation and costs a Google JWKS fetch
+  on cache miss (5 s timeout, fail-closed to 503). It replaced Google's
+  `tokeninfo` endpoint, which rejected every Firebase ID token with
+  HTTP 400. The Admin SDK migration is a later hardening step, not a
+  deploy blocker.
 - **No Firebase Admin / Firestore-backed caps** yet — see above.
 - **Function bundle includes browser code** (`coachExplanation.ts` →
   `engineWorker.ts`/`geminiQueue.ts`/`db.ts`) — safe at import time (§0),

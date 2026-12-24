@@ -5,8 +5,10 @@
  * WHAT IS VERIFIED (default mode)
  * --------------------------------
  * The client must send `Authorization: Bearer <Firebase ID token>`. The
- * token is verified by asking Google's tokeninfo endpoint to validate it,
- * and this code then checks the claims itself:
+ * token's RS256 signature is verified LOCALLY against Google's public
+ * keys for Firebase (`securetoken@system.gserviceaccount.com` JWKS —
+ * the method Firebase's own docs recommend when the Admin SDK is not
+ * used), and this code then checks the claims itself:
  *   - `aud` === the Firebase project id (env `FIREBASE_PROJECT_ID`, or the
  *     `projectId` in `firebase-applet-config.json`)
  *   - `iss` === `https://securetoken.google.com/<projectId>`
@@ -16,15 +18,24 @@
  * itself is never stored or logged) until expiry or 5 minutes, whichever
  * is sooner.
  *
+ * WHY NOT tokeninfo: the previous implementation asked Google's
+ * `oauth2.googleapis.com/tokeninfo` endpoint to validate the token.
+ * That endpoint is for Google OAuth ID tokens, not Firebase ID tokens,
+ * and in production it rejected every Firebase ID token with HTTP 400
+ * (log: "[auth] tokeninfo rejected token { status: 400 }", ~2K times),
+ * so every authenticated endpoint returned 401 for signed-in users.
+ * Local JWKS verification needs no new credential and no service
+ * account: the public keys are public, and Node's built-in `crypto`
+ * verifies the signature.
+ *
  * WHAT IS *NOT* VERIFIED — READ BEFORE SHIPPING
  * ----------------------------------------------
- * - This is NOT the Firebase Admin SDK. Tokeninfo does not check whether
- *   the token was revoked (e.g. after password change / disable user), and
- *   it depends on a Google endpoint on every cache miss. For production,
- *   replace `verifyViaTokenInfo()` with `firebase-admin`
- *   `getAuth().verifyIdToken(token)` (with `checkRevoked: true` where it
- *   matters). That is the supported, offline-capable path and also removes
- *   the per-request Google round-trip.
+ * - This is NOT the Firebase Admin SDK. Local JWKS verification does
+ *   not check whether the token was revoked (e.g. after password change
+ *   / disable user). For production, replace `verifyLocally()` with
+ *   `firebase-admin` `getAuth().verifyIdToken(token)` (with
+ *   `checkRevoked: true` where it matters). That is the supported,
+ *   offline-capable path.
  * - Format-only checks (3 JWT segments, decodable JSON, unexpired) prove
  *   NOTHING about who signed the token. Anyone can mint a well-formed JWT.
  *   The dev bypasses below must never be enabled in production.
@@ -42,7 +53,7 @@
  * Tokens are never logged. Only the uid (from a verified token) is exposed
  * to handlers, for per-user rate limiting.
  */
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey, createVerify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -72,10 +83,15 @@ export class AuthError extends Error {
   }
 }
 
-const TOKENINFO_URL = 'https://oauth2.googleapis.com/tokeninfo';
+// Google's public keys for Firebase ID tokens (JWKS). Fetched on demand
+// and cached; refetched when a token's `kid` is not in the cache (keys
+// rotate). Public data — no credential is involved.
+const JWKS_URL =
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+const JWKS_CACHE_TTL_MS = 60 * 60 * 1000;
+const JWKS_TIMEOUT_MS = 5000;
 const VERIFIED_CACHE_TTL_MS = 5 * 60 * 1000;
 const VERIFIED_CACHE_MAX_ENTRIES = 1000;
-const TOKENINFO_TIMEOUT_MS = 5000;
 
 let devBypassWarned = false;
 
@@ -130,6 +146,10 @@ function decodeJsonSegment(segment: string): Record<string, unknown> | null {
 interface DecodedToken {
   header: Record<string, unknown>;
   payload: Record<string, unknown>;
+  /** `header.payload` — the exact bytes the RS256 signature covers. */
+  signingInput: string;
+  /** Raw base64url signature segment. */
+  signature: string;
 }
 
 /** Format checks only. A token passing these is NOT proven authentic. */
@@ -139,7 +159,7 @@ function decodeTokenFormat(token: string): DecodedToken | null {
   const header = decodeJsonSegment(parts[0]);
   const payload = decodeJsonSegment(parts[1]);
   if (!header || !payload) return null;
-  return { header, payload };
+  return { header, payload, signingInput: `${parts[0]}.${parts[1]}`, signature: parts[2] };
 }
 
 function checkCommonClaims(
@@ -161,7 +181,7 @@ function checkCommonClaims(
 }
 
 /**
- * Non-sensitive reason why the tokeninfo claims failed checkCommonClaims,
+ * Non-sensitive reason why the token's claims failed checkCommonClaims,
  * for Vercel function logs only. Never includes the token; the `aud` value
  * is a Firebase project id (public, in the committed client config) and
  * the uid is not logged here either — only which check failed.
@@ -182,6 +202,82 @@ function describeClaimFailure(
   if (typeof payload.iat === 'number' && (payload.iat as number) * 1000 > Date.now() + 60_000)
     return 'iat in the future';
   return 'unknown claim failure';
+}
+
+interface JwkKey {
+  kid?: unknown;
+  kty?: unknown;
+  n?: unknown;
+  e?: unknown;
+}
+
+let jwksCache: { keys: JwkKey[]; fetchedAtMs: number } | null = null;
+
+async function fetchJwks(forceRefresh: boolean): Promise<JwkKey[]> {
+  if (!forceRefresh && jwksCache && Date.now() - jwksCache.fetchedAtMs < JWKS_CACHE_TTL_MS) {
+    return jwksCache.keys;
+  }
+  let response: Response;
+  try {
+    response = await fetch(JWKS_URL, { signal: AbortSignal.timeout(JWKS_TIMEOUT_MS) });
+  } catch {
+    throw new AuthError('Could not verify your sign-in right now. Please try again.', 503);
+  }
+  if (!response.ok) {
+    console.warn('[auth] JWKS fetch failed', { status: response.status });
+    throw new AuthError('Could not verify your sign-in right now. Please try again.', 503);
+  }
+  const body = (await response.json().catch(() => null)) as { keys?: unknown } | null;
+  const keys = Array.isArray(body?.keys) ? (body.keys as JwkKey[]) : [];
+  if (keys.length === 0) {
+    console.warn('[auth] JWKS fetch returned no keys');
+    throw new AuthError('Could not verify your sign-in right now. Please try again.', 503);
+  }
+  jwksCache = { keys, fetchedAtMs: Date.now() };
+  return keys;
+}
+
+/**
+ * Verify the token's RS256 signature against Google's public JWKS keys,
+ * using only Node's built-in `crypto` — no new dependency, no credential.
+ * Returns true when a key matching the token's `kid` verifies the
+ * signature; false when the kid is unknown or the signature does not
+ * match. Throws AuthError(503) only when the JWKS itself cannot be
+ * fetched (fail closed).
+ */
+async function verifySignature(decoded: DecodedToken): Promise<boolean> {
+  const kid = decoded.header.kid;
+  if (typeof kid !== 'string' || !kid) return false;
+  let keys = await fetchJwks(false);
+  let key = keys.find((k) => k.kid === kid);
+  if (!key) {
+    // Keys rotate: refetch once before concluding the kid is unknown.
+    keys = await fetchJwks(true);
+    key = keys.find((k) => k.kid === kid);
+    if (!key) {
+      console.warn('[auth] token kid not in JWKS');
+      return false;
+    }
+  }
+  if (key.kty !== 'RSA' || typeof key.n !== 'string' || typeof key.e !== 'string') {
+    console.warn('[auth] JWKS key for kid is not an RSA key');
+    return false;
+  }
+  let publicKey: ReturnType<typeof createPublicKey>;
+  try {
+    publicKey = createPublicKey({ key: { kty: 'RSA', n: key.n, e: key.e }, format: 'jwk' });
+  } catch {
+    console.warn('[auth] could not build public key from JWKS');
+    return false;
+  }
+  try {
+    const signature = Buffer.from(decoded.signature, 'base64url');
+    return createVerify('RSA-SHA256')
+      .update(decoded.signingInput, 'utf8')
+      .verify(publicKey, signature);
+  } catch {
+    return false;
+  }
 }
 
 // Cache of verified tokens, keyed by SHA-256(token). Never stores the token.
@@ -213,46 +309,29 @@ function cachePut(token: string, uid: string, expiresAtMs: number): void {
 }
 
 /**
- * Verify a Firebase ID token via Google's tokeninfo endpoint, then check
- * aud/iss/exp/sub locally. Throws AuthError(401) for invalid tokens and
- * AuthError(503) when Google cannot be reached (fail closed).
+ * Verify a Firebase ID token locally: RS256 signature against Google's
+ * public JWKS, then the aud/iss/exp/sub claims. Throws AuthError(401)
+ * for invalid tokens and AuthError(503) when the JWKS cannot be fetched
+ * (fail closed). Never logs the token.
  */
-async function verifyViaTokenInfo(token: string, projectId: string): Promise<string> {
+async function verifyLocally(token: string, projectId: string): Promise<string> {
   const cached = cacheGet(token);
   if (cached) return cached;
 
-  let response: Response;
-  try {
-    response = await fetch(
-      `${TOKENINFO_URL}?id_token=${encodeURIComponent(token)}`,
-      { signal: AbortSignal.timeout(TOKENINFO_TIMEOUT_MS) },
-    );
-  } catch {
-    throw new AuthError(
-      'Could not verify your sign-in right now. Please try again.',
-      503,
-    );
+  // decodeTokenFormat already ran in verifyFirebaseIdToken, but re-decode
+  // here so this function is self-contained and safe to call directly.
+  const decoded = decodeTokenFormat(token);
+  if (!decoded) {
+    throw new AuthError('Invalid sign-in token format. Please sign in again.', 401);
   }
-  if (!response.ok) {
-    // Google says the token is invalid/expired (usually 400). Never surface
-    // Google's body: it can echo token details. Log only the status so the
-    // next log read can tell a tokeninfo rejection apart from a local
-    // claims-check failure below.
-    console.warn('[auth] tokeninfo rejected token', { status: response.status });
+  if (!(await verifySignature(decoded))) {
+    console.warn('[auth] token signature verification failed');
     throw new AuthError('Invalid or expired sign-in token. Please sign in again.', 401);
   }
-  const claims = (await response.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!claims) {
-    console.warn('[auth] tokeninfo returned no claims JSON');
-    throw new AuthError('Invalid or expired sign-in token. Please sign in again.', 401);
-  }
-  const checked = checkCommonClaims(
-    { header: { alg: 'RS256', kid: 'tokeninfo' }, payload: claims },
-    projectId,
-  );
+  const checked = checkCommonClaims(decoded, projectId);
   if (!checked) {
     console.warn('[auth] token claims failed check', {
-      reason: describeClaimFailure(claims, projectId),
+      reason: describeClaimFailure(decoded.payload, projectId),
       projectId,
     });
     throw new AuthError('Invalid or expired sign-in token. Please sign in again.', 401);
@@ -303,7 +382,7 @@ export async function verifyFirebaseIdToken(token: string): Promise<string> {
   ) {
     throw new AuthError('Invalid or expired sign-in token. Please sign in again.', 401);
   }
-  return verifyViaTokenInfo(token, projectId);
+  return verifyLocally(token, projectId);
 }
 
 export function getBearerToken(req: AuthRequestLike): string | null {

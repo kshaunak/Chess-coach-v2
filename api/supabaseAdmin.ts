@@ -6,11 +6,19 @@
  * used; users are identified by their Firebase uid, which callers must
  * always scope every query/write to (`user_id=eq.<uid>` / `user_id: uid`).
  *
- * Key handling (new `sb_` key format):
- * - `apikey` header = the publishable key (`SUPABASE_ANON_KEY`).
- * - `Authorization: Bearer` = the secret/service-role key
- *   (`SUPABASE_SERVICE_ROLE_KEY`).
- * A secret key is NEVER sent as a JWT and NEVER appears in an error or log.
+ * Key handling (new `sb_` key format — Supabase migration docs,
+ * https://supabase.com/docs/guides/getting-started/migrating-to-new-api-keys):
+ * the publishable (`sb_publishable_...`) and secret (`sb_secret_...`) keys
+ * are NOT JWTs and must be sent on the `apikey` header ONLY. If a key is
+ * also passed on `Authorization: Bearer`, the platform tries to parse it
+ * as a JWT and rejects the request with `Invalid JWT`.
+ * So this server layer sends the secret key (`SUPABASE_SERVICE_ROLE_KEY`)
+ * ONLY as `apikey` — that carries the service_role role and bypasses RLS
+ * — and sends NO `Authorization: Bearer` header at all. The publishable
+ * key is not used on the server path: nothing here needs anon-level
+ * access, and sending it alongside the secret key is what the docs
+ * forbid. A secret key is NEVER sent as a JWT and NEVER appears in an
+ * error or log.
  *
  * Expected tables (supabase/migrations/001_game_store.sql):
  * - games:           (user_id, id) PK, played_at timestamptz, opponent,
@@ -33,22 +41,22 @@
 
 const SB_TIMEOUT_MS = 30_000;
 
-function getConfig(): { baseUrl: string; anonKey: string; serviceRoleKey: string } {
+function getConfig(): { baseUrl: string; serviceRoleKey: string } {
   const baseUrl = process.env.SUPABASE_URL?.trim().replace(/\/+$/, '');
-  const anonKey = process.env.SUPABASE_ANON_KEY?.trim();
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  if (!baseUrl || !anonKey || !serviceRoleKey) {
+  if (!baseUrl || !serviceRoleKey) {
     throw new Error(
-      'Supabase is not configured on the server (SUPABASE_URL, SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY are required).',
+      'Supabase is not configured on the server (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required).',
     );
   }
-  return { baseUrl, anonKey, serviceRoleKey };
+  return { baseUrl, serviceRoleKey };
 }
 
-function headers(config: { anonKey: string; serviceRoleKey: string }): Record<string, string> {
+function headers(config: { serviceRoleKey: string }): Record<string, string> {
   return {
-    apikey: config.anonKey,
-    Authorization: `Bearer ${config.serviceRoleKey}`,
+    // Secret key ONLY on `apikey` — never on `Authorization: Bearer`
+    // (it is not a JWT; the platform rejects it with `Invalid JWT`).
+    apikey: config.serviceRoleKey,
     'Content-Type': 'application/json',
     Accept: 'application/json',
   };

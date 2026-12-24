@@ -119,7 +119,7 @@ effect only on a new deployment — redeploy after changing one. See also
 | Variable | Value | Notes |
 |---|---|---|
 | `SUPABASE_URL` | `https://xipelfiinrlbvlohcqfn.supabase.co` | Public project URL. Used by the server proxy; safe to expose, but only the proxy needs it. |
-| `SUPABASE_ANON_KEY` | (from Supabase → Settings → API) | Public anon key. Used only as a fallback/identifier by the proxy; it grants nothing on its own because RLS denies `anon` everything (above). Never use it to query PostgREST directly from the browser. |
+| `SUPABASE_ANON_KEY` | (from Supabase → Settings → API) | **No longer used by the server.** The proxy sends the secret key ONLY as the `apikey` header (new `sb_` keys are not JWTs and must never be sent as `Authorization: Bearer` — the platform rejects them with `Invalid JWT`). The publishable key can be removed from Vercel; nothing breaks without it. |
 | `SUPABASE_SERVICE_ROLE_KEY` | (from Supabase → Settings → API) | **Server only. Never commit it, never put it in a `VITE_` / `NEXT_PUBLIC_` variable, never ship it to the browser.** It bypasses RLS and can read/write every user's data. Only `api/supabase.ts` (and the cron job, below) may hold it. Rotate it in the Supabase dashboard if it is ever exposed. |
 
 Local development: copy `.env.example` to `.env.local` and fill in the
