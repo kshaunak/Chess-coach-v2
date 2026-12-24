@@ -16,12 +16,13 @@ import type {
   GameAnalysisResult,
   ParsedOpeningMove,
   PlayerColor,
+  StockfishEval,
   StoredGameHeader,
 } from '../types/chess.ts';
 import type { ArchiveSummary } from '../services/archiveSummary.ts';
 import { fetchGames } from '../services/supabaseSync.ts';
 import { findOpeningPlan } from '../data/openingPlans.ts';
-import type { StockfishEngineWorker } from '../services/engineWorker.ts';
+import { legalMoveUci, type StockfishEngineWorker } from '../services/engineWorker.ts';
 import { playChessSound, playMoveSoundForSan } from '../utils/soundEffects.ts';
 import { usePromotionPicker } from './PromotionPicker.tsx';
 import type { PromotionPiece } from '../utils/promotion.ts';
@@ -367,6 +368,246 @@ function uciFromSan(fen: string, san: string): { from: string; to: string } | nu
   }
 }
 
+/**
+ * The engine's correction for a leak: the best move at the leak
+ * position, from the on-device Stockfish (depth 12, the same depth as
+ * game analysis). `scoreCp` is the engine's evaluation of the leak
+ * position from the side-to-move's perspective — i.e. how the position
+ * stands for you after the best move. `replySan` is the opponent's
+ * best reply after the correction, so the drill can continue from the
+ * corrected position instead of ending at the fix.
+ */
+type LeakCorrection =
+  | { status: 'loading' }
+  | {
+      status: 'ready';
+      bestSan: string;
+      bestUci: string;
+      scoreCp: number;
+      mate: number | null;
+      replySan?: string;
+      replyUci?: string;
+    }
+  | { status: 'unavailable'; note: string }
+  | { status: 'none'; note: string };
+
+/** Engine depth for leak corrections (same as game analysis). */
+const CORRECTION_DEPTH = 12;
+/** Hard ceiling for one line's correction (best move + opponent reply). */
+const CORRECTION_TIMEOUT_MS = 30_000;
+
+/** "7...Be6" / "12. Nf3" — move number + SAN. */
+export function moveLabel(moveNumber: number, color: PlayerColor, san: string): string {
+  return color === 'white' ? `${moveNumber}. ${san}` : `${moveNumber}...${san}`;
+}
+
+/** Engine score as pawns with sign ("+0.35" / "-1.24"); mate as "#3". */
+export function formatEngineScore(scoreCp: number, mate: number | null): string {
+  if (mate !== null) return `#${mate}`;
+  const pawns = scoreCp / 100;
+  return `${pawns >= 0 ? '+' : ''}${pawns.toFixed(2)}`;
+}
+
+/** SAN for a legal UCI move in a position, or null. */
+export function sanFromUci(fen: string, uci: string): string | null {
+  const chess = new Chess(fen);
+  try {
+    const move = chess.move({
+      from: uci.slice(0, 2),
+      to: uci.slice(2, 4),
+      promotion: uci.length > 4 ? (uci[4] as 'q' | 'r' | 'b' | 'n') : undefined,
+    });
+    return move ? move.san : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Build one ParsedOpeningMove by playing `san` from `fenBefore`. */
+export function moveFromFen(
+  fenBefore: string,
+  san: string,
+  ply: number,
+  moveNumber: number,
+  color: PlayerColor,
+): ParsedOpeningMove | null {
+  const chess = new Chess(fenBefore);
+  try {
+    const moved = chess.move(san);
+    if (!moved) return null;
+    return {
+      moveNumber,
+      color,
+      ply,
+      san: moved.san,
+      fenBefore,
+      fenAfter: chess.fen(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The drill line for a line with an engine correction: your moves up to
+ * the leak, then the correction instead of your old move, then the
+ * opponent's best reply, then the rest of your game line — but only the
+ * moves that are still legal in the corrected position (the game
+ * continued from your old move, so later moves may not fit the new
+ * position; the first illegal one ends the drill line). Without a
+ * correction the drill is your line as played.
+ */
+export function buildDrillMoves(
+  moves: ParsedOpeningMove[],
+  leak: NonNullable<RepertoireLine['leakMove']>,
+  correction: Extract<LeakCorrection, { status: 'ready' }>,
+): ParsedOpeningMove[] {
+  const leakIdx = leak.ply - 1;
+  const leakMove = moves[leakIdx];
+  if (!leakMove) return moves;
+  const fix = moveFromFen(
+    leakMove.fenBefore,
+    correction.bestSan,
+    leak.ply,
+    leak.moveNumber,
+    leakMove.color,
+  );
+  if (!fix) return moves;
+  const out = [...moves.slice(0, leakIdx), fix];
+  let fen = fix.fenAfter;
+  let nextPly = leak.ply + 1;
+  let replyPlayed = false;
+  if (correction.replySan) {
+    const replyColor = leakMove.color === 'white' ? 'black' : 'white';
+    const reply = moveFromFen(
+      fen,
+      correction.replySan,
+      nextPly,
+      Math.floor(nextPly / 2) + 1,
+      replyColor,
+    );
+    if (reply) {
+      out.push(reply);
+      fen = reply.fenAfter;
+      nextPly += 1;
+      replyPlayed = true;
+    }
+  }
+  // Remaining game moves: with an engine reply they start after the
+  // reply ply; without one, the game's own reply (the opponent's next
+  // move) is the first continuation. A move is only kept when it is
+  // the side to move's — SAN carries no colour, so replaying a Black
+  // move on White's turn would silently play a different piece.
+  // The first move that does not fit ends the drill line.
+  const chess = new Chess(fen);
+  const startIdx = leakIdx + (replyPlayed ? 2 : 1);
+  for (let i = startIdx; i < moves.length; i++) {
+    const m = moves[i];
+    const sideToMove = chess.turn() === 'w' ? 'white' : 'black';
+    if (m.color !== sideToMove) break;
+    try {
+      const played = chess.move(m.san);
+      if (!played) break;
+      out.push({
+        moveNumber: m.moveNumber,
+        color: m.color,
+        ply: nextPly,
+        san: played.san,
+        fenBefore: fen,
+        fenAfter: chess.fen(),
+      });
+      fen = chess.fen();
+      nextPly += 1;
+    } catch {
+      break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Ask the on-device Stockfish for the best move at the leak position
+ * (and the opponent's best reply after it). Returns 'unavailable' when
+ * the engine cannot evaluate, and 'none' when the engine agrees with
+ * your move — no correction to teach. Never invents a move: every SAN
+ * is validated as legal in its position.
+ */
+export async function computeLeakCorrection(
+  moves: ParsedOpeningMove[],
+  leak: NonNullable<RepertoireLine['leakMove']>,
+  evaluate: (fen: string) => Promise<StockfishEval>,
+): Promise<LeakCorrection> {
+  const leakMove = moves[leak.ply - 1];
+  if (!leakMove) {
+    return {
+      status: 'unavailable',
+      note: 'The leak position could not be found in this line.',
+    };
+  }
+  let res: StockfishEval;
+  try {
+    res = await evaluate(leakMove.fenBefore);
+  } catch {
+    return {
+      status: 'unavailable',
+      note: 'The engine could not evaluate this position. Your line drills as played.',
+    };
+  }
+  const bestUci = legalMoveUci(leakMove.fenBefore, res.bestMoveUci);
+  const bestSan = bestUci ? sanFromUci(leakMove.fenBefore, bestUci) : null;
+  if (!bestUci || !bestSan) {
+    return {
+      status: 'unavailable',
+      note: 'The engine gave no usable move for this position. Your line drills as played.',
+    };
+  }
+  // The engine agrees with your move: nothing to correct here.
+  if (bestSan === leak.san) {
+    return {
+      status: 'none',
+      note: `Stockfish agrees with ${moveLabel(leak.moveNumber, leakMove.color, leak.san)} here — no better move at depth ${CORRECTION_DEPTH}.`,
+    };
+  }
+  const fix = moveFromFen(
+    leakMove.fenBefore,
+    bestSan,
+    leak.ply,
+    leak.moveNumber,
+    leakMove.color,
+  );
+  if (!fix) {
+    return {
+      status: 'unavailable',
+      note: 'The engine’s best move could not be played in this position. Your line drills as played.',
+    };
+  }
+  // Opponent's best reply after the fix, so the drill can continue
+  // from the corrected position. A failure here only drops the reply —
+  // the correction itself still stands and the drill ends after it.
+  let replySan: string | undefined;
+  let replyUci: string | undefined;
+  try {
+    const replyRes = await evaluate(fix.fenAfter);
+    const rUci = legalMoveUci(fix.fenAfter, replyRes.bestMoveUci);
+    const rSan = rUci ? sanFromUci(fix.fenAfter, rUci) : null;
+    if (rUci && rSan) {
+      replyUci = rUci;
+      replySan = rSan;
+    }
+  } catch {
+    // No reply: the drill ends after the correction.
+  }
+  return {
+    status: 'ready',
+    bestSan,
+    bestUci,
+    scoreCp: res.scoreCp,
+    mate: res.mate,
+    replySan,
+    replyUci,
+  };
+}
+
 export function OpeningRepertoireTrainer({
   games,
   archivedGames,
@@ -386,6 +627,31 @@ export function OpeningRepertoireTrainer({
   const [mastery, setMastery] = useState<MasteryMap>(() => loadMastery());
   // Per-line move lists, fetched on demand (see loadLineMoves).
   const [loadedMoves, setLoadedMoves] = useState<Record<string, LoadedLineMoves>>({});
+  // Per-line engine corrections for leaks, cached by line id so
+  // revisiting a line never re-runs the engine.
+  const [corrections, setCorrections] = useState<Record<string, LeakCorrection>>({});
+  // Generation token: a correction that finishes after the user moved
+  // to another line must not write into the new line's slot.
+  const correctionReqRef = useRef(0);
+
+  // The trainer shares one single-threaded engine worker with the rest
+  // of OpeningsTab, and evaluatePosition is not safe to call twice
+  // concurrently on it (both calls listen to the same output lines, so
+  // one search's bestmove can resolve the other). Every engine call in
+  // this component — leak corrections and "Check best move" — goes
+  // through this queue, one search at a time.
+  const engineQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const queueEngineEval = useCallback(
+    <T,>(fn: () => Promise<T>): Promise<T> => {
+      const run = engineQueueRef.current.then(fn, fn);
+      engineQueueRef.current = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+    [],
+  );
 
   // Openings the archive flags as a top leak (by opening name). Leak
   // details still come from the fetched example game; this only marks
@@ -443,6 +709,42 @@ export function OpeningRepertoireTrainer({
     };
   }, [selectedLine, selectedLoaded]);
 
+  // The correction for the selected line (if it has a leak).
+  const correction = selectedLine ? corrections[selectedLine.id] : undefined;
+
+  // The drill line: your moves up to the leak, then the engine's fix
+  // instead of your old move, then the opponent's best reply, then the
+  // rest of your game line where it is still legal. Without a ready
+  // correction the drill is your line as played.
+  const drillMoves = useMemo((): ParsedOpeningMove[] => {
+    if (!activeLine) return [];
+    const leak = activeLine.leakMove;
+    if (!leak || correction?.status !== 'ready') return activeLine.moves;
+    return buildDrillMoves(activeLine.moves, leak, correction);
+  }, [activeLine, correction]);
+
+  // The drill cannot start while a leak's fix is still being computed:
+  // the board waits for the correction (or its honest "no fix" note)
+  // so the run never teaches the old move by accident.
+  const drillReady =
+    movesStatus === 'ready' &&
+    (!activeLine?.leakMove || correction?.status !== 'loading');
+  const drillLine = useMemo(
+    () =>
+      activeLine && drillReady
+        ? { ...activeLine, moves: drillMoves }
+        : null,
+    [activeLine, drillReady, drillMoves],
+  );
+  const boardState: 'loading' | 'unavailable' | 'correcting' | 'ready' =
+    movesStatus === 'loading'
+      ? 'loading'
+      : movesStatus === 'unavailable'
+        ? 'unavailable'
+        : activeLine?.leakMove && correction?.status === 'loading'
+          ? 'correcting'
+          : 'ready';
+
   // Lines whose example-game fetch is currently in flight, by line id.
   // A fetch is never abandoned: the sign-in cloud sync re-creates the
   // games/archivedGames/archive identities while a fetch is running,
@@ -495,12 +797,53 @@ export function OpeningRepertoireTrainer({
     })();
   }, [selectedLine, loadedMoves, games, archivedGames]);
 
+  // Once a line's moves are loaded and its leak is known, ask the
+  // on-device Stockfish for the fix: the best move at the leak
+  // position, plus the opponent's best reply after it. A line whose
+  // correction is still loading does not start its drill — the drill
+  // waits for the fix (or for the honest "no fix" note) first, so a
+  // run never teaches the old move by accident.
+  useEffect(() => {
+    if (!selectedLine || !selectedLoaded || selectedLoaded.status !== 'ready') return;
+    const leak = selectedLoaded.leakMove;
+    if (!leak) return;
+    const lineId = selectedLine.id;
+    if (corrections[lineId]) return;
+    const req = ++correctionReqRef.current;
+    setCorrections((prev) =>
+      prev[lineId] ? prev : { ...prev, [lineId]: { status: 'loading' } },
+    );
+    void (async () => {
+      try {
+        const result = await withTimeout(
+          computeLeakCorrection(selectedLoaded.moves, leak, (fen) =>
+            queueEngineEval(() => getEngine().evaluatePosition(fen, CORRECTION_DEPTH)),
+          ),
+          CORRECTION_TIMEOUT_MS,
+        );
+        if (correctionReqRef.current !== req) return;
+        setCorrections((prev) => ({ ...prev, [lineId]: result }));
+      } catch {
+        if (correctionReqRef.current !== req) return;
+        setCorrections((prev) => ({
+          ...prev,
+          [lineId]: {
+            status: 'unavailable',
+            note: 'The engine took too long to check this position. Your line drills as played.',
+          },
+        }));
+      }
+    })();
+  }, [selectedLine, selectedLoaded, corrections, getEngine, queueEngineEval]);
+
   // Drill playback state
-  const [plyIndex, setPlyIndex] = useState(0); // 0..activeLine.moves.length
+  const [plyIndex, setPlyIndex] = useState(0); // 0..drillLine.moves.length
   const [mistakesInRun, setMistakesInRun] = useState(0);
   const [streak, setStreak] = useState(0);
   const [showHint, setShowHint] = useState(false);
   const [runComplete, setRunComplete] = useState(false);
+  /** The engine's fix was played during this run (leak lines only). */
+  const [correctionPlayed, setCorrectionPlayed] = useState(false);
   const [feedback, setFeedback] = useState<{
     kind: 'correct' | 'wrong' | 'leak' | 'engine';
     title: string;
@@ -510,12 +853,13 @@ export function OpeningRepertoireTrainer({
   const [checkingEngine, setCheckingEngine] = useState(false);
   const recordedRunRef = useRef<string | null>(null);
 
-  // Reset board whenever activeLine changes
+  // Reset board whenever drillLine changes
   const resetLine = useCallback((line: RepertoireLine | null) => {
     setPlyIndex(0);
     setMistakesInRun(0);
     setShowHint(false);
     setRunComplete(false);
+    setCorrectionPlayed(false);
     setFeedback(null);
     setCheckingEngine(false);
     recordedRunRef.current = null;
@@ -523,8 +867,18 @@ export function OpeningRepertoireTrainer({
   }, []);
 
   useEffect(() => {
-    resetLine(activeLine);
-  }, [activeLine, resetLine]);
+    resetLine(drillLine);
+  }, [drillLine, resetLine]);
+
+  // Retry a failed engine correction for the selected line.
+  const retryCorrection = useCallback(() => {
+    if (!selectedLine) return;
+    setCorrections((prev) => {
+      const next = { ...prev };
+      delete next[selectedLine.id];
+      return next;
+    });
+  }, [selectedLine]);
 
   // Also ensure selectedLineId updates cleanly when color/filter switches
   useEffect(() => {
@@ -533,42 +887,46 @@ export function OpeningRepertoireTrainer({
     }
   }, [selectedLineId, visibleLines]);
 
-  const currentMove = activeLine ? activeLine.moves[plyIndex] ?? null : null;
-  const isPlayerTurn = Boolean(activeLine && currentMove && currentMove.color === activeLine.color);
+  const currentMove = drillLine ? drillLine.moves[plyIndex] ?? null : null;
+  const isPlayerTurn = Boolean(drillLine && currentMove && currentMove.color === drillLine.color);
   const currentFen = useMemo(() => {
-    if (!activeLine) return STARTING_FEN;
+    if (!drillLine) return STARTING_FEN;
     if (plyIndex <= 0) return STARTING_FEN;
-    return activeLine.moves[plyIndex - 1]?.fenAfter ?? STARTING_FEN;
-  }, [activeLine, plyIndex]);
+    return drillLine.moves[plyIndex - 1]?.fenAfter ?? STARTING_FEN;
+  }, [drillLine, plyIndex]);
 
   // Auto-play opponent's move cleanly
   useEffect(() => {
-    if (!activeLine || runComplete || !currentMove) return;
-    if (currentMove.color === activeLine.color) return;
+    if (!drillLine || runComplete || !currentMove) return;
+    if (currentMove.color === drillLine.color) return;
 
     const timer = window.setTimeout(() => {
       playMoveSoundForSan(currentMove.san);
       const nextIdx = plyIndex + 1;
       setPlyIndex(nextIdx);
-      if (nextIdx >= activeLine.moves.length) {
+      if (nextIdx >= drillLine.moves.length) {
         setRunComplete(true);
       }
     }, 360);
 
     return () => window.clearTimeout(timer);
-  }, [activeLine, currentMove, plyIndex, runComplete]);
+  }, [drillLine, currentMove, plyIndex, runComplete]);
 
   // Record mastery when run completes — mastery requires
   // MASTERED_CONSECUTIVE_RUNS perfect runs in a row, not one lucky run.
+  // On a leak line a perfect run means the fix was played first try:
+  // playing the old leaking move counts as a mistake, so it can never
+  // be part of a perfect run. Mastery therefore requires getting the
+  // corrected move right, not just replaying the old line.
   useEffect(() => {
-    if (!activeLine || !runComplete) return;
-    const token = `${activeLine.id}_${Date.now()}`;
-    if (recordedRunRef.current === activeLine.id) return;
-    recordedRunRef.current = activeLine.id;
+    if (!drillLine || !runComplete) return;
+    const token = `${drillLine.id}_${Date.now()}`;
+    if (recordedRunRef.current === drillLine.id) return;
+    recordedRunRef.current = drillLine.id;
     void token;
 
     setMastery((prev) => {
-      const existing = prev[activeLine.id] ?? {
+      const existing = prev[drillLine.id] ?? {
         attempts: 0,
         perfectRuns: 0,
         consecutivePerfectRuns: 0,
@@ -577,7 +935,7 @@ export function OpeningRepertoireTrainer({
       const perfect = mistakesInRun === 0;
       const next: MasteryMap = {
         ...prev,
-        [activeLine.id]: {
+        [drillLine.id]: {
           attempts: existing.attempts + 1,
           perfectRuns: existing.perfectRuns + (perfect ? 1 : 0),
           consecutivePerfectRuns: perfect
@@ -592,11 +950,11 @@ export function OpeningRepertoireTrainer({
     if (mistakesInRun === 0) {
       playChessSound('success');
     }
-  }, [activeLine, mistakesInRun, runComplete]);
+  }, [drillLine, mistakesInRun, runComplete]);
 
   const executeDrop = useCallback(
     (sourceSquare: string, targetSquare: string, promotion: PromotionPiece): boolean => {
-      if (!activeLine || !currentMove || !isPlayerTurn || runComplete) {
+      if (!drillLine || !currentMove || !isPlayerTurn || runComplete) {
         return false;
       }
 
@@ -609,60 +967,90 @@ export function OpeningRepertoireTrainer({
       }
       if (!played) return false;
 
-      // Exact match to repertoire line move! SAN carries the promotion
-      // piece, so a wrong under-promotion can never match the line.
+      // At the leak ply the expected move is the engine's fix, not the
+      // move from your game — drilling your old move would only rehearse
+      // the mistake. SAN carries the promotion piece, so a wrong
+      // under-promotion can never match.
+      const leak = drillLine.leakMove;
+      const isLeakPly = leak !== undefined && currentMove.ply === leak.ply;
+      const fix =
+        isLeakPly && correction?.status === 'ready' ? correction : null;
+
+      // Exact match to the drill move.
       if (played.san === currentMove.san) {
-        const isLeakTarget = activeLine.leakMove?.ply === currentMove.ply;
-        playMoveSoundForSan(played.san, isLeakTarget ? 'mistake' : 'best');
+        playMoveSoundForSan(played.san, 'best');
         setShowHint(false);
         setStreak((s) => s + 1);
-        setFeedback(
-          isLeakTarget
-            ? {
-                kind: 'leak',
-                title: `You played ${played.san} here in your game (−${(activeLine.leakMove!.evalDropCp / 100).toFixed(2)})`,
-                detail: 'Use "Check best move" below to see Stockfish’s upgrade for this exact position.',
-                arrow: {
-                  startSquare: played.from,
-                  endSquare: played.to,
-                  color: '#F59E0B',
-                },
-              }
-            : {
-                kind: 'correct',
-                title: `Correct — ${currentMove.moveNumber}${currentMove.color === 'white' ? '.' : '...'} ${played.san}`,
-                arrow: {
-                  startSquare: played.from,
-                  endSquare: played.to,
-                  color: '#16A34A',
-                },
-              },
-        );
+        if (fix && leak) {
+          setCorrectionPlayed(true);
+          setFeedback({
+            kind: 'correct',
+            title: `Correct — ${moveLabel(currentMove.moveNumber, currentMove.color, played.san)}`,
+            detail: `That's the fix: instead of ${moveLabel(leak.moveNumber, currentMove.color, leak.san)} (−${(leak.evalDropCp / 100).toFixed(2)}), Stockfish keeps you at ${formatEngineScore(fix.scoreCp, fix.mate)} after ${played.san}.`,
+            arrow: {
+              startSquare: played.from,
+              endSquare: played.to,
+              color: '#16A34A',
+            },
+          });
+        } else {
+          setFeedback({
+            kind: 'correct',
+            title: `Correct — ${moveLabel(currentMove.moveNumber, currentMove.color, played.san)}`,
+            arrow: {
+              startSquare: played.from,
+              endSquare: played.to,
+              color: '#16A34A',
+            },
+          });
+        }
 
         const nextIdx = plyIndex + 1;
         setPlyIndex(nextIdx);
-        if (nextIdx >= activeLine.moves.length) {
+        if (nextIdx >= drillLine.moves.length) {
           setRunComplete(true);
         }
         return true;
       }
 
-      // Different move from saved repertoire line
+      // Your old leaking move at the leak ply: do not advance. Show the
+      // fix and the swing, count the run as needing the correction, and
+      // make the user play the fix to move on.
+      if (isLeakPly && fix && leak && played.san === leak.san) {
+        playChessSound('error');
+        setMistakesInRun((m) => m + 1);
+        setStreak(0);
+        const fixCoords = uciFromSan(currentFen, fix.bestSan);
+        setFeedback({
+          kind: 'leak',
+          title: `That's your old move — ${moveLabel(leak.moveNumber, currentMove.color, leak.san)} cost ${(leak.evalDropCp / 100).toFixed(2)} pawns`,
+          detail: `Play ${moveLabel(currentMove.moveNumber, currentMove.color, fix.bestSan)} instead — Stockfish keeps you at ${formatEngineScore(fix.scoreCp, fix.mate)} after it.`,
+          arrow: fixCoords
+            ? { startSquare: fixCoords.from, endSquare: fixCoords.to, color: '#16A34A' }
+            : undefined,
+        });
+        return false;
+      }
+
+      // Different move from the drill line
       playChessSound('error');
       setMistakesInRun((m) => m + 1);
       setStreak(0);
       const expectedCoords = uciFromSan(currentFen, currentMove.san);
       setFeedback({
         kind: 'wrong',
-        title: `Not your line — you played ${played.san}`,
-        detail: `Expected ${currentMove.moveNumber}${currentMove.color === 'white' ? '.' : '...'} ${currentMove.san} from your ${activeLine.opening} games.`,
+        title: `Not the line — you played ${played.san}`,
+        detail:
+          isLeakPly && fix && leak
+            ? `The fix here is ${moveLabel(currentMove.moveNumber, currentMove.color, fix.bestSan)} — your old ${moveLabel(leak.moveNumber, currentMove.color, leak.san)} loses ${(leak.evalDropCp / 100).toFixed(2)} pawns.`
+            : `Expected ${moveLabel(currentMove.moveNumber, currentMove.color, currentMove.san)} from your ${drillLine.opening} games.`,
         arrow: expectedCoords
           ? { startSquare: expectedCoords.from, endSquare: expectedCoords.to, color: '#16A34A' }
           : undefined,
       });
       return false;
     },
-    [activeLine, currentFen, currentMove, isPlayerTurn, plyIndex, runComplete],
+    [drillLine, currentFen, currentMove, isPlayerTurn, plyIndex, runComplete, correction],
   );
 
   const { requestPromotion, promotionPicker } = usePromotionPicker(
@@ -686,28 +1074,22 @@ export function OpeningRepertoireTrainer({
   );
 
   const handleCheckStockfish = async () => {
-    if (!activeLine || checkingEngine) return;
-    // Evaluate position BEFORE the current player move (or before the leak move just played)
-    const leakIdx =
-      feedback?.kind === 'leak' && plyIndex > 0 ? plyIndex - 1 : plyIndex;
-    const targetMove = activeLine.moves[leakIdx];
-    if (!targetMove) return;
+    if (!drillLine || !currentMove || checkingEngine) return;
+    // Evaluate the position BEFORE the move you are about to play — at
+    // the leak ply that is the position your old move went wrong in,
+    // and the engine's answer is the same fix the drill teaches.
+    const targetMove = currentMove;
 
     setCheckingEngine(true);
     try {
-      const engine = getEngine();
-      const res = await engine.evaluatePosition(targetMove.fenBefore, 12);
-      const bestUci = res.bestMoveUci;
-      if (bestUci && bestUci.length >= 4) {
+      const res = await queueEngineEval(() =>
+        getEngine().evaluatePosition(targetMove.fenBefore, CORRECTION_DEPTH),
+      );
+      const bestUci = legalMoveUci(targetMove.fenBefore, res.bestMoveUci);
+      const bestSan = bestUci ? sanFromUci(targetMove.fenBefore, bestUci) : null;
+      if (bestSan && bestUci) {
         const from = bestUci.slice(0, 2);
         const to = bestUci.slice(2, 4);
-        const chess = new Chess(targetMove.fenBefore);
-        const bestMove = chess.move({
-          from,
-          to,
-          promotion: bestUci[4] as 'q' | 'r' | 'b' | 'n' | undefined,
-        });
-        const bestSan = bestMove?.san ?? bestUci;
         const pvSan: string[] = [];
         const pvReplay = new Chess(targetMove.fenBefore);
         for (const uci of (res.pv ?? []).slice(0, 5)) {
@@ -726,12 +1108,18 @@ export function OpeningRepertoireTrainer({
         }
         setFeedback({
           kind: 'engine',
-          title: `Stockfish prefers ${targetMove.moveNumber}${targetMove.color === 'white' ? '.' : '...'} ${bestSan}`,
+          title: `Stockfish prefers ${moveLabel(targetMove.moveNumber, targetMove.color, bestSan)}`,
           detail:
             pvSan.length > 0
               ? `Best line: ${pvSan.join(' ')}`
               : 'Engine top choice at depth 12.',
           arrow: { startSquare: from, endSquare: to, color: '#16A34A' },
+        });
+      } else {
+        setFeedback({
+          kind: 'wrong',
+          title: 'Engine check unavailable right now',
+          detail: 'Please try again in a moment.',
         });
       }
     } catch {
@@ -926,7 +1314,7 @@ export function OpeningRepertoireTrainer({
           <section className="lg:col-span-7 bg-white border border-[#E5E5E0] rounded-xl p-4 sm:p-5 space-y-4">
             {activeLine && (
               <>
-                {movesStatus === 'loading' ? (
+                {boardState === 'loading' ? (
                   <div className="py-14 px-6 text-center">
                     <Loader2 size={18} className="animate-spin mx-auto text-[#6B7280]" />
                     <p className="mt-3 text-sm font-medium text-[#14171A]">
@@ -936,7 +1324,7 @@ export function OpeningRepertoireTrainer({
                       Fetching an example game from your full archive.
                     </p>
                   </div>
-                ) : movesStatus === 'unavailable' ? (
+                ) : boardState === 'unavailable' ? (
                   <div className="py-14 px-6 text-center">
                     <p className="text-sm font-semibold text-[#14171A]">
                       Moves not available for this line
@@ -954,6 +1342,11 @@ export function OpeningRepertoireTrainer({
                           delete next[lineId];
                           return next;
                         });
+                        setCorrections((prev) => {
+                          const next = { ...prev };
+                          delete next[lineId];
+                          return next;
+                        });
                       }}
                       className="mt-4 h-8 px-3.5 inline-flex items-center gap-1.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
                     >
@@ -963,7 +1356,26 @@ export function OpeningRepertoireTrainer({
                       Your other lines are still listed on the right — pick another one to quiz.
                     </p>
                   </div>
-                ) : (
+                ) : boardState === 'correcting' ? (
+                  <div className="py-14 px-6 text-center">
+                    <Loader2 size={18} className="animate-spin mx-auto text-[#6B7280]" />
+                    <p className="mt-3 text-sm font-medium text-[#14171A]">
+                      Finding the fix for your slip at{' '}
+                      {activeLine.leakMove
+                        ? moveLabel(
+                            activeLine.leakMove.moveNumber,
+                            activeLine.color,
+                            activeLine.leakMove.san,
+                          )
+                        : 'this line'}
+                      …
+                    </p>
+                    <p className="mt-1 text-xs text-[#6B7280]">
+                      Stockfish is checking the best move for that exact position, on this
+                      device — the drill teaches the fix, not your old move.
+                    </p>
+                  </div>
+                ) : drillLine ? (
                   <>
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
@@ -978,17 +1390,78 @@ export function OpeningRepertoireTrainer({
                   </div>
                   <div className="flex items-center gap-1.5">
                     <span className="font-mono text-[11px] text-[#6B7280] tabular-nums">
-                      {Math.min(plyIndex, activeLine.moves.length)}/{activeLine.moves.length} plies
+                      {Math.min(plyIndex, drillLine.moves.length)}/{drillLine.moves.length} plies
                     </span>
                   </div>
                 </div>
+
+                {/* The fix for this line's slip, from the on-device engine —
+                    shown before the drill starts, so you know what you are
+                    being asked to change. */}
+                {activeLine.leakMove && correction?.status === 'ready' && (
+                  <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-3.5 py-2.5 text-xs text-[#14532D] flex items-start gap-2">
+                    <Sparkles size={14} className="shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-semibold">Fix this line: </span>
+                      instead of{' '}
+                      {moveLabel(
+                        activeLine.leakMove.moveNumber,
+                        activeLine.color,
+                        activeLine.leakMove.san,
+                      )}
+                      , play{' '}
+                      {moveLabel(
+                        activeLine.leakMove.moveNumber,
+                        activeLine.color,
+                        correction.bestSan,
+                      )}
+                      . Your move cost {(activeLine.leakMove.evalDropCp / 100).toFixed(2)}{' '}
+                      pawns — Stockfish keeps you at{' '}
+                      {formatEngineScore(correction.scoreCp, correction.mate)} after the fix.
+                    </div>
+                  </div>
+                )}
+                {activeLine.leakMove && correction?.status === 'unavailable' && (
+                  <div className="rounded-lg bg-[#FFFBEB] border border-[#FDE68A] px-3.5 py-2.5 text-xs text-[#92400E] flex items-start justify-between gap-2">
+                    <div>
+                      <span className="font-semibold">
+                        No engine fix for your slip at{' '}
+                        {moveLabel(
+                          activeLine.leakMove.moveNumber,
+                          activeLine.color,
+                          activeLine.leakMove.san,
+                        )}
+                        .
+                      </span>{' '}
+                      {correction.note}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={retryCorrection}
+                      className="shrink-0 h-7 px-2.5 rounded-lg border border-[#D1D5DB] bg-white text-[#14171A] font-medium hover:bg-[#F3F4F6] cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+                {activeLine.leakMove && correction?.status === 'none' && (
+                  <div className="rounded-lg bg-[#F0F9FF] border border-[#BAE6FD] px-3.5 py-2.5 text-xs text-[#0C4A6E]">
+                    Stockfish checked{' '}
+                    {moveLabel(
+                      activeLine.leakMove.moveNumber,
+                      activeLine.color,
+                      activeLine.leakMove.san,
+                    )}{' '}
+                    — no better move at depth {CORRECTION_DEPTH}, so this line drills as played.
+                  </div>
+                )}
 
                 {/* Progress bar */}
                 <div className="h-1.5 w-full bg-[#EFEFEA] rounded-full overflow-hidden">
                   <div
                     className="h-full bg-[#16A34A] transition-all duration-200"
                     style={{
-                      width: `${Math.round((Math.min(plyIndex, activeLine.moves.length) / Math.max(1, activeLine.moves.length)) * 100)}%`,
+                      width: `${Math.round((Math.min(plyIndex, drillLine.moves.length) / Math.max(1, drillLine.moves.length)) * 100)}%`,
                     }}
                   />
                 </div>
@@ -1072,8 +1545,15 @@ export function OpeningRepertoireTrainer({
                           : `Line complete (${mistakesInRun} slip${mistakesInRun === 1 ? '' : 's'})`}
                       </div>
                       <p className="mt-0.5 font-mono text-[11px] opacity-90">
-                        {formatLineMoves(activeLine.moves)}
+                        {formatLineMoves(drillLine.moves)}
                       </p>
+                      {drillLine.leakMove && correction?.status === 'ready' && (
+                        <p className="mt-1 text-[11px] opacity-90">
+                          {correctionPlayed
+                            ? `Fix played: ${moveLabel(drillLine.leakMove.moveNumber, drillLine.color, correction.bestSan)} instead of ${moveLabel(drillLine.leakMove.moveNumber, drillLine.color, drillLine.leakMove.san)}.`
+                            : `Fix for this line: ${moveLabel(drillLine.leakMove.moveNumber, drillLine.color, correction.bestSan)} instead of ${moveLabel(drillLine.leakMove.moveNumber, drillLine.color, drillLine.leakMove.san)} — play it first try to count this run toward mastery.`}
+                        </p>
+                      )}
                     </div>
                   </div>
                 ) : feedback ? (
@@ -1103,7 +1583,11 @@ export function OpeningRepertoireTrainer({
                 ) : (
                   <p className="text-xs text-[#5C6470]">
                     {isPlayerTurn
-                      ? `Your turn (${activeLine.color}) — play your next repertoire move on the board.`
+                      ? activeLine.leakMove &&
+                        correction?.status === 'ready' &&
+                        currentMove?.ply === activeLine.leakMove.ply
+                        ? `Your turn (${activeLine.color}) — play the fix: ${moveLabel(currentMove.moveNumber, currentMove.color, currentMove.san)}, not your old ${moveLabel(activeLine.leakMove.moveNumber, activeLine.color, activeLine.leakMove.san)}.`
+                        : `Your turn (${activeLine.color}) — play your next repertoire move on the board.`
                       : 'Playing opponent’s reply...'}
                   </p>
                 )}
@@ -1121,7 +1605,7 @@ export function OpeningRepertoireTrainer({
                   </div>
                 )}
                   </>
-                )}
+                ) : null}
               </>
             )}
           </section>
@@ -1176,13 +1660,64 @@ export function OpeningRepertoireTrainer({
                             ? 'Loading moves…'
                             : 'Tap to load this line’s moves')}
                       </div>
-                      {leakMove && (
-                        <div className="mt-1 text-[11px] text-[#C81E1E] font-medium">
-                          Slip at {leakMove.moveNumber}
-                          {line.color === 'white' ? '.' : '...'} {leakMove.san} (−
-                          {(leakMove.evalDropCp / 100).toFixed(2)})
-                        </div>
-                      )}
+                      {(() => {
+                        const lineCorrection = corrections[line.id];
+                        if (leakMove) {
+                          const slipLabel = moveLabel(
+                            leakMove.moveNumber,
+                            line.color,
+                            leakMove.san,
+                          );
+                          const drop = (leakMove.evalDropCp / 100).toFixed(2);
+                          if (lineCorrection?.status === 'ready') {
+                            return (
+                              <div className="mt-1 text-[11px] text-[#15803D] font-medium">
+                                Fix: instead of {slipLabel}, play{' '}
+                                {moveLabel(
+                                  leakMove.moveNumber,
+                                  line.color,
+                                  lineCorrection.bestSan,
+                                )}{' '}
+                                · your move cost {drop} pawns
+                              </div>
+                            );
+                          }
+                          if (lineCorrection?.status === 'loading') {
+                            return (
+                              <div className="mt-1 text-[11px] text-[#92400E] font-medium">
+                                Slip at {slipLabel} (−{drop}) · finding best move…
+                              </div>
+                            );
+                          }
+                          if (lineCorrection?.status === 'unavailable') {
+                            return (
+                              <div className="mt-1 text-[11px] text-[#92400E] font-medium">
+                                Slip at {slipLabel} (−{drop}) · best move not available
+                              </div>
+                            );
+                          }
+                          if (lineCorrection?.status === 'none') {
+                            return (
+                              <div className="mt-1 text-[11px] text-[#5C6470] font-medium">
+                                {slipLabel} checked — no better move found
+                              </div>
+                            );
+                          }
+                          return (
+                            <div className="mt-1 text-[11px] text-[#C81E1E] font-medium">
+                              Slip at {slipLabel} (−{drop})
+                            </div>
+                          );
+                        }
+                        if (loaded?.status === 'ready') {
+                          return (
+                            <div className="mt-1 text-[11px] text-[#5C6470]">
+                              No leak in the first 16 plies — drill your line as played
+                            </div>
+                          );
+                        }
+                        return null;
+                      })()}
                     </button>
                   </li>
                 );
