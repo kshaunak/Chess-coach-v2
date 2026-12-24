@@ -286,11 +286,32 @@ function findLocalLineMoves(
   return null;
 }
 
+/** Hard ceiling for one line's example-game fetch. fetchGames itself
+    times out after 30s (callProxy), but the token fetch that precedes
+    it has no timeout of its own — this race is the backstop so a line
+    can never spin forever. */
+const LINE_MOVES_TIMEOUT_MS = 35_000;
+
+/** Resolve with `promise`'s value, or reject after `ms` — a backstop for
+    a fetch whose own timeout never fires (e.g. a stalled token fetch). */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Timed out')), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
 /**
  * Load one line's quiz moves. First tries the archive's example game ids
  * via the existing fetch-games proxy (PGN → first 16 plies), then the
  * local fallback above. Never invents moves: when nothing yields a
  * usable move list the line reports `unavailable` with an honest note.
+ * The fetch is hard-capped by LINE_MOVES_TIMEOUT_MS: a timeout falls
+ * through to the local fallback and then to `unavailable`, so a line
+ * always ends ready or unavailable — never stuck loading.
  */
 async function loadLineMoves(
   line: RepertoireLine,
@@ -299,7 +320,10 @@ async function loadLineMoves(
 ): Promise<LoadedLineMoves> {
   if (line.exampleGameIds.length > 0) {
     try {
-      const res = await fetchGames(line.exampleGameIds.slice(0, 3));
+      const res = await withTimeout(
+        fetchGames(line.exampleGameIds.slice(0, 3)),
+        LINE_MOVES_TIMEOUT_MS,
+      );
       if (res.ok) {
         const gameById = new Map(res.data.games.map((g) => [g.gameId, g]));
         const analysisById = new Map(res.data.analyses.map((a) => [a.gameId, a]));
@@ -419,26 +443,56 @@ export function OpeningRepertoireTrainer({
     };
   }, [selectedLine, selectedLoaded]);
 
+  // Lines whose example-game fetch is currently in flight, by line id.
+  // A fetch is never abandoned: the sign-in cloud sync re-creates the
+  // games/archivedGames/archive identities while a fetch is running,
+  // which re-runs the load effect below — the old code cancelled the
+  // in-flight fetch's result on cleanup and the 'loading' entry then
+  // blocked any retry, so the line spun forever. The in-flight set
+  // dedupes instead: a re-run while a fetch is running is a no-op, and
+  // the settled result is always written (it is keyed by line id, so it
+  // stays valid even when the line object was rebuilt by a refresh).
+  const inFlightLineIdsRef = useRef<Set<string>>(new Set());
+
   // Fetch the selected line's moves on demand (fetch-games proxy, then
-  // local fallback). Runs once per line; the guard skips already-loaded
-  // lines when games/archivedGames identities change.
+  // local fallback). Runs once per line; a re-run caused by a
+  // games/archivedGames/archive identity change never restarts or
+  // abandons the fetch, and a settled fetch always lands — so a line
+  // ends 'ready' or 'unavailable', never stuck on 'loading'.
   useEffect(() => {
-    if (!selectedLine || loadedMoves[selectedLine.id]) return;
-    let cancelled = false;
-    setLoadedMoves((prev) =>
-      prev[selectedLine.id]
-        ? prev
-        : { ...prev, [selectedLine.id]: { status: 'loading', moves: [] } },
-    );
+    if (!selectedLine) return;
+    const lineId = selectedLine.id;
+    const entry = loadedMoves[lineId];
+    if (entry && entry.status !== 'loading') return;
+    if (inFlightLineIdsRef.current.has(lineId)) return;
+    if (!entry) {
+      setLoadedMoves((prev) =>
+        prev[lineId]
+          ? prev
+          : { ...prev, [lineId]: { status: 'loading', moves: [] } },
+      );
+    }
+    inFlightLineIdsRef.current.add(lineId);
     void (async () => {
-      const result = await loadLineMoves(selectedLine, games, archivedGames);
-      if (!cancelled) {
-        setLoadedMoves((prev) => ({ ...prev, [selectedLine.id]: result }));
+      try {
+        const result = await loadLineMoves(selectedLine, games, archivedGames);
+        setLoadedMoves((prev) => ({ ...prev, [lineId]: result }));
+      } catch {
+        // loadLineMoves is not expected to throw (it reports
+        // 'unavailable' instead), but a line must never be left in
+        // 'loading' by an unexpected failure either.
+        setLoadedMoves((prev) => ({
+          ...prev,
+          [lineId]: {
+            status: 'unavailable',
+            moves: [],
+            note: 'No example game for this line could be loaded. Refresh your coach profile to rebuild the archive, then try again.',
+          },
+        }));
+      } finally {
+        inFlightLineIdsRef.current.delete(lineId);
       }
     })();
-    return () => {
-      cancelled = true;
-    };
   }, [selectedLine, loadedMoves, games, archivedGames]);
 
   // Drill playback state
@@ -890,7 +944,22 @@ export function OpeningRepertoireTrainer({
                     <p className="mt-1 text-xs text-[#6B7280]">
                       {unavailableNote ?? 'No example game could be loaded for this line.'}
                     </p>
-                    <p className="mt-1 text-xs text-[#6B7280]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!selectedLine) return;
+                        const lineId = selectedLine.id;
+                        setLoadedMoves((prev) => {
+                          const next = { ...prev };
+                          delete next[lineId];
+                          return next;
+                        });
+                      }}
+                      className="mt-4 h-8 px-3.5 inline-flex items-center gap-1.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
+                    >
+                      Try again
+                    </button>
+                    <p className="mt-3 text-xs text-[#6B7280]">
                       Your other lines are still listed on the right — pick another one to quiz.
                     </p>
                   </div>
