@@ -290,7 +290,7 @@ service cloud.firestore {
         data.ownerId == userId &&
         isValidId(data.ownerId) &&
         data.kind == progressId &&
-        data.kind in ['puzzle_elo', 'lessons', 'bot_records', 'lichess_stats'] &&
+        data.kind in ['puzzle_elo', 'lessons', 'bot_records', 'lichess_stats', 'training_log'] &&
         data.data is map;
     }
 
