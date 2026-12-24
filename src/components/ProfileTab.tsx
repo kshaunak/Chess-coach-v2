@@ -15,6 +15,7 @@ import {
   formatArchiveLine,
   type ArchiveSummary,
 } from '../services/archiveSummary.ts';
+import { isStaleCoachSummary } from '../services/archiveCoachProfile.ts';
 
 interface ProfileTabProps {
   profile: ProfileAnalytics;
@@ -95,6 +96,13 @@ export function ProfileTab({
   // other blunder/mistake counts, rates and breakdown charts were removed;
   // flaggedMoves data is still computed and stored for blunder drills.
   const archiveGamesAnalysed = archive?.gamesAnalysed ?? archive?.gamesTotal ?? null;
+
+  // The stored summary predates the whole-archive rewire when it was
+  // written from a handful of loaded games (e.g. 50 of 8,318). App
+  // auto-regenerates it once when the archive loads; until that lands
+  // (or if the attempt failed) the card says so instead of quietly
+  // presenting a 50-game summary as the player's profile.
+  const summaryIsStale = isStaleCoachSummary(coachSummary, archive);
 
   // The one focus leak for the week, from the full archive: the server's
   // single weekly focus first, else the top archive leak. The archive
@@ -293,7 +301,7 @@ export function ProfileTab({
           <button
             type="button"
             onClick={onGenerateSummary}
-            disabled={isSummarizing || profile.gamesAnalyzed === 0}
+            disabled={isSummarizing || (profile.gamesAnalyzed === 0 && !archive)}
             className="h-9 inline-flex items-center gap-1.5 px-4 text-xs font-semibold bg-[#14171A] text-white rounded-lg hover:bg-[#2A2F36] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
           >
             {isSummarizing ? (
@@ -409,6 +417,9 @@ export function ProfileTab({
               </span>
             )}
           </div>
+          {archive && (
+            <p className="mt-1 text-[11px] text-[#6B7280] tabular-nums">{formatArchiveLine(archive)}</p>
+          )}
           {coachSummary ? (
             <>
               <p className="mt-3 text-sm leading-relaxed text-[#1F2937]">
@@ -417,10 +428,16 @@ export function ProfileTab({
               <p className="mt-2 text-xs text-[#5C6470]">
                 Next action: work the one focus above in Train, then follow the weekly plan in Plan.
               </p>
+              {summaryIsStale && !isSummarizing && (
+                <p className="mt-2 text-xs text-[#92400E]">
+                  This summary was written from only {coachSummary.gamesCount} games — tap
+                  &ldquo;Generate coach summary&rdquo; above for the full-archive version.
+                </p>
+              )}
             </>
           ) : (
             <p className="mt-6 text-xs text-[#6B7280]">
-              Click &ldquo;Generate coach summary&rdquo; above to get a 150-word honest breakdown based strictly on your aggregated stats.
+              Click &ldquo;Generate coach summary&rdquo; above to get a 150-word honest breakdown based strictly on your full-archive stats.
             </p>
           )}
         </section>

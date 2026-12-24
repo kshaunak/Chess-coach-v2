@@ -770,9 +770,13 @@ export async function requestTagBatch(
 
 /**
  * Phase 3: Generate a ~150-word coach summary from aggregated profile JSON.
+ * The profile may be the loaded-games ProfileAnalytics or the
+ * full-archive JSON built by buildArchiveCoachProfile (a plain record
+ * carrying only figures the archive actually knows — no conversion, no
+ * time-pressure share, no theme breakdowns; see archiveCoachProfile.ts).
  */
 export async function requestCoachSummary(
-  profile: ProfileAnalytics,
+  profile: ProfileAnalytics | Record<string, unknown>,
   signal?: AbortSignal,
   playerContext?: PlayerCoachContext,
 ): Promise<string> {

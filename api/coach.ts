@@ -188,6 +188,7 @@ export default async function handler(
       const promptParts = [
         'Write an encouraging, honest ~150-word coach summary based ONLY on this player weakness profile JSON.',
         'Define any chess term briefly. Suggest the top 2 concrete priorities.',
+        'Do NOT state a winning-position conversion rate, a time-pressure share, or any other figure that is not present in this JSON.',
         JSON.stringify(profile),
       ];
       if (focusLeak) {
