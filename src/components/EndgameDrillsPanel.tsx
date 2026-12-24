@@ -25,6 +25,11 @@ import {
   type TechniquePlayerMove,
 } from '../services/endgameTechnique.ts';
 import { CctChecklist, type CctState } from './CctChecklist.tsx';
+import { usePromotionPicker } from './PromotionPicker.tsx';
+import {
+  PROMOTION_PIECE_NAMES,
+  type PromotionPiece,
+} from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
 const MASTERED_STORAGE_KEY = 'chess_coach_endgame_mastered_v1';
@@ -222,8 +227,8 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
     setError(null);
   }, [busy, fenHistory, playerMoveCount, status]);
 
-  const handleDrop = useCallback(
-    (sourceSquare: string, targetSquare: string | null): boolean => {
+  const executeDrop = useCallback(
+    (sourceSquare: string, targetSquare: string | null, promotion: PromotionPiece): boolean => {
       if (!targetSquare || busy || status !== 'playing') return false;
       const chess = new Chess(fen);
       const expectedTurn = activeDrill.side === 'white' ? 'w' : 'b';
@@ -234,7 +239,7 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
         played = chess.move({
           from: sourceSquare,
           to: targetSquare,
-          promotion: 'q',
+          promotion,
         });
       } catch {
         return false;
@@ -319,12 +324,12 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
               return;
             }
           } else if (activeDrill.goal === 'win') {
-            if (played.promotion === 'q' && myScoreCp >= 500) {
+            if (played.promotion && myScoreCp >= 500) {
               finishDrill(
                 activeDrill,
                 nextTechniqueMoves,
                 nextAllMovesSan,
-                `Promoted to a queen (${formatEvalCp(myScoreCp)})!`,
+                `Promoted to a ${PROMOTION_PIECE_NAMES[played.promotion as PromotionPiece]} (${formatEvalCp(myScoreCp)})!`,
               );
               return;
             }
@@ -383,6 +388,26 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
     [activeDrill, busy, fen, finishDrill, getEngine, movesSan, playerMoveCount, playerMoves, status],
   );
 
+  const { requestPromotion, promotionPicker } = usePromotionPicker(
+    useCallback(
+      (from: string, to: string, piece: PromotionPiece) => {
+        void executeDrop(from, to, piece);
+      },
+      [executeDrop],
+    ),
+  );
+
+  const handleDrop = useCallback(
+    (sourceSquare: string, targetSquare: string | null): boolean => {
+      if (!targetSquare || busy || status !== 'playing') return false;
+      // Promotion: open the picker; the move runs only on the user's choice,
+      // and cancelling the picker cancels the move.
+      if (requestPromotion(fen, sourceSquare, targetSquare)) return false;
+      return executeDrop(sourceSquare, targetSquare, 'q');
+    },
+    [busy, executeDrop, fen, requestPromotion, status],
+  );
+
   const handleNextDrill = useCallback(() => {
     setCustomDrill(null);
     const idx = visibleDrills.findIndex((d) => d.id === activeDrill.id);
@@ -439,6 +464,7 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {promotionPicker}
       {/* Left: Drill board */}
       <div className="lg:col-span-6 bg-white border border-[#E5E5E0] rounded-xl p-4 sm:p-5 space-y-3">
         <div className="w-full max-w-[480px] mx-auto aspect-square rounded-md overflow-hidden border border-[#D6CFC2]">
