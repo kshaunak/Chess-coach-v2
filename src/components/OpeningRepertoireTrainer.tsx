@@ -47,7 +47,7 @@ interface RepertoireLine {
   color: PlayerColor;
   opening: string;
   ecoCode?: string;
-  moves: ParsedOpeningMove[]; // up to 16 plies (8 full moves)
+  moves: ParsedOpeningMove[]; // up to 24 plies (12 full moves)
   moveSignature: string;
   games: number;
   /**
@@ -93,7 +93,23 @@ type LineFilter = 'all' | 'leaks' | 'popular';
 
 const MASTERY_STORAGE_KEY = 'chess_coach_repertoire_mastery_v1';
 const STARTING_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
-const MAX_QUIZ_PLIES = 16; // first 8 full moves
+/** Moves loaded per line: the first 12 full moves (24 plies). The leak
+    search covers this whole window — 16 plies missed slips that happen
+    in moves 9–12. Flagged moves (key_moments) cover the whole game, so
+    slips in plies 17–24 are real analysis data, not engine guesses. */
+const MAX_LINE_PLIES = 24;
+/** Leak search window (plies). */
+const LEAK_SEARCH_PLIES = 24;
+/** A line with no leak drills only its first 8 full moves — a 24-ply
+    recall run is not practical. Leak lines drill from a few plies
+    before the leak instead (see sliceDrillMoves). */
+const MAX_QUIZ_PLIES = 16;
+/** Plies of context kept before a deep leak when the drill jumps in
+    mid-line (2–3 full moves). */
+const DRILL_CONTEXT_PLIES = 5;
+/** A leak at or before this ply drills from the start; deeper leaks
+    jump in DRILL_CONTEXT_PLIES before the slip. */
+const DRILL_FULL_START_MAX_PLY = 10;
 
 function loadMastery(): MasteryMap {
   try {
@@ -140,7 +156,7 @@ function formatLineMoves(moves: ParsedOpeningMove[]): string {
 function replaySanLineToOpeningMoves(sans: string[]): ParsedOpeningMove[] {
   const chess = new Chess();
   const out: ParsedOpeningMove[] = [];
-  for (let i = 0; i < Math.min(sans.length, MAX_QUIZ_PLIES); i++) {
+  for (let i = 0; i < Math.min(sans.length, MAX_LINE_PLIES); i++) {
     const fenBefore = chess.fen();
     try {
       const move = chess.move(sans[i]);
@@ -196,7 +212,7 @@ function buildArchiveLines(
     .sort((a, b) => b.games - a.games);
 }
 
-/** SAN list for a stored PGN (first 16 plies max, via replaySanLineToOpeningMoves). */
+/** SAN list for a stored PGN (first 24 plies max, via replaySanLineToOpeningMoves). */
 function sansFromPgn(pgn: string): string[] {
   if (!pgn) return [];
   const chess = new Chess();
@@ -212,7 +228,7 @@ function sansFromPgn(pgn: string): string[] {
   }
 }
 
-/** Worst early slip (≥100cp drop within the first 16 plies) from a fetched analysis. */
+/** Worst slip (≥100cp drop within the first 24 plies) from a fetched analysis. */
 function leakFromAnalysis(
   analysis: GameAnalysisResult | undefined,
 ): RepertoireLine['leakMove'] {
@@ -220,7 +236,7 @@ function leakFromAnalysis(
   let worst: RepertoireLine['leakMove'];
   for (const m of analysis.flaggedMoves) {
     const dropCp = m.evalDrop ?? 0;
-    if (m.ply > MAX_QUIZ_PLIES || dropCp < 100) continue;
+    if (m.ply > LEAK_SEARCH_PLIES || dropCp < 100) continue;
     if (!worst || dropCp > worst.evalDropCp) {
       worst = {
         ply: m.ply,
@@ -241,7 +257,7 @@ function worstLeakFromDrops(
   let worst: RepertoireLine['leakMove'];
   for (const drop of drops) {
     const dropCp = drop.evalDropCp ?? 0;
-    if (dropCp >= 100 && drop.ply <= MAX_QUIZ_PLIES) {
+    if (dropCp >= 100 && drop.ply <= LEAK_SEARCH_PLIES) {
       if (!worst || dropCp > worst.evalDropCp) {
         worst = {
           ply: drop.ply,
@@ -269,7 +285,7 @@ function findLocalLineMoves(
   let best: { moves: ParsedOpeningMove[]; leakMove?: RepertoireLine['leakMove'] } | null = null;
   for (const g of games) {
     if (g.playerColor !== color || (g.opening || 'Standard Game') !== opening) continue;
-    const moves = (g.openingMoves ?? []).slice(0, MAX_QUIZ_PLIES);
+    const moves = (g.openingMoves ?? []).slice(0, MAX_LINE_PLIES);
     if (moves.length < 4) continue;
     if (!best || moves.length > best.moves.length) {
       best = { moves, leakMove: worstLeakFromDrops(g.openingDrops) };
@@ -307,7 +323,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 /**
  * Load one line's quiz moves. First tries the archive's example game ids
- * via the existing fetch-games proxy (PGN → first 16 plies), then the
+ * via the existing fetch-games proxy (PGN → first 24 plies), then the
  * local fallback above. Never invents moves: when nothing yields a
  * usable move list the line reports `unavailable` with an honest note.
  * The fetch is hard-capped by LINE_MOVES_TIMEOUT_MS: a timeout falls
@@ -332,7 +348,7 @@ async function loadLineMoves(
           const game = gameById.get(id);
           if (!game?.pgn) continue;
           const moves = replaySanLineToOpeningMoves(
-            sansFromPgn(game.pgn).slice(0, MAX_QUIZ_PLIES),
+            sansFromPgn(game.pgn).slice(0, MAX_LINE_PLIES),
           );
           if (moves.length < 4) continue;
           return {
@@ -369,13 +385,35 @@ function uciFromSan(fen: string, san: string): { from: string; to: string } | nu
 }
 
 /**
+ * The refutation: what actually punishes your old move. `scoreCp` /
+ * `mate` are from YOUR perspective after your move + the opponent's
+ * best reply (the engine's score at that point is the opponent's, so
+ * it is negated). `pvSans` is the principal variation after your move
+ * (opponent's reply first), up to 4 plies. `note` is a plain-language
+ * line derived from that variation (material won, check, mate) — or
+ * null when the line supports no specific claim. Absent when the
+ * refutation could not be computed; the fix still stands without it.
+ */
+export interface LeakRefutation {
+  replySan: string;
+  replyUci: string;
+  scoreCp: number;
+  mate: number | null;
+  pvSans: string[];
+  note: string | null;
+}
+
+/**
  * The engine's correction for a leak: the best move at the leak
  * position, from the on-device Stockfish (depth 12, the same depth as
  * game analysis). `scoreCp` is the engine's evaluation of the leak
  * position from the side-to-move's perspective — i.e. how the position
  * stands for you after the best move. `replySan` is the opponent's
  * best reply after the correction, so the drill can continue from the
- * corrected position instead of ending at the fix.
+ * corrected position instead of ending at the fix. `fixPvSans` is the
+ * principal variation after the fix (opponent's reply first), so the
+ * fix can be stepped through on the board. `refutation` is what
+ * punishes your old move, when it could be computed.
  */
 type LeakCorrection =
   | { status: 'loading' }
@@ -387,14 +425,17 @@ type LeakCorrection =
       mate: number | null;
       replySan?: string;
       replyUci?: string;
+      fixPvSans: string[];
+      refutation?: LeakRefutation;
     }
   | { status: 'unavailable'; note: string }
   | { status: 'none'; note: string };
 
 /** Engine depth for leak corrections (same as game analysis). */
 const CORRECTION_DEPTH = 12;
-/** Hard ceiling for one line's correction (best move + opponent reply). */
-const CORRECTION_TIMEOUT_MS = 30_000;
+/** Hard ceiling for one line's correction (best move + opponent reply
+    + refutation — three depth-12 searches). */
+const CORRECTION_TIMEOUT_MS = 45_000;
 
 /** "7...Be6" / "12. Nf3" — move number + SAN. */
 export function moveLabel(moveNumber: number, color: PlayerColor, san: string): string {
@@ -421,6 +462,217 @@ export function sanFromUci(fen: string, uci: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Eval for the player as words: "+0.35", "-1.24", or "mate in 3 for White". */
+export function formatPlayerEval(
+  scoreCp: number,
+  mate: number | null,
+  opponentName: string,
+): string {
+  if (mate !== null) {
+    return mate < 0 ? `mate in ${-mate} for ${opponentName}` : `#${mate}`;
+  }
+  return formatEngineScore(scoreCp, null);
+}
+
+/** One comparable number for an eval: mate dominates, in centipawns. */
+function effectiveCp(scoreCp: number, mate: number | null): number {
+  if (mate !== null) return mate > 0 ? 100_000 : -100_000;
+  return scoreCp;
+}
+
+/** "7...Be6 8. f4! 9. Nf3" — SAN list with move numbers, starting at
+    `startMoveNumber`/`startColor`. `bangIndex` marks the punishing
+    move with "!" (the opponent's best reply in a refutation). */
+export function formatContinuationSans(
+  startMoveNumber: number,
+  startColor: PlayerColor,
+  sans: string[],
+  bangIndex: number | null = null,
+): string {
+  const parts: string[] = [];
+  let moveNumber = startMoveNumber;
+  let color = startColor;
+  sans.forEach((san, i) => {
+    const label =
+      color === 'white'
+        ? `${moveNumber}. ${san}`
+        : parts.length === 0
+          ? `${moveNumber}...${san}`
+          : san;
+    parts.push(i === bangIndex ? `${label}!` : label);
+    if (color === 'black') moveNumber += 1;
+    color = color === 'white' ? 'black' : 'white';
+  });
+  return parts.join(' ');
+}
+
+export interface ContinuationStep {
+  san: string;
+  fenAfter: string;
+}
+
+/** Replay `sans` from `fenBefore`, stopping at the first illegal move.
+    Every returned SAN is legal in its position — the step-through can
+    never show an invented move. */
+export function replayContinuation(fenBefore: string, sans: string[]): ContinuationStep[] {
+  const chess = new Chess(fenBefore);
+  const out: ContinuationStep[] = [];
+  for (const san of sans) {
+    try {
+      const moved = chess.move(san);
+      if (!moved) break;
+      out.push({ san: moved.san, fenAfter: chess.fen() });
+    } catch {
+      break;
+    }
+  }
+  return out;
+}
+
+/** PV SANs that are actually legal in `fen`, up to `limit` — the
+    engine's PV is already converted from UCI, but replaying it guards
+    against a stale or truncated line. */
+export function validatedPvSans(fen: string, pvSans: string[], limit: number): string[] {
+  return replayContinuation(fen, pvSans.slice(0, limit)).map((s) => s.san);
+}
+
+const PIECE_VALUES: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9 };
+
+/**
+ * Plain-language note for a refutation, derived only from what the
+ * variation actually shows: material the opponent wins along the line,
+ * whether the punishing reply comes with check, or a forced mate.
+ * `sans` is your move followed by the opponent's principal variation
+ * (reply first). Returns null when the line supports no specific claim
+ * — the eval numbers then speak for themselves instead of an invented
+ * tactical story.
+ */
+export function deriveRefutationNote(
+  fenBefore: string,
+  sans: string[],
+  playerColor: PlayerColor,
+  mate: number | null,
+): string | null {
+  const opponentColor = playerColor === 'white' ? 'black' : 'white';
+  const opponentName = opponentColor === 'white' ? 'White' : 'Black';
+  // mate is from the player's perspective: negative means the player is mated.
+  if (mate !== null && mate < 0) {
+    return `${opponentName} has mate in ${-mate} after your move.`;
+  }
+  const chess = new Chess(fenBefore);
+  const playerPiece = playerColor === 'white' ? 'w' : 'b';
+  const capturedByOpponent: string[] = [];
+  const capturedByPlayer: string[] = [];
+  let replyGivesCheck = false;
+  for (let i = 0; i < sans.length; i++) {
+    let moved;
+    try {
+      moved = chess.move(sans[i]);
+    } catch {
+      break;
+    }
+    if (!moved) break;
+    if (moved.captured) {
+      if (moved.color === playerPiece) capturedByPlayer.push(moved.captured);
+      else capturedByOpponent.push(moved.captured);
+    }
+    // The punishing reply is the second move of the variation (your
+    // move, then the opponent's reply); it gives check when the side
+    // to move afterwards is in check.
+    if (i === 1 && chess.inCheck()) replyGivesCheck = true;
+  }
+  const value = (pieces: string[]) =>
+    pieces.reduce((sum, p) => sum + (PIECE_VALUES[p] ?? 0), 0);
+  const oppGain = value(capturedByOpponent) - value(capturedByPlayer);
+  const has = (pieces: string[], p: string) => pieces.includes(p);
+  let material: string | null = null;
+  if (oppGain >= 1) {
+    if (
+      has(capturedByOpponent, 'r') &&
+      (has(capturedByPlayer, 'n') || has(capturedByPlayer, 'b')) &&
+      oppGain === 2
+    ) {
+      material = 'wins the exchange';
+    } else if (
+      oppGain === 1 &&
+      capturedByOpponent.length === 1 &&
+      capturedByOpponent[0] === 'p' &&
+      capturedByPlayer.length === 0
+    ) {
+      material = 'wins a pawn';
+    } else if (
+      oppGain === 2 &&
+      capturedByOpponent.every((p) => p === 'p') &&
+      capturedByPlayer.length === 0
+    ) {
+      material = 'wins two pawns';
+    } else if (
+      oppGain === 3 &&
+      capturedByOpponent.length === 1 &&
+      capturedByPlayer.length === 0
+    ) {
+      material = 'wins a minor piece';
+    } else if (
+      oppGain === 5 &&
+      capturedByOpponent.length === 1 &&
+      capturedByPlayer.length === 0
+    ) {
+      material = 'wins a rook';
+    } else if (
+      oppGain === 9 &&
+      capturedByOpponent.length === 1 &&
+      capturedByPlayer.length === 0
+    ) {
+      material = 'wins the queen';
+    } else {
+      material = `wins about ${oppGain} pawns of material`;
+    }
+  }
+  const parts: string[] = [];
+  if (material) parts.push(`${opponentName} ${material}.`);
+  if (replyGivesCheck) parts.push('The reply comes with check.');
+  if (parts.length === 0) return null;
+  return parts.join(' ');
+}
+
+export interface DrillSlice {
+  moves: ParsedOpeningMove[];
+  startFen: string;
+  /** True when the drill jumps in mid-line instead of from move 1. */
+  startedMidLine: boolean;
+  /** Ply the drill starts at (1 = from the beginning). */
+  startPly: number;
+}
+
+/**
+ * Where a leak line's drill starts. A shallow leak drills from the
+ * beginning, as before. A deep leak jumps in DRILL_CONTEXT_PLIES
+ * before the slip — replaying 20 plies of memorised moves to reach
+ * one mistake is not practice, it is recital. The opening up to the
+ * jump-in point is context, not part of the quiz.
+ */
+export function sliceDrillMoves(
+  moves: ParsedOpeningMove[],
+  leak: RepertoireLine['leakMove'] | undefined,
+  contextPlies: number = DRILL_CONTEXT_PLIES,
+  fullStartMaxPly: number = DRILL_FULL_START_MAX_PLY,
+): DrillSlice {
+  if (!leak || leak.ply <= fullStartMaxPly || moves.length === 0) {
+    return { moves, startFen: STARTING_FEN, startedMidLine: false, startPly: 1 };
+  }
+  const startPly = Math.max(1, leak.ply - contextPlies);
+  const startIdx = moves.findIndex((m) => m.ply >= startPly);
+  if (startIdx <= 0) {
+    return { moves, startFen: STARTING_FEN, startedMidLine: false, startPly: 1 };
+  }
+  return {
+    moves: moves.slice(startIdx),
+    startFen: moves[startIdx].fenBefore,
+    startedMidLine: true,
+    startPly: moves[startIdx].ply,
+  };
 }
 
 /** Build one ParsedOpeningMove by playing `san` from `fenBefore`. */
@@ -527,10 +779,15 @@ export function buildDrillMoves(
 
 /**
  * Ask the on-device Stockfish for the best move at the leak position
- * (and the opponent's best reply after it). Returns 'unavailable' when
- * the engine cannot evaluate, and 'none' when the engine agrees with
- * your move — no correction to teach. Never invents a move: every SAN
- * is validated as legal in its position.
+ * (and the opponent's best reply after it), plus the refutation: what
+ * the opponent's best reply is after YOUR old move, and how bad the
+ * position gets — so the trainer can show why the old move is bad,
+ * not just that it is. Returns 'unavailable' when the engine cannot
+ * evaluate, and 'none' when the engine agrees with your move — no
+ * correction to teach. Never invents a move: every SAN is validated
+ * as legal in its position. A refutation that fails (or that a fresh
+ * eval does not actually show as worse than the fix) is dropped
+ * silently — the correction still stands without it.
  */
 export async function computeLeakCorrection(
   moves: ParsedOpeningMove[],
@@ -586,6 +843,7 @@ export async function computeLeakCorrection(
   // the correction itself still stands and the drill ends after it.
   let replySan: string | undefined;
   let replyUci: string | undefined;
+  let fixPvSans: string[] = [];
   try {
     const replyRes = await evaluate(fix.fenAfter);
     const rUci = legalMoveUci(fix.fenAfter, replyRes.bestMoveUci);
@@ -594,8 +852,50 @@ export async function computeLeakCorrection(
       replyUci = rUci;
       replySan = rSan;
     }
+    fixPvSans = validatedPvSans(fix.fenAfter, replyRes.pvSan ?? [], 4);
   } catch {
     // No reply: the drill ends after the correction.
+  }
+  // The refutation: play YOUR old move, then ask the engine what the
+  // opponent does to you. The engine's score there is the opponent's
+  // perspective, so it is negated to yours. Only kept when the fresh
+  // eval actually shows the old move as worse than the fix.
+  let refutation: LeakRefutation | undefined;
+  const oldMove = moveFromFen(
+    leakMove.fenBefore,
+    leak.san,
+    leak.ply,
+    leak.moveNumber,
+    leakMove.color,
+  );
+  if (oldMove) {
+    try {
+      const refRes = await evaluate(oldMove.fenAfter);
+      const refUci = legalMoveUci(oldMove.fenAfter, refRes.bestMoveUci);
+      const refSan = refUci ? sanFromUci(oldMove.fenAfter, refUci) : null;
+      if (refUci && refSan) {
+        const refScoreCp = -refRes.scoreCp;
+        const refMate = refRes.mate !== null ? -refRes.mate : null;
+        const pvSans = validatedPvSans(oldMove.fenAfter, refRes.pvSan ?? [], 4);
+        if (effectiveCp(refScoreCp, refMate) < effectiveCp(res.scoreCp, res.mate)) {
+          refutation = {
+            replySan: refSan,
+            replyUci: refUci,
+            scoreCp: refScoreCp,
+            mate: refMate,
+            pvSans,
+            note: deriveRefutationNote(
+              leakMove.fenBefore,
+              [leak.san, ...pvSans],
+              leakMove.color,
+              refMate,
+            ),
+          };
+        }
+      }
+    } catch {
+      // No refutation: the correction still stands.
+    }
   }
   return {
     status: 'ready',
@@ -605,6 +905,8 @@ export async function computeLeakCorrection(
     mate: res.mate,
     replySan,
     replyUci,
+    fixPvSans,
+    refutation,
   };
 }
 
@@ -715,13 +1017,25 @@ export function OpeningRepertoireTrainer({
   // The drill line: your moves up to the leak, then the engine's fix
   // instead of your old move, then the opponent's best reply, then the
   // rest of your game line where it is still legal. Without a ready
-  // correction the drill is your line as played.
-  const drillMoves = useMemo((): ParsedOpeningMove[] => {
-    if (!activeLine) return [];
+  // correction the drill is your line as played (first 16 plies).
+  // A deep leak jumps in a few plies before the slip instead of
+  // replaying the whole opening to reach it.
+  const drillSlice = useMemo((): DrillSlice => {
+    if (!activeLine) {
+      return { moves: [], startFen: STARTING_FEN, startedMidLine: false, startPly: 1 };
+    }
     const leak = activeLine.leakMove;
-    if (!leak || correction?.status !== 'ready') return activeLine.moves;
-    return buildDrillMoves(activeLine.moves, leak, correction);
+    if (!leak || correction?.status !== 'ready') {
+      return {
+        moves: activeLine.moves.slice(0, MAX_QUIZ_PLIES),
+        startFen: STARTING_FEN,
+        startedMidLine: false,
+        startPly: 1,
+      };
+    }
+    return sliceDrillMoves(buildDrillMoves(activeLine.moves, leak, correction), leak);
   }, [activeLine, correction]);
+  const drillMoves = drillSlice.moves;
 
   // The drill cannot start while a leak's fix is still being computed:
   // the board waits for the correction (or its honest "no fix" note)
@@ -844,6 +1158,13 @@ export function OpeningRepertoireTrainer({
   const [runComplete, setRunComplete] = useState(false);
   /** The engine's fix was played during this run (leak lines only). */
   const [correctionPlayed, setCorrectionPlayed] = useState(false);
+  /**
+   * The "why" step-through: which continuation is on the board and how
+   * far through it. 'old' = your move + the opponent's punishing reply;
+   * 'fix' = the engine's fix + the opponent's best reply. Null = the
+   * normal drill. Stepping through never changes the drill state.
+   */
+  const [whyView, setWhyView] = useState<{ kind: 'old' | 'fix'; step: number } | null>(null);
   const [feedback, setFeedback] = useState<{
     kind: 'correct' | 'wrong' | 'leak' | 'engine';
     title: string;
@@ -860,6 +1181,7 @@ export function OpeningRepertoireTrainer({
     setShowHint(false);
     setRunComplete(false);
     setCorrectionPlayed(false);
+    setWhyView(null);
     setFeedback(null);
     setCheckingEngine(false);
     recordedRunRef.current = null;
@@ -891,13 +1213,61 @@ export function OpeningRepertoireTrainer({
   const isPlayerTurn = Boolean(drillLine && currentMove && currentMove.color === drillLine.color);
   const currentFen = useMemo(() => {
     if (!drillLine) return STARTING_FEN;
-    if (plyIndex <= 0) return STARTING_FEN;
+    if (plyIndex <= 0) return drillSlice.startFen;
     return drillLine.moves[plyIndex - 1]?.fenAfter ?? STARTING_FEN;
-  }, [drillLine, plyIndex]);
+  }, [drillLine, plyIndex, drillSlice]);
+
+  // Step-through continuations for the "why" panel: your move + the
+  // opponent's punishing reply (and PV), and the fix + the opponent's
+  // best reply. Both replayed from the leak position, so every step is
+  // a legal move on the board.
+  const whyContinuations = useMemo((): {
+    old: ContinuationStep[];
+    fix: ContinuationStep[];
+    leakFenBefore: string;
+  } | null => {
+    if (!activeLine?.leakMove || correction?.status !== 'ready') return null;
+    const leak = activeLine.leakMove;
+    const leakMove = activeLine.moves[leak.ply - 1];
+    if (!leakMove) return null;
+    const fenBefore = leakMove.fenBefore;
+    const oldSans = correction.refutation
+      ? [leak.san, ...correction.refutation.pvSans]
+      : [leak.san];
+    const fixSans = [correction.bestSan, ...correction.fixPvSans];
+    return {
+      old: replayContinuation(fenBefore, oldSans),
+      fix: replayContinuation(fenBefore, fixSans),
+      leakFenBefore: fenBefore,
+    };
+  }, [activeLine, correction]);
+
+  const whySteps = whyView && whyContinuations ? whyContinuations[whyView.kind] : null;
+  const whyFen =
+    whyView && whyContinuations
+      ? whyView.step === 0
+        ? whyContinuations.leakFenBefore
+        : (whySteps?.[whyView.step - 1]?.fenAfter ?? whyContinuations.leakFenBefore)
+      : null;
+  // The board shows the why step-through while it is active, otherwise
+  // the drill position.
+  const boardFen = whyFen ?? currentFen;
+
+  // Labels for the why panel: the leak, the opponent's punishing reply,
+  // and the fix — all from the ready correction.
+  const leakForWhy = activeLine?.leakMove ?? null;
+  const refutationForWhy =
+    correction?.status === 'ready' ? (correction.refutation ?? null) : null;
+  const opponentColorForWhy: PlayerColor =
+    activeLine?.color === 'white' ? 'black' : 'white';
+  const opponentNameForWhy = opponentColorForWhy === 'white' ? 'White' : 'Black';
+  const replyMoveNumberForWhy = leakForWhy
+    ? Math.floor((leakForWhy.ply + 1) / 2) + 1
+    : 1;
 
   // Auto-play opponent's move cleanly
   useEffect(() => {
-    if (!drillLine || runComplete || !currentMove) return;
+    if (!drillLine || runComplete || !currentMove || whyView) return;
     if (currentMove.color === drillLine.color) return;
 
     const timer = window.setTimeout(() => {
@@ -910,7 +1280,7 @@ export function OpeningRepertoireTrainer({
     }, 360);
 
     return () => window.clearTimeout(timer);
-  }, [drillLine, currentMove, plyIndex, runComplete]);
+  }, [drillLine, currentMove, plyIndex, runComplete, whyView]);
 
   // Record mastery when run completes — mastery requires
   // MASTERED_CONSECUTIVE_RUNS perfect runs in a row, not one lucky run.
@@ -1021,10 +1391,17 @@ export function OpeningRepertoireTrainer({
         setMistakesInRun((m) => m + 1);
         setStreak(0);
         const fixCoords = uciFromSan(currentFen, fix.bestSan);
+        const refutation = fix.refutation;
+        const opponentColor: PlayerColor =
+          currentMove.color === 'white' ? 'black' : 'white';
+        const opponentName = opponentColor === 'white' ? 'White' : 'Black';
         setFeedback({
           kind: 'leak',
           title: `That's your old move — ${moveLabel(leak.moveNumber, currentMove.color, leak.san)} cost ${(leak.evalDropCp / 100).toFixed(2)} pawns`,
-          detail: `Play ${moveLabel(currentMove.moveNumber, currentMove.color, fix.bestSan)} instead — Stockfish keeps you at ${formatEngineScore(fix.scoreCp, fix.mate)} after it.`,
+          detail:
+            refutation
+              ? `After it ${opponentName} plays ${moveLabel(Math.floor((leak.ply + 1) / 2) + 1, opponentColor, refutation.replySan)} and you're at ${formatPlayerEval(refutation.scoreCp, refutation.mate, opponentName)}${refutation.note ? ` — ${refutation.note}` : ''} Play ${moveLabel(currentMove.moveNumber, currentMove.color, fix.bestSan)} instead.`
+              : `Play ${moveLabel(currentMove.moveNumber, currentMove.color, fix.bestSan)} instead — Stockfish keeps you at ${formatEngineScore(fix.scoreCp, fix.mate)} after it.`,
           arrow: fixCoords
             ? { startSquare: fixCoords.from, endSquare: fixCoords.to, color: '#16A34A' }
             : undefined,
@@ -1174,7 +1551,7 @@ export function OpeningRepertoireTrainer({
 
   const { onSquareClick, onPieceDrop, squareStyles } = useClickToMove({
     fen: currentFen,
-    enabled: isPlayerTurn && !runComplete && !checkingEngine,
+    enabled: isPlayerTurn && !runComplete && !checkingEngine && !whyView,
     turnColor: activeLine?.color,
     onMove: (from, to) => handleDrop(from, to),
   });
@@ -1371,8 +1748,9 @@ export function OpeningRepertoireTrainer({
                       …
                     </p>
                     <p className="mt-1 text-xs text-[#6B7280]">
-                      Stockfish is checking the best move for that exact position, on this
-                      device — the drill teaches the fix, not your old move.
+                      Stockfish is checking the best move — and what punishes your old one —
+                      for that exact position, on this device. The drill teaches the fix, not
+                      your old move.
                     </p>
                   </div>
                 ) : drillLine ? (
@@ -1394,6 +1772,14 @@ export function OpeningRepertoireTrainer({
                     </span>
                   </div>
                 </div>
+
+                {drillSlice.startedMidLine && drillLine && (
+                  <p className="text-[11px] text-[#5C6470]">
+                    Jumped in at move {Math.floor((drillSlice.startPly + 1) / 2)} — the
+                    opening before that is context, not part of the quiz; the drill starts a
+                    few moves before the slip.
+                  </p>
+                )}
 
                 {/* The fix for this line's slip, from the on-device engine —
                     shown before the drill starts, so you know what you are
@@ -1418,7 +1804,135 @@ export function OpeningRepertoireTrainer({
                       . Your move cost {(activeLine.leakMove.evalDropCp / 100).toFixed(2)}{' '}
                       pawns — Stockfish keeps you at{' '}
                       {formatEngineScore(correction.scoreCp, correction.mate)} after the fix.
+                      {refutationForWhy && (
+                        <>
+                          {' '}After your{' '}
+                          {moveLabel(
+                            activeLine.leakMove.moveNumber,
+                            activeLine.color,
+                            activeLine.leakMove.san,
+                          )}
+                          , {opponentNameForWhy} plays{' '}
+                          {moveLabel(
+                            replyMoveNumberForWhy,
+                            opponentColorForWhy,
+                            refutationForWhy.replySan,
+                          )}
+                          ! and the eval falls to{' '}
+                          {formatPlayerEval(
+                            refutationForWhy.scoreCp,
+                            refutationForWhy.mate,
+                            opponentNameForWhy,
+                          )}
+                          .
+                        </>
+                      )}
                     </div>
+                  </div>
+                )}
+
+                {/* Why your move is bad: both continuations side by side,
+                    steppable on the board. Your move + the opponent's
+                    punishing reply (and what it wins), next to the fix +
+                    the opponent's best reply. Nothing here is invented:
+                    every move comes from the on-device engine. */}
+                {activeLine.leakMove && correction?.status === 'ready' && (
+                  <div className="rounded-lg bg-[#FFFBEB] border border-[#FDE68A] px-3.5 py-3 text-xs text-[#92400E] space-y-2">
+                    <div className="font-semibold text-[#78350F]">
+                      Why is{' '}
+                      {moveLabel(
+                        activeLine.leakMove.moveNumber,
+                        activeLine.color,
+                        activeLine.leakMove.san,
+                      )}{' '}
+                      bad?
+                    </div>
+                    {refutationForWhy ? (
+                      <>
+                        <p className="leading-relaxed">
+                          Your{' '}
+                          {moveLabel(
+                            activeLine.leakMove.moveNumber,
+                            activeLine.color,
+                            activeLine.leakMove.san,
+                          )}{' '}
+                          lets {opponentNameForWhy} play{' '}
+                          {moveLabel(
+                            replyMoveNumberForWhy,
+                            opponentColorForWhy,
+                            refutationForWhy.replySan,
+                          )}
+                          ! — the eval falls to{' '}
+                          {formatPlayerEval(
+                            refutationForWhy.scoreCp,
+                            refutationForWhy.mate,
+                            opponentNameForWhy,
+                          )}
+                          .{refutationForWhy.note ? ` ${refutationForWhy.note}` : ''}
+                        </p>
+                        <p className="leading-relaxed">
+                          The fix{' '}
+                          {moveLabel(
+                            activeLine.leakMove.moveNumber,
+                            activeLine.color,
+                            correction.bestSan,
+                          )}{' '}
+                          keeps you at{' '}
+                          {formatEngineScore(correction.scoreCp, correction.mate)} against{' '}
+                          {opponentNameForWhy}&rsquo;s best{' '}
+                          {correction.replySan
+                            ? moveLabel(
+                                replyMoveNumberForWhy,
+                                opponentColorForWhy,
+                                correction.replySan,
+                              )
+                            : 'reply'}
+                          .
+                        </p>
+                        <p className="font-mono text-[11px] text-[#78350F] leading-relaxed">
+                          Your line:{' '}
+                          {formatContinuationSans(
+                            activeLine.leakMove.moveNumber,
+                            activeLine.color,
+                            [activeLine.leakMove.san, ...refutationForWhy.pvSans],
+                            1,
+                          )}
+                          <br />
+                          Fixed line:{' '}
+                          {formatContinuationSans(
+                            activeLine.leakMove.moveNumber,
+                            activeLine.color,
+                            [correction.bestSan, ...correction.fixPvSans],
+                          )}
+                        </p>
+                        <div className="flex flex-wrap gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setWhyView({ kind: 'old', step: 0 })}
+                            className="h-8 px-3 inline-flex items-center gap-1.5 rounded-lg border border-[#D1D5DB] bg-white text-[#14171A] font-medium hover:bg-[#F3F4F6] cursor-pointer"
+                          >
+                            Step through your move
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setWhyView({ kind: 'fix', step: 0 })}
+                            className="h-8 px-3 inline-flex items-center gap-1.5 rounded-lg border border-[#D1D5DB] bg-white text-[#14171A] font-medium hover:bg-[#F3F4F6] cursor-pointer"
+                          >
+                            Step through the fix
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <p className="leading-relaxed">
+                        Stockfish could not show what punishes{' '}
+                        {moveLabel(
+                          activeLine.leakMove.moveNumber,
+                          activeLine.color,
+                          activeLine.leakMove.san,
+                        )}{' '}
+                        — the fix above still stands, and the drill teaches it.
+                      </p>
+                    )}
                   </div>
                 )}
                 {activeLine.leakMove && correction?.status === 'unavailable' && (
@@ -1470,9 +1984,9 @@ export function OpeningRepertoireTrainer({
                   <Chessboard
                     options={{
                       id: 'repertoire-trainer-board',
-                      position: currentFen,
+                      position: boardFen,
                       boardOrientation: activeLine.color,
-                      allowDragging: isPlayerTurn && !runComplete && !checkingEngine,
+                      allowDragging: isPlayerTurn && !runComplete && !checkingEngine && !whyView,
                       onSquareClick,
                       onPieceDrop,
                       squareStyles,
@@ -1485,7 +1999,50 @@ export function OpeningRepertoireTrainer({
                   />
                 </div>
 
-                {/* Action row */}
+                {/* Action row — replaced by the step-through controls while
+                    the why view is on the board. */}
+                {whyView ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2">
+                    <div className="text-xs font-medium text-[#78350F]">
+                      {whyView.kind === 'old' ? 'Your move' : 'The fix'} — step{' '}
+                      {whyView.step} of {whySteps?.length ?? 0}
+                      {whyView.step > 0 && whySteps?.[whyView.step - 1]
+                        ? `: ${whySteps[whyView.step - 1].san} played`
+                        : ': starting position'}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={whyView.step === 0}
+                        onClick={() =>
+                          setWhyView((v) => (v ? { ...v, step: Math.max(0, v.step - 1) } : v))
+                        }
+                        className="h-8 px-3 rounded-lg border border-[#D1D5DB] bg-white text-xs font-medium text-[#14171A] hover:bg-[#F3F4F6] disabled:opacity-45 cursor-pointer"
+                      >
+                        ← Prev
+                      </button>
+                      <button
+                        type="button"
+                        disabled={whyView.step >= (whySteps?.length ?? 0)}
+                        onClick={() =>
+                          setWhyView((v) =>
+                            v ? { ...v, step: Math.min(whySteps?.length ?? 0, v.step + 1) } : v,
+                          )
+                        }
+                        className="h-8 px-3 rounded-lg border border-[#D1D5DB] bg-white text-xs font-medium text-[#14171A] hover:bg-[#F3F4F6] disabled:opacity-45 cursor-pointer"
+                      >
+                        Next →
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setWhyView(null)}
+                        className="h-8 px-3.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
+                      >
+                        Back to drill
+                      </button>
+                    </div>
+                  </div>
+                ) : (
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -1530,9 +2087,16 @@ export function OpeningRepertoireTrainer({
                     <ChevronRight size={13} />
                   </button>
                 </div>
+                )}
 
                 {/* Feedback banner */}
-                {runComplete ? (
+                {whyView ? (
+                  <p className="text-xs text-[#5C6470]">
+                    Stepping through {whyView.kind === 'old' ? 'your move' : 'the fix'} — use
+                    Prev / Next to walk the line on the board, then Back to drill to resume
+                    the quiz.
+                  </p>
+                ) : runComplete ? (
                   <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-3.5 py-3 flex items-start gap-2.5 text-xs text-[#14532D]">
                     <Trophy size={16} className="shrink-0 mt-0.5 text-[#15803D]" />
                     <div>
@@ -1712,7 +2276,7 @@ export function OpeningRepertoireTrainer({
                         if (loaded?.status === 'ready') {
                           return (
                             <div className="mt-1 text-[11px] text-[#5C6470]">
-                              No leak in the first 16 plies — drill your line as played
+                              No leak in the first 24 plies — drill your line as played
                             </div>
                           );
                         }
