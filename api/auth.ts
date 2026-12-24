@@ -160,6 +160,30 @@ function checkCommonClaims(
   return { uid: payload.sub, expiresAtMs };
 }
 
+/**
+ * Non-sensitive reason why the tokeninfo claims failed checkCommonClaims,
+ * for Vercel function logs only. Never includes the token; the `aud` value
+ * is a Firebase project id (public, in the committed client config) and
+ * the uid is not logged here either — only which check failed.
+ */
+function describeClaimFailure(
+  payload: Record<string, unknown>,
+  projectId: string,
+): string {
+  if (payload.aud !== projectId)
+    return `aud mismatch (expected ${projectId}, got ${String(payload.aud ?? 'missing')})`;
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`)
+    return 'iss mismatch';
+  if (typeof payload.sub !== 'string' || !payload.sub || payload.sub.length > 128)
+    return 'missing/invalid sub';
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp))
+    return 'missing/invalid exp';
+  if ((payload.exp as number) * 1000 <= Date.now()) return 'token expired (exp in the past)';
+  if (typeof payload.iat === 'number' && (payload.iat as number) * 1000 > Date.now() + 60_000)
+    return 'iat in the future';
+  return 'unknown claim failure';
+}
+
 // Cache of verified tokens, keyed by SHA-256(token). Never stores the token.
 const verifiedCache = new Map<string, { uid: string; expiresAtMs: number }>();
 
@@ -211,11 +235,15 @@ async function verifyViaTokenInfo(token: string, projectId: string): Promise<str
   }
   if (!response.ok) {
     // Google says the token is invalid/expired (usually 400). Never surface
-    // Google's body: it can echo token details.
+    // Google's body: it can echo token details. Log only the status so the
+    // next log read can tell a tokeninfo rejection apart from a local
+    // claims-check failure below.
+    console.warn('[auth] tokeninfo rejected token', { status: response.status });
     throw new AuthError('Invalid or expired sign-in token. Please sign in again.', 401);
   }
   const claims = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   if (!claims) {
+    console.warn('[auth] tokeninfo returned no claims JSON');
     throw new AuthError('Invalid or expired sign-in token. Please sign in again.', 401);
   }
   const checked = checkCommonClaims(
@@ -223,6 +251,10 @@ async function verifyViaTokenInfo(token: string, projectId: string): Promise<str
     projectId,
   );
   if (!checked) {
+    console.warn('[auth] token claims failed check', {
+      reason: describeClaimFailure(claims, projectId),
+      projectId,
+    });
     throw new AuthError('Invalid or expired sign-in token. Please sign in again.', 401);
   }
   cachePut(token, checked.uid, checked.expiresAtMs);
