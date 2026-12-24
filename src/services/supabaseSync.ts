@@ -471,6 +471,59 @@ function asGameRecord(value: unknown): StoredGameRecord | null {
   };
 }
 
+/**
+ * Validate the flagged-moves array of a fetched analysis. The old code
+ * cast the server array wholesale, so a server-built analysis (whose
+ * flagged moves carry no `id` — see api/supabase.ts) left every move with
+ * `id === undefined`: the Review tab's flagged-move rows all shared the
+ * same key (React duplicate-key warning) and row selection never matched.
+ * Malformed entries (not an object, no numeric ply) are dropped instead
+ * of crashing the render that consumes them; every kept move gets a
+ * stable `id` (`<gameId>_ply_<ply>`, the same shape the browser-built
+ * analysis uses). Other fields are passed through untouched so a future
+ * server field (e.g. bestMoveSan) keeps flowing to the UI.
+ */
+function asFlaggedMoves(
+  value: unknown,
+  gameId: string,
+): GameAnalysisResult['flaggedMoves'] {
+  if (!Array.isArray(value)) return [];
+  const out: GameAnalysisResult['flaggedMoves'] = [];
+  for (const item of value) {
+    if (!isRecord(item)) continue;
+    const ply =
+      typeof item.ply === 'number' && Number.isFinite(item.ply) ? item.ply : null;
+    if (ply === null) continue;
+    const evalBeforeCp =
+      typeof item.evalBeforeCp === 'number' ? item.evalBeforeCp : 0;
+    const evalAfterCp = typeof item.evalAfterCp === 'number' ? item.evalAfterCp : 0;
+    out.push({
+      ...(item as unknown as Record<string, unknown>),
+      id:
+        typeof item.id === 'string' && item.id.length > 0
+          ? item.id
+          : `${gameId}_ply_${ply}`,
+      gameId,
+      ply,
+      moveNumber:
+        typeof item.moveNumber === 'number'
+          ? item.moveNumber
+          : Math.floor(ply / 2) + 1,
+      playedMoveSan:
+        typeof item.playedMoveSan === 'string' ? item.playedMoveSan : '',
+      evalBeforeCp,
+      evalAfterCp,
+      evalDrop:
+        typeof item.evalDrop === 'number'
+          ? item.evalDrop
+          : evalBeforeCp - evalAfterCp,
+      classification: item.classification === 'blunder' ? 'blunder' : 'mistake',
+      playerColor: item.playerColor === 'black' ? 'black' : 'white',
+    } as GameAnalysisResult['flaggedMoves'][number]);
+  }
+  return out;
+}
+
 function asAnalysisResult(value: unknown): GameAnalysisResult | null {
   if (!isRecord(value) || typeof value.gameId !== 'string' || !value.gameId) return null;
   return {
@@ -504,9 +557,7 @@ function asAnalysisResult(value: unknown): GameAnalysisResult | null {
     openingMoves: Array.isArray(value.openingMoves)
       ? (value.openingMoves as GameAnalysisResult['openingMoves'])
       : undefined,
-    flaggedMoves: Array.isArray(value.flaggedMoves)
-      ? (value.flaggedMoves as GameAnalysisResult['flaggedMoves'])
-      : [],
+    flaggedMoves: asFlaggedMoves(value.flaggedMoves, value.gameId),
     analyzedAt: typeof value.analyzedAt === 'number' ? value.analyzedAt : Date.now(),
   };
 }

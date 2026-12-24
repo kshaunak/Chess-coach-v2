@@ -399,9 +399,9 @@ export function BoardInspector({
 
   const position = useMemo(() => {
     if (!move) return STARTING_FEN;
-    if (hideSolution) return blindTryFen ?? move.fenBefore;
-    if (viewMode === 'before') return move.fenBefore;
-    if (viewMode === 'after') return move.fenAfter;
+    if (hideSolution) return blindTryFen ?? move.fenBefore ?? STARTING_FEN;
+    if (viewMode === 'before') return move.fenBefore ?? STARTING_FEN;
+    if (viewMode === 'after') return move.fenAfter ?? STARTING_FEN;
     if (activeSteps.length > 0) {
       if (lineStepIndex <= 0) return activeSteps[0].fenBefore;
       const clamped = Math.min(activeSteps.length - 1, lineStepIndex - 1);
@@ -430,7 +430,14 @@ export function BoardInspector({
     }
     const isBlunder = move.classification === 'blunder';
     const playedColor = isBlunder ? '#DC2626' : '#D97706';
-    const list = [
+    // Supabase-loaded flagged moves carry no from/to squares (the server
+    // stores only SAN + evals), so bestFrom/bestTo/playedFrom/playedTo
+    // are undefined. react-chessboard's Arrows calls `.match` on each
+    // square and throws during render on an undefined one — that crashed
+    // the whole app on first load as soon as the Review tab auto-selected
+    // the first flagged move. Only draw arrows whose squares are present;
+    // a missing arrow is far better than a crashed app.
+    const list: Array<{ startSquare: string; endSquare: string; color: string }> = [
       { startSquare: move.bestFrom, endSquare: move.bestTo, color: '#16A34A' },
       { startSquare: move.playedFrom, endSquare: move.playedTo, color: playedColor },
     ];
@@ -441,7 +448,16 @@ export function BoardInspector({
         color: blindFeedback.status === 'good' ? '#0284C7' : '#7C3AED',
       });
     }
-    return list;
+    // Final guard: never hand react-chessboard an arrow with a missing
+    // square — its Arrows component calls `.match` on each square and
+    // throws during render.
+    return list.filter(
+      (a) =>
+        typeof a.startSquare === 'string' &&
+        a.startSquare.length >= 2 &&
+        typeof a.endSquare === 'string' &&
+        a.endSquare.length >= 2,
+    );
   }, [activeSteps, blindFeedback, hideSolution, lineStepIndex, move, viewMode]);
 
   const squareStyles = useMemo(() => {

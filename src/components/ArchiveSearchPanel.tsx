@@ -246,6 +246,26 @@ export function ArchiveSearchPanel({
               {results.map((hit) => {
                 const pinned = pinnedIds.has(hit.gameId);
                 const openingText = openingLabel(hit);
+                // Render boundary: every value a row displays is coerced
+                // to a string/number here, so a malformed hit (e.g. a
+                // future server change returning an object field) can
+                // never crash the whole app with React error #310
+                // ("Objects are not valid as a React child"). The parser
+                // (asArchiveSearchHit) already coerces, this is the
+                // second line of defence at the point of render.
+                const dateText =
+                  typeof hit.date === 'string' ? hit.date : 'Unknown date';
+                const opponentText =
+                  typeof hit.opponent === 'string' && hit.opponent
+                    ? hit.opponent
+                    : 'Unknown';
+                const opponentRatingText =
+                  typeof hit.opponentRating === 'number' &&
+                  Number.isFinite(hit.opponentRating)
+                    ? String(hit.opponentRating)
+                    : '?';
+                const timeClassText =
+                  typeof hit.timeClass === 'string' ? hit.timeClass : 'rapid';
                 return (
                   <li key={hit.gameId} className="py-2 first:pt-0 last:pb-0">
                     <div className="flex flex-wrap items-center gap-2">
@@ -257,7 +277,7 @@ export function ArchiveSearchPanel({
                       >
                         <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
                           <span className="font-medium text-[#14171A] tabular-nums">
-                            {hit.date || 'Unknown date'}
+                            {dateText}
                           </span>
                           <span
                             className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${resultClass(hit.result)}`}
@@ -265,9 +285,9 @@ export function ArchiveSearchPanel({
                             {resultLabel(hit.result)}
                           </span>
                           <span className="text-[#374151]">
-                            vs {hit.opponent || 'Unknown'} ({hit.opponentRating || '?'})
+                            vs {opponentText} ({opponentRatingText})
                           </span>
-                          <span className="text-[#6B7280]">{hit.timeClass}</span>
+                          <span className="text-[#6B7280]">{timeClassText}</span>
                           {openingText && <span className="text-[#6B7280]">{openingText}</span>}
                           {hit.hasAnalysis ? (
                             <span className="text-[#166534]">Analysed</span>
@@ -323,6 +343,8 @@ export function ArchiveSearchPanel({
 }
 
 function openingLabel(hit: ArchiveSearchHit): string {
-  if (hit.opening && hit.ecoCode) return `${hit.opening} (${hit.ecoCode})`;
-  return hit.opening || hit.ecoCode || '';
+  const opening = typeof hit.opening === 'string' ? hit.opening : '';
+  const ecoCode = typeof hit.ecoCode === 'string' ? hit.ecoCode : '';
+  if (opening && ecoCode) return `${opening} (${ecoCode})`;
+  return opening || ecoCode || '';
 }

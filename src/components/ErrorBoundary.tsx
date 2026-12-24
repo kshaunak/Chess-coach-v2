@@ -11,8 +11,10 @@ interface ErrorBoundaryState {
 /**
  * Catches render errors anywhere below it instead of leaving Shaunak with a
  * blank white screen. Offers the two recoveries that actually help: reload,
- * or wipe local data (IndexedDB + localStorage) and reload. Cloud data in
- * Firestore is untouched by the wipe.
+ * or wipe local data (IndexedDB + localStorage) and reload. Cloud data is
+ * untouched by the wipe: games and analyses live in Supabase, and the small
+ * collections (settings, plans, notes, puzzles, snapshots, progress) live
+ * in Firestore.
  */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   state: ErrorBoundaryState = { error: null };
@@ -56,7 +58,8 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           <p className="text-sm text-[#5C6470] leading-relaxed">
             The app crashed while rendering. Your games and analyses are still saved locally — try
             reloading first. If the crash keeps happening, clearing local data usually fixes it
-            (your cloud-synced data in Firestore is not affected).
+            (your cloud-synced data is not affected — games and analyses live in Supabase,
+            settings and progress in Firestore).
           </p>
           <p className="text-xs font-mono text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-lg px-3 py-2 break-words">
             {error.message || 'Unknown render error'}

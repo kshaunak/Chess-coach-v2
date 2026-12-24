@@ -9,9 +9,19 @@ export function cpToPawns(cp: number): number {
   return Number((cp / 100).toFixed(2));
 }
 
-export function pvUciToSan(fen: string, pvUci: string[], limit = PV_SAN_LIMIT): string[] {
+export function pvUciToSan(
+  fen: string,
+  pvUci: string[] | undefined | null,
+  limit = PV_SAN_LIMIT,
+): string[] {
   const result: string[] = [];
-  if (!pvUci.length) return result;
+  // Supabase-loaded flagged moves carry no PV (the server stores only
+  // key moments), so callers pass `undefined` here. The old code read
+  // `pvUci.length` unguarded and threw inside BoardInspector's render
+  // (pvSanMoves useMemo) as soon as the Review tab auto-selected the
+  // first flagged move — the whole app crashed on first load with the
+  // error boundary. A missing PV is an empty line, not an exception.
+  if (!pvUci || pvUci.length === 0) return result;
   try {
     const chess = new Chess(fen);
     const maxMoves = Math.min(limit, pvUci.length);

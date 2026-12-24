@@ -237,6 +237,12 @@ function analysisRowToClient(
     const classification =
       typeof km.label === 'string' && km.label ? km.label : 'mistake';
     return {
+      // Stable id, same shape as the browser-built analysis
+      // (analysisService.ts): the Review tab keys flagged-move rows by it
+      // and uses it for selection. Omitting it left every Supabase-loaded
+      // flagged move with id `undefined` (duplicate-key warning, selection
+      // never highlighting).
+      id: `${gameId}_ply_${ply}`,
       gameId,
       ply,
       moveNumber: Math.floor(ply / 2) + 1,
