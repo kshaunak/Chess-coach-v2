@@ -222,7 +222,8 @@ export function BlunderList({
           )}
         </div>
       ) : (
-        <div className="overflow-x-auto">
+        <>
+        <div className="overflow-x-auto hidden md:block">
           <table className="w-full text-left border-collapse min-w-[600px]">
             <thead>
               <tr className="border-b border-[#E5E5E0] bg-[#FAF9F7] text-[11px] font-medium text-[#5C6470]">
@@ -331,6 +332,99 @@ export function BlunderList({
             </tbody>
           </table>
         </div>
+
+        {/* Mobile card list: the desktop table is min-w-[600px] inside a
+            horizontal scroll, so on a phone the Played / Best / Eval-drop
+            columns sat off-screen behind a scroll nobody discovers. These
+            stacked cards show the same move — type, opponent + date, move
+            number + played SAN, best SAN, eval drop — with no horizontal
+            scroll. Same `moves` array, same selection handler, same filter
+            / search / sort; the desktop table above is unchanged. */}
+        <div className="md:hidden divide-y divide-[#EFEFEA]">
+          {moves.map((move) => {
+            const isSelected = move.id === selectedMoveId;
+            const isBlunder = move.classification === 'blunder';
+            const ccClass = classifyFlaggedMoveChessCom(move);
+            const ccMeta = MOVE_CLASS_META[ccClass];
+            return (
+              <div
+                key={move.id}
+                onClick={() => onSelectMove(move)}
+                tabIndex={0}
+                role="button"
+                aria-pressed={isSelected}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectMove(move);
+                  }
+                }}
+                className={`px-4 py-3 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#14171A] ${
+                  isSelected ? 'bg-[#EEF2F6]' : 'active:bg-[#FAF9F7]'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                    <MoveBadge classification={ccClass} size="xs" />
+                    <span
+                      className="text-xs font-semibold"
+                      style={{ color: ccMeta.bgHex === '#F7C631' ? '#854D0E' : ccMeta.bgHex }}
+                    >
+                      {ccMeta.label}
+                    </span>
+                    <span className="text-[11px] text-[#6B7280] capitalize">
+                      {classifyMoveNature(move)}
+                    </span>
+                    {isMissedWin(move) && ccClass !== 'miss' && (
+                      <span className="text-[11px] text-[#9F1239] font-medium">
+                        · Missed win
+                      </span>
+                    )}
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <div className="font-mono text-xs font-semibold text-[#14171A] tabular-nums">
+                      {formatDropCp(move.evalDrop)}
+                    </div>
+                    <div className="font-mono text-[11px] text-[#6B7280] tabular-nums">
+                      {move.evalDrop} cp
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-1.5 truncate text-[13px] font-medium text-[#14171A]">
+                  vs {move.opponent}
+                </div>
+                <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#6B7280] tabular-nums">
+                  <span>{move.gameDate || 'Date unknown'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{move.playerColor === 'white' ? 'White' : 'Black'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="capitalize">{move.timeClass}</span>
+                </div>
+
+                <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs">
+                  <span>
+                    Played{' '}
+                    <span
+                      className={`font-semibold ${
+                        isBlunder ? 'text-[#C81E1E]' : 'text-[#B45309]'
+                      }`}
+                    >
+                      {formatMoveLabel(move.moveNumber, move.playerColor, move.playedMoveSan)}
+                    </span>
+                  </span>
+                  <span>
+                    Best{' '}
+                    <span className="font-semibold text-[#15803D]">
+                      {move.bestMoveSan || '—'}
+                    </span>
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        </>
       )}
     </section>
   );

@@ -482,10 +482,34 @@ function asGameRecord(value: unknown): StoredGameRecord | null {
  * stable `id` (`<gameId>_ply_<ply>`, the same shape the browser-built
  * analysis uses). Other fields are passed through untouched so a future
  * server field (e.g. bestMoveSan) keeps flowing to the UI.
+ *
+ * Game context (opponent, date, time class, ...) lives on the parent
+ * analysis — the stored flagged move itself carries only ply/san/evals/
+ * label (see api/supabase.ts `analysisRowToClient` + `toAnalysisRow`,
+ * which strip a flagged move down to key_moments). `game` carries the
+ * parent's already-validated context and is filled in here whenever the
+ * move's own value is blank, so a Supabase-loaded move never renders
+ * "vs" with no name or a dateless row. A move's own value wins when
+ * present (browser-built analyses already carry it). An opponent that
+ * is blank on both sides becomes "Unknown opponent" rather than blank.
  */
+interface FlaggedMoveGameContext {
+  gameUrl: string;
+  gameDate: string;
+  endTime: number;
+  timeClass: string;
+  opponent: string;
+  opponentRating: number;
+  playerRating: number;
+  playerColor: 'white' | 'black';
+  result: 'win' | 'loss' | 'draw';
+  opening: string;
+}
+
 function asFlaggedMoves(
   value: unknown,
   gameId: string,
+  game: FlaggedMoveGameContext,
 ): GameAnalysisResult['flaggedMoves'] {
   if (!Array.isArray(value)) return [];
   const out: GameAnalysisResult['flaggedMoves'] = [];
@@ -497,6 +521,10 @@ function asFlaggedMoves(
     const evalBeforeCp =
       typeof item.evalBeforeCp === 'number' ? item.evalBeforeCp : 0;
     const evalAfterCp = typeof item.evalAfterCp === 'number' ? item.evalAfterCp : 0;
+    const nonEmptyString = (v: unknown): string | null =>
+      typeof v === 'string' && v.length > 0 ? v : null;
+    const positiveNumber = (v: unknown): number | null =>
+      typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
     out.push({
       ...(item as unknown as Record<string, unknown>),
       id:
@@ -518,7 +546,24 @@ function asFlaggedMoves(
           ? item.evalDrop
           : evalBeforeCp - evalAfterCp,
       classification: item.classification === 'blunder' ? 'blunder' : 'mistake',
-      playerColor: item.playerColor === 'black' ? 'black' : 'white',
+      playerColor:
+        item.playerColor === 'black' || item.playerColor === 'white'
+          ? item.playerColor
+          : game.playerColor,
+      // Game context from the parent analysis (see the doc comment above).
+      gameUrl: nonEmptyString(item.gameUrl) ?? game.gameUrl,
+      gameDate: nonEmptyString(item.gameDate) ?? game.gameDate,
+      endTime: positiveNumber(item.endTime) ?? game.endTime,
+      timeClass: nonEmptyString(item.timeClass) ?? game.timeClass,
+      opponent:
+        nonEmptyString(item.opponent) ?? nonEmptyString(game.opponent) ?? 'Unknown opponent',
+      opponentRating: positiveNumber(item.opponentRating) ?? game.opponentRating,
+      playerRating: positiveNumber(item.playerRating) ?? game.playerRating,
+      result:
+        item.result === 'win' || item.result === 'loss' || item.result === 'draw'
+          ? item.result
+          : game.result,
+      opening: nonEmptyString(item.opening) ?? game.opening,
     } as GameAnalysisResult['flaggedMoves'][number]);
   }
   return out;
@@ -526,19 +571,31 @@ function asFlaggedMoves(
 
 function asAnalysisResult(value: unknown): GameAnalysisResult | null {
   if (!isRecord(value) || typeof value.gameId !== 'string' || !value.gameId) return null;
+  const date = typeof value.date === 'string' ? value.date : '';
+  const endTime = typeof value.endTime === 'number' ? value.endTime : 0;
+  const timeClass = typeof value.timeClass === 'string' ? value.timeClass : 'rapid';
+  const playerColor: 'white' | 'black' =
+    value.playerColor === 'black' ? 'black' : 'white';
+  const playerRating = typeof value.playerRating === 'number' ? value.playerRating : 0;
+  const opponent = typeof value.opponent === 'string' ? value.opponent : '';
+  const opponentRating =
+    typeof value.opponentRating === 'number' ? value.opponentRating : 0;
+  const result: 'win' | 'loss' | 'draw' =
+    value.result === 'win' || value.result === 'loss' ? value.result : 'draw';
+  const opening = typeof value.opening === 'string' ? value.opening : '';
   return {
     gameId: value.gameId,
     username: typeof value.username === 'string' ? value.username : '',
     url: typeof value.url === 'string' ? value.url : '',
-    date: typeof value.date === 'string' ? value.date : '',
-    endTime: typeof value.endTime === 'number' ? value.endTime : 0,
-    timeClass: typeof value.timeClass === 'string' ? value.timeClass : 'rapid',
-    playerColor: value.playerColor === 'black' ? 'black' : 'white',
-    playerRating: typeof value.playerRating === 'number' ? value.playerRating : 0,
-    opponent: typeof value.opponent === 'string' ? value.opponent : '',
-    opponentRating: typeof value.opponentRating === 'number' ? value.opponentRating : 0,
-    result: value.result === 'win' || value.result === 'loss' ? value.result : 'draw',
-    opening: typeof value.opening === 'string' ? value.opening : '',
+    date,
+    endTime,
+    timeClass,
+    playerColor,
+    playerRating,
+    opponent,
+    opponentRating,
+    result,
+    opening,
     ecoCode: typeof value.ecoCode === 'string' ? value.ecoCode : undefined,
     depth: typeof value.depth === 'number' ? value.depth : 12,
     totalPlayerMoves: typeof value.totalPlayerMoves === 'number' ? value.totalPlayerMoves : 0,
@@ -557,7 +614,18 @@ function asAnalysisResult(value: unknown): GameAnalysisResult | null {
     openingMoves: Array.isArray(value.openingMoves)
       ? (value.openingMoves as GameAnalysisResult['openingMoves'])
       : undefined,
-    flaggedMoves: asFlaggedMoves(value.flaggedMoves, value.gameId),
+    flaggedMoves: asFlaggedMoves(value.flaggedMoves, value.gameId, {
+      gameUrl: typeof value.url === 'string' ? value.url : '',
+      gameDate: date,
+      endTime,
+      timeClass,
+      opponent,
+      opponentRating,
+      playerRating,
+      playerColor,
+      result,
+      opening,
+    }),
     analyzedAt: typeof value.analyzedAt === 'number' ? value.analyzedAt : Date.now(),
   };
 }
