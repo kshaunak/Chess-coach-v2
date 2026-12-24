@@ -9,21 +9,38 @@
  *   weekly plan, position questions) runs at `high`.
  * - Fallback follows the ordered 5-model chain in `src/config.ts`
  *   (`GEMINI_MODEL_CHAIN`: Helium → Hydrogen → Flash latest → Flash lite
- *   latest → 3.5 Flash Lite), BUT the per-action cost cap still applies:
- *   `GEMINI_MAX_ATTEMPTS` (default 2, overridable via env
- *   `GEMINI_MAX_ATTEMPTS`, clamped 1–5). One logical generation therefore
- *   costs at most 2 Gemini calls by default — only the first 2 chain
- *   positions are tried — and the full 5-model chain is used only when the
- *   operator deliberately raises the cap. This is intentional: walking all
- *   5 models per click would silently burn up to 5x the calls the daily
- *   caps were sized for. Never raise the cap without also reviewing the
- *   daily caps in `api/rateLimit.ts`.
+ *   latest → 3.5 Flash Lite), and by default ONE logical generation walks
+ *   the WHOLE chain (`GEMINI_MAX_ATTEMPTS`, default 5 = the chain length,
+ *   overridable via env `GEMINI_MAX_ATTEMPTS`, clamped 1–5). This is
+ *   deliberate, decided 2026-12-24: on Google's free tier the quota is
+ *   per model per day (Helium ~20/day, Hydrogen ~20/day, Flash-Lite
+ *   models much higher), so stopping after 2 attempts would strand the
+ *   remaining models' quota and fail the user while AI capacity is still
+ *   available. Walking the chain only costs extra Gemini calls when an
+ *   earlier model actually fails (429 / 404 / 5xx / timeout); a healthy
+ *   first attempt still costs exactly 1 call. The daily caps in
+ *   `api/rateLimit.ts` still count one logical call once, however many
+ *   models it tries. To cap cost again, lower the cap with env
+ *   `GEMINI_MAX_ATTEMPTS` (1–5) — do not silently reintroduce a
+ *   2-attempt default.
  * - A 404 / NOT_FOUND from a model (e.g. a retired model ID) advances to
  *   the next model in the chain instead of failing outright — otherwise a
- *   single bad model ID would defeat the whole fallback chain.
+ *   single bad model ID would defeat the whole fallback chain. A 429 /
+ *   RESOURCE_EXHAUSTED likewise advances: quota exhaustion on one model
+ *   is exactly what the chain exists for. 5xx and timeouts also advance.
+ *   Other 4xx errors (400, auth) still throw immediately — a different
+ *   model will not fix them.
  * - Every Gemini call is bounded by a server-side timeout
  *   (`GEMINI_SERVER_TIMEOUT_MS`, 30s), below the client's 35s timeout, so a
  *   hung upstream call fails fast instead of hanging the request.
+ *   Timeout caveat: 429/404/5xx responses return fast (no retry delay in
+ *   the loop below), so a quota-exhaustion walk of all 5 models is
+ *   normally a few seconds. But a SLOW attempt can still eat the whole
+ *   client budget — 5 slow attempts × 30s = 150s worst case, against the
+ *   client's 35s abort and the Vercel function's 60s `maxDuration`. The
+ *   per-attempt timeout is deliberately NOT shortened to fit 5 attempts
+ *   into 35s (7s/attempt would cut off legitimate high-thinking
+ *   answers); see `docs/deployment-vercel.md` §8 for the trade-off.
  *
  * Model IDs verified 2026-12-24 against Google's Gemini API docs
  * (ai.google.dev/gemini-api/docs/models for `gemini-helium`,
@@ -39,20 +56,22 @@ import { SYSTEM_INSTRUCTION } from '../src/services/coachExplanation.ts';
 export const GEMINI_SERVER_TIMEOUT_MS = 30_000;
 
 /**
- * Maximum Gemini attempts per logical generation. Default 2 (primary + one
- * fallback) — the cost cap set when the auth/cost slice landed. Override
- * with env `GEMINI_MAX_ATTEMPTS` (clamped to 1–5, the chain length) ONLY as
- * a deliberate operator decision: each extra attempt is an extra billable
- * Gemini call per user action, on top of the daily caps.
+ * Maximum Gemini attempts per logical generation. Default 5 — the full
+ * fallback chain length — so one action exhausts every available model
+ * before failing (free-tier quota is per model per day; see the header
+ * comment). Override with env `GEMINI_MAX_ATTEMPTS` (clamped to 1–5, the
+ * chain length) to lower the cap deliberately: each extra attempt is an
+ * extra Gemini call per user action, but only when an earlier model
+ * actually fails — a healthy first attempt still costs exactly 1 call.
  */
 export function geminiMaxAttempts(): number {
   const raw = Number.parseInt(process.env.GEMINI_MAX_ATTEMPTS ?? '', 10);
-  if (!Number.isFinite(raw)) return 2;
+  if (!Number.isFinite(raw)) return GEMINI_MODEL_CHAIN.length;
   return Math.min(Math.max(raw, 1), GEMINI_MODEL_CHAIN.length);
 }
 
-/** Back-compat constant: the default cap. Prefer `geminiMaxAttempts()`. */
-export const GEMINI_MAX_ATTEMPTS = 2;
+/** Back-compat constant: the default cap (full chain). Prefer `geminiMaxAttempts()`. */
+export const GEMINI_MAX_ATTEMPTS = GEMINI_MODEL_CHAIN.length;
 
 export type { ThinkingLevel };
 
@@ -79,10 +98,10 @@ export function thinkingLevelFor(action: GeminiAction): ThinkingLevel {
 
 /**
  * Ordered models to try for one logical generation: the fallback chain
- * (`GEMINI_MODEL_CHAIN`, Shaunak's order) truncated to the per-action cost
- * cap (`geminiMaxAttempts()`, default 2). Deduplicated. So by default this
- * is `[gemini-helium, gemini-4-hydrogen]`; the remaining chain positions
- * are only reached when the operator raises the cap on purpose.
+ * (`GEMINI_MODEL_CHAIN`, Shaunak's order) truncated to the attempt cap
+ * (`geminiMaxAttempts()`, default 5 = the whole chain). Deduplicated. So
+ * by default this is all five models; setting env `GEMINI_MAX_ATTEMPTS`
+ * lower truncates it from the tail.
  */
 export function modelsToTry(): string[] {
   const models = [...GEMINI_MODEL_CHAIN];
@@ -208,7 +227,7 @@ export interface GenerateOptions {
 }
 
 export interface GenerateResult {
-  /** Raw text from the successful attempt ('' when both attempts were unusable). */
+  /** Raw text from the successful attempt ('' when all attempts were unusable). */
   text: string;
   /** Model that produced `text`. */
   modelUsed: string;
@@ -218,12 +237,20 @@ export interface GenerateResult {
 
 /**
  * Generate with at most `geminiMaxAttempts()` Gemini attempts total
- * (default 2: primary + one fallback) along the ordered chain from
+ * (default 5: the whole fallback chain) along the ordered chain from
  * `modelsToTry()`. The chain order is Shaunak's: Helium → Hydrogen →
  * Flash latest → Flash lite latest → 3.5 Flash Lite; the cap decides how
- * far down the chain one action may walk. Raising the cap (env
- * `GEMINI_MAX_ATTEMPTS`, max 5) is a deliberate cost decision, not a
- * default — see the header comment.
+ * far down the chain one action may walk. Defaulting to the full chain is
+ * deliberate (2026-12-24): free-tier quota is per model per day, so an
+ * action should exhaust every model before failing — see the header
+ * comment. Lower the cap with env `GEMINI_MAX_ATTEMPTS` (1–5) if cost
+ * ever needs capping again.
+ *
+ * Latency: 429 / 404 / 5xx responses return fast and the loop adds no
+ * delay between attempts, so walking the chain on quota exhaustion is
+ * normally a few seconds. A slow (non-error) attempt can still consume
+ * up to 30s, and the client aborts at 35s — that case is unchanged from
+ * the 2-attempt default and is documented in the header comment.
  *
  * - Attempt 1: first chain model with `input`.
  * - Later attempts (only if needed): next chain model with `input`, plus

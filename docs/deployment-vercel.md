@@ -39,11 +39,14 @@ Verified by reading the repo copy at `~/workspace/chesscoach-review`:
   `@types/node ^22.14.0`. `package-lock.json` exists and is committed;
   a stale `bun.lock` also still exists in the repo.
 - `api/geminiClient.ts`: per-attempt Gemini timeout 30 s
-  (`GEMINI_SERVER_TIMEOUT_MS = 30_000`), max 2 attempts by default
-  (`GEMINI_MAX_ATTEMPTS`, clamped 1–5). Fallback chain in `src/config.ts`:
+  (`GEMINI_SERVER_TIMEOUT_MS = 30_000`), max 5 attempts by default
+  (`GEMINI_MAX_ATTEMPTS`, clamped 1–5) — the full fallback chain.
+  Fallback chain in `src/config.ts`:
   `gemini-helium` → `gemini-4-hydrogen` → `gemini-flash-latest` →
-  `gemini-flash-lite-latest` → `gemini-3.5-flash-lite`; only the first
-  2 chain positions are tried per action at the default cap.
+  `gemini-flash-lite-latest` → `gemini-3.5-flash-lite`; all 5 chain
+  positions are tried per action at the default cap (deliberate,
+  2026-12-24: free-tier quota is per model per day, so the chain is
+  exhausted before an action fails).
 - `api/auth.ts`: verifies tokens LOCALLY — RS256 signature against
   Google's public JWKS for Firebase, then checks `aud`/`iss`/`exp`/`sub`
   against the Firebase project id from env `FIREBASE_PROJECT_ID`,
@@ -135,8 +138,10 @@ serves matching static files and `api/*` functions **before** applying
 rewrites, so `/api/explain`, `/api/coach` and files in `dist/` are not
 shadowed by it. No cron, no redirects, no custom headers are needed.
 
-Why `maxDuration: 60`: the Gemini client allows 2 attempts × 30 s = 60 s
-worst case, plus up to 5 s token verification — see the timeout-math
+Why `maxDuration: 60`: the Gemini client allows 5 attempts × 30 s = 150 s
+worst case (quota failures return fast, so a chain walk on exhausted
+models is normally a few seconds — but slow attempts can still exceed
+it), plus up to 5 s token verification — see the timeout-math
 limitation in §8. 60 s is the **Hobby-plan ceiling**; the browser client
 aborts at 35 s anyway, so a call slower than that is already useless to
 the user. Raising `maxDuration` above 60 requires the **Pro plan**
@@ -156,7 +161,7 @@ redeploy (§6).
 | `NODE_VERSION` | **Yes** | `22`. This is how Node 22 is selected — not `vercel.json`, not `engines` in `package.json` (neither exists). |
 | `FIREBASE_PROJECT_ID` | **Strongly recommended** | `reverberant-jet-5skhn` (the `projectId` already in committed `firebase-applet-config.json` — public, not a secret). Without it, `api/auth.ts` reads that JSON from disk inside the serverless bundle at runtime; setting the var removes that dependency. |
 | `ALLOWED_ORIGINS` | No | Comma-separated list, e.g. `https://chesscoach-shaunak18.vercel.app`. **Not needed for the normal deploy**: same-origin requests (app + API on the same Vercel domain) always pass the origin check. Set it only if the API will ever be called cross-origin. |
-| `GEMINI_MAX_ATTEMPTS` | No | Default `2` (clamped 1–5). Raising it tries more of the fallback chain per action but also raises per-click cost — review the daily caps first. |
+| `GEMINI_MAX_ATTEMPTS` | No | Default `5` (clamped 1–5) — the full fallback chain is tried per action. Lower it (e.g. `2`) to cap per-click cost; extra attempts are spent only when an earlier model actually fails. |
 | `GEMINI_DAILY_CAP` | No | Default `200` logical calls/day, server-wide. Lower it if Gemini spend is a concern. |
 | `GEMINI_DAILY_CAP_PER_USER` | No | Default `100`/day per Firebase uid. |
 | `GEMINI_IP_RATE_LIMIT_PER_MIN` | No | Default `30` req/min/IP. |
@@ -264,7 +269,7 @@ Run in this order; every step must pass before calling a deploy done.
 | Sign-in fails: `auth/unauthorized-domain` | Vercel domain not in Firebase authorized domains | §3.1. No redeploy needed — Firebase change takes effect immediately. Still open at time of writing (§0). |
 | API returns 401 for a signed-in user in the app, but 200 with a hand-sent token | Client not sending the `Authorization` header | No longer the known cause: the client now sends the Bearer token (§0). If it recurs, check `coachExplanation.ts`, not Vercel or Firebase. Do not disable auth to work around it. |
 | API returns 429 immediately / daily cap hit | `GEMINI_DAILY_CAP` (default 200/day) or per-user cap (100/day) reached — note the caps are **in-memory per function instance** and reset on deploy/redeploy, so they are a tripwire, not a billing guarantee | Wait until UTC midnight, raise the caps in §2, or (proper fix, later) move counters to Firestore. |
-| API returns 504 / function timeout | Gemini took >30 s per attempt or the two-attempt worst case exceeded `maxDuration: 60` | See the timeout math in §8. Do not raise `maxDuration` above 60 without the Pro plan. |
+| API returns 504 / function timeout | Gemini took >30 s per attempt or the five-attempt worst case exceeded `maxDuration: 60` | See the timeout math in §8. Do not raise `maxDuration` above 60 without the Pro plan. |
 | App loads but shows an old version after deploy | PWA service worker serving cached `index.html`/assets | Hard-refresh; in DevTools → Application → Service Workers, unregister and reload. If it recurs, check the `VitePWA` `registerType: 'autoUpdate'` behaviour — do not ship with the service worker disabled as a first resort. |
 | Vercel complains about multiple lockfiles / wrong package manager | Both `package-lock.json` and `bun.lock` exist in the repo | `installCommand: npm install` is already pinned in `vercel.json`. If Vercel still objects, remove the stale `bun.lock` (repo uses npm) and redeploy. |
 | `npm start` / `node server.ts` errors in logs | Someone configured a custom start command pointing at `server.ts` | Remove it. Vercel does not run `server.ts` — it serves `dist/` + `api/*` functions. `node server.ts` cannot run TypeScript under plain Node. |
@@ -273,14 +278,21 @@ Run in this order; every step must pass before calling a deploy done.
 
 ## 8. Known limitations accepted for this deploy (not blockers)
 
-- **Timeout math is tight:** worst case is 2 attempts × 30 s Gemini
-  timeout = 60 s, **plus** up to 5 s token verification (JWKS fetch)
-  ≈ **65 s**, against `maxDuration: 60`. A slow second attempt can
-  therefore hit the function timeout (504) even when Gemini itself would
-  have answered. The browser client aborts at 35 s anyway, so most users
-  never see the difference — but do not treat a 504 as proof Gemini is
-  down. The real fixes are shorter Gemini timeouts / fewer attempts, or
-  the Pro plan for a longer `maxDuration`; neither is a deploy blocker.
+- **Timeout math is tight — and looser since the 5-attempt default:**
+  worst case is 5 attempts × 30 s Gemini timeout = 150 s, **plus** up
+  to 5 s token verification (JWKS fetch) ≈ **155 s**, against
+  `maxDuration: 60`. A slow attempt can therefore hit the function
+  timeout (504) even when Gemini itself would have answered. In
+  practice the common failure that walks the chain is quota exhaustion
+  (429), which returns fast with no retry delay in the loop, so a
+  5-model chain walk on exhausted models is normally a few seconds and
+  fits comfortably inside the client's 35 s abort. The per-attempt
+  timeout was deliberately NOT shortened to fit 5 attempts into 35 s
+  (7 s/attempt would cut off legitimate high-thinking answers). The
+  browser client aborts at 35 s anyway, so most users never see the
+  difference — but do not treat a 504 as proof Gemini is down. The real
+  fixes are shorter Gemini timeouts / fewer attempts, or the Pro plan
+  for a longer `maxDuration`; neither is a deploy blocker.
 - **In-memory rate limits / daily caps** (`api/rateLimit.ts`) do not survive
   restarts and are not shared across serverless instances — on Vercel they
   are a cost tripwire, not enforcement. Platform-level controls (Vercel

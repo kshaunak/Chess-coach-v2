@@ -17,14 +17,17 @@
  * / `gemini-2.5-flash-lite` were REMOVED: Google deprecated the 2.5 models
  * on 1 Dec 2026 and they return 404 for newly created API keys.
  *
- * COST-CAP CONFLICT, MADE EXPLICIT: the chain has 5 models, but the
- * per-action cost cap (`GEMINI_MAX_ATTEMPTS` in `api/geminiClient.ts`,
- * default 2) still applies — one logical generation costs at most 2 Gemini
- * calls. So by default only positions 1–2 (Helium, then Hydrogen) are ever
- * tried per action; positions 3–5 are the ordered reserve for when the
- * operator deliberately raises the cap (env `GEMINI_MAX_ATTEMPTS`, 1–5).
- * Do NOT raise the cap silently: 5 attempts per click would burn up to
- * 5x the Gemini calls the daily caps were sized for.
+ * FALLBACK EXHAUSTION, DECIDED 2026-12-24: the per-action attempt cap
+ * (`GEMINI_MAX_ATTEMPTS` in `api/geminiClient.ts`, default 5 = the full
+ * chain length) means one logical generation walks ALL 5 models before
+ * failing. That is deliberate: on Google's free tier the quota is per
+ * model per day (Helium ~20/day, Hydrogen ~20/day, Flash-Lite models
+ * much higher), so stopping after 2 attempts would strand the remaining
+ * models' quota. A healthy first attempt still costs exactly 1 call;
+ * extra attempts are spent only when an earlier model actually fails
+ * (429 / 404 / 5xx / timeout). To cap cost again, lower the cap with env
+ * `GEMINI_MAX_ATTEMPTS` (1–5) — do not silently reintroduce a
+ * 2-attempt default.
  */
 export const MODEL = 'gemini-helium';
 export const FALLBACK_MODELS = [
