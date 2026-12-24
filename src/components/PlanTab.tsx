@@ -1,8 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertCircle, ArrowRight, CheckSquare, Loader2, Minus, Square, Target, TrendingDown, TrendingUp } from 'lucide-react';
-import type { GameAnalysisResult, LeakDecaySummary, PlanTask, PlanTaskType, ProgressSnapshot, PuzzleProgress, StoredGameHeader, WeeklyPlan } from '../types/chess.ts';
+import type { GameAnalysisResult, PlanTask, PlanTaskType, ProgressSnapshot, PuzzleProgress, StoredGameHeader, WeeklyPlan } from '../types/chess.ts';
 import { THEME_LABELS } from '../services/coachExplanation.ts';
-import { AIM_MIN_GAMES_FOR_ESTIMATE, type AimEstimate } from '../services/aimEstimator.ts';
+import {
+  ARCHIVE_NOT_LOADED_MESSAGE,
+  formatArchiveLine,
+  type ArchiveSummary,
+} from '../services/archiveSummary.ts';
 import { findUncarriedTasks, validateWeeklyPlan } from '../services/coachLoop.ts';
 import {
   computeStreak,
@@ -16,9 +20,6 @@ import { getAllPlans } from '../services/db.ts';
 
 interface PlanTabProps {
   currentPlan: WeeklyPlan | null;
-  leakDecay: LeakDecaySummary;
-  /** Rating aim computed once in App (same estimate ProfileTab shows). */
-  ratingAim: AimEstimate;
   gamesCount: number;
   isGeneratingPlan: boolean;
   isGeneratingReview: boolean;
@@ -34,6 +35,16 @@ interface PlanTabProps {
   onGenerateReview: () => void;
   onToggleTask: (dayIndex: number, taskId: string) => void;
   onGoToTrain: () => void;
+  /**
+   * Slice B — full-archive summary (profile.archive, parsed in App via
+   * parseArchiveSummary). The rating-aim section, the leak trend and the
+   * check-in's improved/slipped figures come from it. When `archive` is
+   * null the tab shows the not-loaded state instead of numbers computed
+   * from loaded games. (Slice D dropped the old `ratingAim` / `leakDecay`
+   * props App used to pass; the check-in service keeps `leakDecay`
+   * optional as a fallback for when no archive is present.)
+   */
+  archive?: ArchiveSummary | null;
 }
 
 const TASK_TYPE_LABELS: Record<PlanTaskType, string> = {
@@ -46,8 +57,6 @@ const TASK_TYPE_LABELS: Record<PlanTaskType, string> = {
 
 export function PlanTab({
   currentPlan,
-  leakDecay,
-  ratingAim,
   gamesCount,
   isGeneratingPlan,
   isGeneratingReview,
@@ -61,6 +70,7 @@ export function PlanTab({
   onGenerateReview,
   onToggleTask,
   onGoToTrain,
+  archive = null,
 }: PlanTabProps) {
   const allTasks = currentPlan ? currentPlan.days.flatMap((d) => d.tasks) : [];
   const completedCount = allTasks.filter((t) => t.completed).length;
@@ -130,9 +140,12 @@ export function PlanTab({
         prevPlan,
         trainingLog,
         puzzleProgress,
-        leakDecay,
+        // Slice B: improved/slipped + next-week focus come from the full
+        // archive when it is present; "trained" still comes from the
+        // local training log / plan / puzzle records above.
+        archive,
       }),
-    [archivedGames, games, snapshots, currentPlan, prevPlan, trainingLog, puzzleProgress, leakDecay],
+    [archivedGames, games, snapshots, currentPlan, prevPlan, trainingLog, puzzleProgress, archive],
   );
 
   const streak = useMemo(() => {
@@ -142,6 +155,36 @@ export function PlanTab({
     return computeStreak([...active]);
   }, [trainingLog, archivedGames, puzzleProgress]);
 
+  // Slice B — leak trend from the full archive: beat-past-self per opening
+  // (recent vs older window, blunders per game). The loaded-games
+  // leakDecay prop is no longer displayed; when the archive is null the
+  // section shows the not-loaded state.
+  const archiveLeakRows = useMemo(() => {
+    const rows = (archive?.beatPastSelf?.byOpening ?? [])
+      .filter(
+        (row) =>
+          typeof row.recentBlundersPerGame === 'number' &&
+          typeof row.olderBlundersPerGame === 'number',
+      )
+      .map((row) => {
+        const olderPerGame = row.olderBlundersPerGame as number;
+        const newerPerGame = row.recentBlundersPerGame as number;
+        const deltaPerGame = Number((newerPerGame - olderPerGame).toFixed(2));
+        return {
+          opening: row.opening ?? '',
+          color: row.color ?? '',
+          gamesRecent: row.gamesRecent ?? 0,
+          gamesOlder: row.gamesOlder ?? 0,
+          olderPerGame,
+          newerPerGame,
+          deltaPerGame,
+          status: (deltaPerGame <= -0.05 ? 'improving' : deltaPerGame >= 0.05 ? 'worsening' : 'steady') as 'improving' | 'worsening' | 'steady',
+        };
+      })
+      .sort((a, b) => Math.abs(b.deltaPerGame) - Math.abs(a.deltaPerGame));
+    return rows.slice(0, 6);
+  }, [archive]);
+
   return (
     <div className="space-y-6">
       <WeeklyCheckInPanel
@@ -150,6 +193,7 @@ export function PlanTab({
         isGeneratingPlan={isGeneratingPlan}
         onGeneratePlan={onGeneratePlan}
         onGoToTrain={onGoToTrain}
+        archive={archive}
       />
 
       {showInactivityReminder && (
@@ -211,47 +255,51 @@ export function PlanTab({
         </div>
       </section>
 
-      {/* Rating aim — the same estimate ProfileTab shows, computed once in
-          App and passed in as a prop. It frames what this week's plan is
-          working towards: a planning target, never a guarantee. With too
-          little data it says how many games are needed instead of inventing
-          a number. */}
+      {/* Rating aim — from the full archive (same estimate ProfileTab
+          shows). It frames what this week's plan is working towards: a
+          planning target, never a guarantee. With no archive loaded it
+          says so instead of showing an aim computed from loaded games. */}
       <section className="bg-white border border-[#E5E5E0] rounded-xl p-5 space-y-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h3 className="text-sm font-semibold text-[#14171A] flex items-center gap-1.5">
             <Target size={14} className="text-[#5C6470]" aria-hidden="true" />
             Rating aim
           </h3>
-          {ratingAim.status === 'ok' && ratingAim.timeClass && (
+          {archive && archive.currentRating !== null && archive.currentRating !== undefined && archive.aimRating !== null && archive.aimRating !== undefined && archive.aimDelta !== null && archive.aimDelta !== undefined && (
             <span className="text-[11px] font-medium text-[#5C6470] bg-[#FAF9F7] border border-[#E5E5E0] rounded-full px-2 py-0.5 capitalize tabular-nums">
-              {ratingAim.timeClass} · {ratingAim.horizonWeeks} weeks · {ratingAim.confidence} confidence
+              {archive.horizonWeeks ?? 10} weeks · {archive.confidence ?? 'low'} confidence
             </span>
           )}
         </div>
-        {ratingAim.status === 'ok' && ratingAim.aimRating !== null && ratingAim.currentRating !== null && ratingAim.aimDelta !== null ? (
+        {archive && archive.currentRating !== null && archive.currentRating !== undefined && archive.aimRating !== null && archive.aimRating !== undefined && archive.aimDelta !== null && archive.aimDelta !== undefined ? (
           <>
             <p className="text-sm text-[#1F2937]">
-              <span className="font-mono font-semibold text-[#14171A] tabular-nums">{ratingAim.currentRating}</span>
+              <span className="font-mono font-semibold text-[#14171A] tabular-nums">{archive.currentRating}</span>
               {' → '}
-              <span className="font-mono font-semibold text-[#14171A] tabular-nums">{ratingAim.aimRating}</span>{' '}
-              <span className="font-mono text-[#15803D] tabular-nums">(+{ratingAim.aimDelta})</span>
-              {' '}over the next {ratingAim.horizonWeeks} weeks
+              <span className="font-mono font-semibold text-[#14171A] tabular-nums">{archive.aimRating}</span>{' '}
+              <span className="font-mono text-[#15803D] tabular-nums">(+{archive.aimDelta})</span>
+              {' '}over the next {archive.horizonWeeks ?? 10} weeks
             </p>
-            {ratingAim.reasons.length > 0 && (
+            {archive.aimReasons && archive.aimReasons.length > 0 && (
               <ul className="list-disc pl-5 text-xs text-[#374151] space-y-1">
-                {ratingAim.reasons.map((reason, idx) => (
+                {archive.aimReasons.map((reason, idx) => (
                   <li key={idx}>{reason}</li>
                 ))}
               </ul>
             )}
-            <p className="text-[11px] text-[#6B7280] leading-relaxed">{ratingAim.explanation}</p>
+            <p className="text-[11px] text-[#6B7280] leading-relaxed">
+              A realistic aim for the next {archive.horizonWeeks ?? 10} weeks. This is a planning
+              target, not a guarantee: it assumes you keep playing and work on your one focus leak.
+            </p>
+            <p className="text-[11px] text-[#6B7280]">{formatArchiveLine(archive)}</p>
           </>
-        ) : gamesCount < AIM_MIN_GAMES_FOR_ESTIMATE ? (
+        ) : archive ? (
           <p className="text-xs text-[#6B7280] leading-relaxed">
-            Not enough data yet — analyse at least {AIM_MIN_GAMES_FOR_ESTIMATE} games to set a rating aim.
+            No rating aim in the full-archive profile yet — refresh your coach profile to
+            compute one from your whole library.
           </p>
         ) : (
-          <p className="text-xs text-[#6B7280] leading-relaxed">{ratingAim.explanation}</p>
+          <p className="text-xs text-[#6B7280] leading-relaxed">{ARCHIVE_NOT_LOADED_MESSAGE}</p>
         )}
       </section>
 
@@ -334,24 +382,31 @@ export function PlanTab({
         </section>
       )}
 
-      {/* Automatic leak decay tracker (older half vs newer half of games) */}
+      {/* Leak trend from the full archive (recent vs older window, per
+          opening, blunders/game). The archive's beat-past-self windows
+          replace the loaded-games older-half/newer-half split. */}
       <section className="bg-white border border-[#E5E5E0] rounded-xl p-5 space-y-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h3 className="text-sm font-semibold text-[#14171A]">Leak trend</h3>
           <span className="text-[11px] text-[#6B7280] tabular-nums">
-            {leakDecay.hasEnoughData
-              ? `Older ${leakDecay.olderGamesCount} games vs recent ${leakDecay.newerGamesCount} games (errors/game)`
-              : 'Needs 4+ games with tagged mistakes'}
+            {archive
+              ? `${archive.beatPastSelf?.recent?.label ?? 'Recent'} vs ${archive.beatPastSelf?.older?.label ?? 'older'} (blunders/game)`
+              : ARCHIVE_NOT_LOADED_MESSAGE}
           </span>
         </div>
-        {!leakDecay.hasEnoughData || leakDecay.items.length === 0 ? (
+        {!archive ? (
           <p className="text-xs text-[#6B7280]">
-            Tag mistakes in Profile (or explain moves in Review) across 4+ analyzed games to track whether each leak is actually shrinking over time.
+            The leak trend comes from your full archive, not from the games loaded on this
+            device — refresh your coach profile to see whether each leak is shrinking.
+          </p>
+        ) : archiveLeakRows.length === 0 ? (
+          <p className="text-xs text-[#6B7280]">
+            No per-opening comparison in the full-archive profile yet — refresh your coach
+            profile after more games are analysed.
           </p>
         ) : (
           <div className="divide-y divide-[#EFEFEA] border-t border-[#EFEFEA]">
-            {leakDecay.items.map((item) => {
-              const isFocus = currentPlan?.focus_themes?.includes(item.theme);
+            {archiveLeakRows.map((item) => {
               const badgeColor =
                 item.status === 'improving'
                   ? 'text-[#15803D]'
@@ -360,16 +415,14 @@ export function PlanTab({
                     : 'text-[#6B7280]';
               return (
                 <div
-                  key={item.theme}
+                  key={`${item.opening}-${item.color}`}
                   className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
                   <div className="flex items-center gap-2 min-w-0">
-                    <span className="font-medium text-[#14171A] truncate">{item.label}</span>
-                    {isFocus && (
-                      <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[#F1F1ED] text-[#374151] border border-[#E5E5E0]">
-                        Focus
-                      </span>
-                    )}
+                    <span className="font-medium text-[#14171A] truncate">
+                      {item.opening}
+                      {item.color ? ` (${item.color})` : ''}
+                    </span>
                   </div>
                   <div className="flex items-center gap-3 font-mono tabular-nums shrink-0">
                     <span className="text-[#6B7280]">
@@ -399,6 +452,7 @@ export function PlanTab({
             })}
           </div>
         )}
+        {archive && <p className="text-[11px] text-[#6B7280]">{formatArchiveLine(archive)}</p>}
       </section>
 
       {currentPlan ? (

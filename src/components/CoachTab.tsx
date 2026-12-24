@@ -1,9 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Chess } from 'chess.js';
 import { AlertCircle, Loader2, RefreshCw, Send, Trash2 } from 'lucide-react';
 import { POSITION_QUESTION_DEPTH, POSITION_QUESTION_MULTIPV } from '../config.ts';
 import type { ChatMessage, GameAnalysisResult, MultiPvLine, ThoughtNoteRecord } from '../types/chess.ts';
 import type { PlayerCoachContext } from '../services/coachExplanation.ts';
+import {
+  ARCHIVE_NOT_LOADED_MESSAGE,
+  formatArchiveLine,
+  type ArchiveSummary,
+} from '../services/archiveSummary.ts';
 import { WeeklyPrescriptionPanel } from './WeeklyPrescriptionPanel.tsx';
 import { TiltCoachPanel } from './TiltCoachPanel.tsx';
 
@@ -19,6 +24,17 @@ interface CoachTabProps {
       position-question calls so the coach answers for this player's actual
       rating / time class instead of the generic fallback. */
   playerContext?: PlayerCoachContext;
+  /**
+   * Slice B — full-archive summary (profile.archive, parsed in App via
+   * parseArchiveSummary). When present, the coach-summary inputs in this
+   * tab (the weekly prescription, and the rating / time class threaded
+   * into chat + position questions) come from it: the effective context
+   * is the archive's current rating and its most-played time class.
+   * When it is null the App-provided playerContext is passed through
+   * unchanged and the summary inputs show the not-loaded state. The chat
+   * itself and its Gemini calls are untouched.
+   */
+  archive?: ArchiveSummary | null;
   /** Manual coach-profile refresh (App owns the call + state). */
   profileRefreshing?: boolean;
   profileRefreshError?: string | null;
@@ -66,6 +82,7 @@ export function CoachTab({
   games,
   thoughtNotes,
   playerContext,
+  archive = null,
   profileRefreshing = false,
   profileRefreshError = null,
   profileLastRefreshedAt = null,
@@ -82,6 +99,27 @@ export function CoachTab({
   const [input, setInput] = useState('');
   const [fenInput, setFenInput] = useState('');
 
+  // Slice B: coach context from the full archive when it is present —
+  // the archive's current rating, and the rating of its most-played time
+  // class when that class carries one. Falls back to the App-provided
+  // context (derived from loaded games / snapshots) only while the
+  // archive is not loaded.
+  const effectivePlayerContext: PlayerCoachContext | undefined = useMemo(() => {
+    if (!archive) return playerContext;
+    const perTimeClass = archive.perTimeClass ?? {};
+    const dominant = Object.entries(perTimeClass).sort(
+      (a, b) => (b[1].games ?? 0) - (a[1].games ?? 0),
+    )[0];
+    const timeClass = dominant?.[0] ?? null;
+    const rating =
+      (dominant?.[1].currentRating ?? null) ?? archive.currentRating ?? null;
+    return {
+      rating: typeof rating === 'number' ? rating : null,
+      timeClass,
+      username: playerContext?.username ?? undefined,
+    };
+  }, [archive, playerContext]);
+
   useEffect(() => {
     if (pendingFen) {
       setFenInput(pendingFen);
@@ -96,19 +134,19 @@ export function CoachTab({
 
     const explicitFen = fenInput.trim();
     if (explicitFen && isValidFen(explicitFen)) {
-      onAskPosition(explicitFen, trimmed, playerContext);
+      onAskPosition(explicitFen, trimmed, effectivePlayerContext);
       setInput('');
       return;
     }
 
     const detectedFen = extractFenFromText(trimmed);
     if (detectedFen && isValidFen(detectedFen)) {
-      onAskPosition(detectedFen, trimmed, playerContext);
+      onAskPosition(detectedFen, trimmed, effectivePlayerContext);
       setInput('');
       return;
     }
 
-    onSendChat(trimmed, playerContext);
+    onSendChat(trimmed, effectivePlayerContext);
     setInput('');
   };
 
@@ -118,10 +156,18 @@ export function CoachTab({
         games={games}
         thoughtNotes={thoughtNotes}
         onNavigateTab={onNavigateTab}
+        archive={archive}
       />
 
-      {/* Tranche 2: time & tilt coaching, grounded in analysed games. */}
-      <TiltCoachPanel games={games} />
+      {/* Slice B: what the coach's summary inputs are grounded in. */}
+      <p className="text-[11px] text-[#6B7280]">
+        {archive
+          ? `${formatArchiveLine(archive)} — the coach answers from your full-archive profile${effectivePlayerContext?.rating ? ` (rated about ${Math.round(effectivePlayerContext.rating)}${effectivePlayerContext.timeClass ? `, mainly ${effectivePlayerContext.timeClass}` : ''})` : ''}.`
+          : ARCHIVE_NOT_LOADED_MESSAGE}
+      </p>
+
+      {/* Tranche 2: time & tilt coaching, grounded in the full archive. */}
+      <TiltCoachPanel games={games} archive={archive} />
 
       {/* Coach-profile refresh: the stored profile the coach answers from
           is treated as fresh for 7 days, so after a big batch of new
@@ -214,7 +260,7 @@ export function CoachTab({
                 <button
                   key={chip}
                   type="button"
-                  onClick={() => onSendChat(chip, playerContext)}
+                  onClick={() => onSendChat(chip, effectivePlayerContext)}
                   disabled={isBusy}
                   className="px-3 py-1.5 text-xs font-medium bg-[#F6F6F4] hover:bg-[#EAEAE5] text-[#14171A] border border-[#E5E5E0] rounded-lg transition-colors cursor-pointer disabled:opacity-50"
                 >
@@ -295,7 +341,7 @@ export function CoachTab({
               <button
                 key={chip}
                 type="button"
-                onClick={() => onSendChat(chip, playerContext)}
+                onClick={() => onSendChat(chip, effectivePlayerContext)}
                 disabled={isBusy}
                 className="px-2.5 py-1 text-[11px] font-medium bg-[#F6F6F4] hover:bg-[#EAEAE5] text-[#374151] border border-[#E5E5E0] rounded-md cursor-pointer disabled:opacity-50"
               >

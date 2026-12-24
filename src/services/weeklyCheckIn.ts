@@ -13,6 +13,7 @@
  * internally to count drills and leaks, never shown as breakdown stats.
  */
 import { getMeta, setMeta } from './db.ts';
+import type { ArchiveSummary } from './archiveSummary.ts';
 import type {
   GameAnalysisResult,
   LeakDecaySummary,
@@ -246,7 +247,59 @@ export interface CheckInInput {
   prevPlan: WeeklyPlan | null;
   trainingLog: TrainingLog;
   puzzleProgress: Record<string, PuzzleProgress>;
-  leakDecay: LeakDecaySummary;
+  /**
+   * Loaded-games leak decay — only a fallback for when no archive is
+   * present (Slice D dropped it from PlanTab's props). When the archive
+   * is present the leak counts come from archive.beatPastSelf.byOpening
+   * instead; when neither is available the leak counts are zero.
+   */
+  leakDecay?: LeakDecaySummary;
+  /**
+   * Slice B — full-archive summary. When present, the "what improved"
+   * figures come from archive.recent30d vs archive.beatPastSelf.older
+   * (and the leak counts from beatPastSelf.byOpening) instead of from
+   * the loaded games. "What you trained" still comes from the local
+   * training log / plan / puzzle records above — that is a local
+   * activity record, not a summary figure.
+   */
+  archive?: ArchiveSummary | null;
+}
+
+/**
+ * Slice B — "what improved" from the full archive. Maps the archive's
+ * recent-30-days window onto the this-week fields and its older
+ * beat-past-self window onto the last-week fields. Archive win rates are
+ * percents (0–100); CheckInImproved uses fractions (0–1), so they are
+ * divided by 100 here. Rating has no week-over-week delta in the archive
+ * (only ratingTrendPerMonth), so ratingDelta is null — callers show the
+ * trend from archive.ratingTrendPerMonth instead. Returns null when the
+ * archive carries neither window.
+ */
+export function improvedFromArchive(archive: ArchiveSummary | null | undefined): CheckInImproved | null {
+  if (!archive) return null;
+  const recent = archive.recent30d ?? null;
+  const older = archive.beatPastSelf?.older ?? null;
+  if (!recent && !older) return null;
+  const toFraction = (pct: number | null | undefined): number | null =>
+    typeof pct === 'number' && Number.isFinite(pct) ? pct / 100 : null;
+  let leaksImproving = 0;
+  let leaksWorsening = 0;
+  for (const row of archive.beatPastSelf?.byOpening ?? []) {
+    const r = row.recentBlundersPerGame;
+    const o = row.olderBlundersPerGame;
+    if (typeof r !== 'number' || typeof o !== 'number') continue;
+    if (r < o) leaksImproving += 1;
+    else if (r > o) leaksWorsening += 1;
+  }
+  return {
+    ratingDelta: null,
+    winRateThisWeek: toFraction(recent?.winRate),
+    winRateLastWeek: toFraction(older?.winRate),
+    blundersPerGameThisWeek: typeof recent?.blundersPerGame === 'number' ? recent.blundersPerGame : null,
+    blundersPerGameLastWeek: typeof older?.blundersPerGame === 'number' ? older.blundersPerGame : null,
+    leaksImproving,
+    leaksWorsening,
+  };
 }
 
 function blundersPerGame(games: GameAnalysisResult[]): number | null {
@@ -322,18 +375,27 @@ export function computeWeeklyCheckIn(input: CheckInInput): WeeklyCheckIn {
     if (!activeDays.has(dateKey(d))) missedDays.push(dateKey(d));
   }
 
-  const thisBpg = blundersPerGame(thisWeekAnalyses);
-  const lastBpg = blundersPerGame(lastWeekAnalyses);
-  const thisRating = avgRating(thisWeekAnalyses);
-  const lastRating = avgRating(lastWeekAnalyses);
+  // Slice B: when the full-archive summary is available, the "what
+  // improved" figures come from it — the loaded-games week-over-week
+  // math below is not computed at all (no second source of truth).
+  const archiveImproved = improvedFromArchive(input.archive ?? null);
+  const thisBpg = archiveImproved ? null : blundersPerGame(thisWeekAnalyses);
+  const lastBpg = archiveImproved ? null : blundersPerGame(lastWeekAnalyses);
+  const thisRating = archiveImproved ? null : avgRating(thisWeekAnalyses);
+  const lastRating = archiveImproved ? null : avgRating(lastWeekAnalyses);
   const ratingDelta =
     thisRating !== null && lastRating !== null ? thisRating - lastRating : null;
 
   const unfinishedTasks = planTasks.filter((t) => !t.completed);
   const carriedOver = findUncarriedTasks(input.prevPlan, input.currentPlan);
 
-  const leaksImproving = input.leakDecay.items.filter((i) => i.status === 'improving').length;
-  const leaksWorsening = input.leakDecay.items.filter((i) => i.status === 'worsening').length;
+  const leakItems = input.leakDecay?.items ?? [];
+  const leaksImproving = archiveImproved
+    ? archiveImproved.leaksImproving
+    : leakItems.filter((i) => i.status === 'improving').length;
+  const leaksWorsening = archiveImproved
+    ? archiveImproved.leaksWorsening
+    : leakItems.filter((i) => i.status === 'worsening').length;
 
   const hasEnoughData =
     thisWeekGames.length + lastWeekGames.length >= 2 ||
@@ -342,13 +404,25 @@ export function computeWeeklyCheckIn(input: CheckInInput): WeeklyCheckIn {
     touchedPuzzles.length > 0;
 
   // Next-week focus, grounded in the week's data (first matching rule wins).
+  // Slice B: the archive's single weekly focus wins over the local rules —
+  // it is the one leak the full library says to fix next.
   let nextFocus: string;
   const nextPriorities: string[] = [];
-  if (unfinishedTasks.length > 0) {
+  const archiveFocus = input.archive?.weeklyFocus;
+  if (archiveFocus?.label) {
+    nextFocus = archiveFocus.reason
+      ? `This week's one focus: ${archiveFocus.label} — ${archiveFocus.reason}`
+      : `This week's one focus: ${archiveFocus.label}.`;
+    if (unfinishedTasks.length > 0) {
+      nextPriorities.push(
+        `Finish the ${unfinishedTasks.length} unfinished task${unfinishedTasks.length === 1 ? '' : 's'} from this week too — they carry over into next week's plan.`,
+      );
+    }
+  } else if (unfinishedTasks.length > 0) {
     nextFocus = `Finish the ${unfinishedTasks.length} unfinished task${unfinishedTasks.length === 1 ? '' : 's'} from this week — they carry over into next week's plan.`;
     nextPriorities.push('Carried-over tasks are already in next week’s plan; do them first.');
   } else if (leaksWorsening > 0) {
-    const worst = input.leakDecay.items.find((i) => i.status === 'worsening');
+    const worst = leakItems.find((i) => i.status === 'worsening');
     nextFocus = worst
       ? `Your ${worst.label} leak is getting worse (${worst.olderPerGame.toFixed(2)} → ${worst.newerPerGame.toFixed(2)} errors/game) — make it next week's focus.`
       : 'A leak is getting worse — make it next week’s focus.';
@@ -393,7 +467,7 @@ export function computeWeeklyCheckIn(input: CheckInInput): WeeklyCheckIn {
       breaksTaken: logTotal.breaks,
       logHasEntries: Object.keys(input.trainingLog).length > 0,
     },
-    improved: {
+    improved: archiveImproved ?? {
       ratingDelta,
       winRateThisWeek: winRate(thisWeekAnalyses.length > 0 ? thisWeekAnalyses : thisWeekGames),
       winRateLastWeek: winRate(lastWeekAnalyses.length > 0 ? lastWeekAnalyses : lastWeekGames),

@@ -70,10 +70,12 @@ import {
   DEFAULT_OFFLINE_WINDOW_DAYS,
   deltaSync,
   ensureLocalCache,
+  fetchAggregates,
   fetchCloudCounts,
   fetchGames,
   fillCacheWindow,
   getOfflineWindowDays,
+  getPlayerProfile,
   setOfflineWindowDays,
   fetchUnanalyzedGameIds,
   recomputeCoachProfile,
@@ -165,15 +167,15 @@ import {
   type PlayerCoachContext,
 } from './services/coachExplanation.ts';
 import {
-  computeLeakDecay,
   computeProfileAnalytics,
   computeWeeklyComparison,
 } from './services/profileService.ts';
 import {
-  estimateRatingAim,
-  pickDominantTimeClass,
-  type AimEstimate,
-} from './services/aimEstimator.ts';
+  ARCHIVE_NOT_LOADED_MESSAGE,
+  formatArchiveLine,
+  parseArchiveSummary,
+  type ArchiveSummary,
+} from './services/archiveSummary.ts';
 import { SummaryMetrics } from './components/SummaryMetrics.tsx';
 import { BlunderList } from './components/BlunderList.tsx';
 import { BoardInspector } from './components/BoardInspector.tsx';
@@ -404,6 +406,15 @@ export default function App() {
   const [profileLastRefreshedAt, setProfileLastRefreshedAt] = useState<number | null>(null);
   const [profileLastRating, setProfileLastRating] = useState<number | null>(null);
   const [profileLastAim, setProfileLastAim] = useState<number | null>(null);
+  /**
+   * Full-archive summary (`profile.archive`, parsed via
+   * parseArchiveSummary) for every summary tab. Loaded once per session
+   * after sign-in and refreshed after a cloud sync and after a manual
+   * coach-profile recompute. Null until the first load succeeds — tabs
+   * show their own not-loaded state meanwhile, never loaded-games
+   * numbers.
+   */
+  const [archiveSummary, setArchiveSummary] = useState<ArchiveSummary | null>(null);
   const [archiveSync, setArchiveSync] = useState<ArchiveSyncState>({
     running: false,
     currentMonth: '',
@@ -884,6 +895,27 @@ export default function App() {
   }, [coachUser]);
 
   /**
+   * Load (or reload) the full-archive summary from the stored player
+   * profile + aggregates row. Fails soft: on any error the previous
+   * summary stays on screen and the tabs keep showing it (or their
+   * not-loaded state if nothing ever loaded).
+   */
+  const refreshArchiveSummary = useCallback(async () => {
+    if (!coachUser) return;
+    try {
+      const [profileRes, aggRes] = await Promise.all([getPlayerProfile(), fetchAggregates()]);
+      if (!profileRes.ok) {
+        console.warn('[ChessCoach] Archive summary refresh failed, keeping previous:', profileRes.error);
+        return;
+      }
+      const parsed = parseArchiveSummary(profileRes.data, aggRes.ok ? aggRes.data : undefined);
+      if (parsed) setArchiveSummary(parsed);
+    } catch (err) {
+      console.warn('[ChessCoach] Archive summary refresh failed, keeping previous:', err);
+    }
+  }, [coachUser]);
+
+  /**
    * Manual coach-profile refresh (Coach tab button). Recomputes the
    * stored aggregates + compact player profile from all cloud games and
    * analyses; the coach reads the stored profile on its next call, so a
@@ -915,6 +947,11 @@ export default function App() {
         typeof res.data.profile.aimRating === 'number' ? res.data.profile.aimRating : null;
       setProfileLastRating(rating);
       setProfileLastAim(aim);
+      // The recompute returned the fresh stored profile: refresh the
+      // archive summary from it so every tab shows the new figures
+      // without waiting for the next sync.
+      const freshArchive = parseArchiveSummary(res.data.profile, res.data.aggregates);
+      if (freshArchive) setArchiveSummary(freshArchive);
       void setMeta('coach_profile_refreshed_at', now);
       void setMeta('coach_profile_refreshed_rating', rating);
       void setMeta('coach_profile_refreshed_aim', aim);
@@ -1191,6 +1228,9 @@ export default function App() {
         // known-ids sets are still what push dedup uses — only the
         // displayed numbers change).
         void refreshCloudCounts();
+        // The sync may have brought in new games/analyses: refresh the
+        // full-archive summary so the tabs show the new figures.
+        void refreshArchiveSummary();
       } catch (err) {
         setCloudStatus((prev) => ({
           ...prev,
@@ -1199,7 +1239,7 @@ export default function App() {
         }));
       }
     },
-    [formatCloudError, hydrateFromDb, pushOrQueue, refreshCloudCounts, saveKnownCloudCache],
+    [formatCloudError, hydrateFromDb, pushOrQueue, refreshArchiveSummary, refreshCloudCounts, saveKnownCloudCache],
   );
 
   // Pull & merge once when user signs in (cached locally after first pull to save Firestore reads)
@@ -1207,6 +1247,13 @@ export default function App() {
     if (!authReady || !coachUser) return;
     void runCloudSync(coachUser);
   }, [authReady, coachUser, runCloudSync]);
+
+  // Load the full-archive summary once per session after sign-in (the
+  // sync above refreshes it again when it completes).
+  useEffect(() => {
+    if (!authReady || !coachUser) return;
+    void refreshArchiveSummary();
+  }, [authReady, coachUser, refreshArchiveSummary]);
 
   // Mirror localStorage training progress & UI prefs to Firestore when signed in
   useEffect(() => {
@@ -1338,24 +1385,6 @@ export default function App() {
     [gameResults, profileTimeClass],
   );
 
-  // Rating aim (aim-in-PlanTab slice): the exact computation ProfileTab
-  // uses — snapshots + analysed games + aggregated profile — computed once
-  // here and shared with both tabs, so the estimator logic is not
-  // duplicated. App holds no separate explicit-ratings state, so no
-  // `ratings` input is passed: the estimator falls back to the latest
-  // snapshot rating, exactly as in ProfileTab.
-  const ratingAim = useMemo<AimEstimate>(
-    () =>
-      estimateRatingAim({
-        snapshots,
-        games: displayedGames,
-        profile: displayedProfile,
-        timeClass: pickDominantTimeClass(displayedGames),
-        horizonWeeks: 10,
-      }),
-    [displayedGames, displayedProfile, snapshots],
-  );
-
   // Slice B: one coach context for every Gemini-backed coach call, derived
   // from data App already has — live Chess.com ratings first (fetched on
   // load / username change; see the live-ratings effect below), then the
@@ -1382,17 +1411,6 @@ export default function App() {
   );
 
   const currentPlan = plans[0] ?? null;
-
-  const leakDecay = useMemo(
-    () =>
-      computeLeakDecay(
-        gameResults,
-        explanations,
-        tags,
-        currentPlan?.focus_themes ?? [],
-      ),
-    [currentPlan?.focus_themes, explanations, gameResults, tags],
-  );
 
   const nonEmptyThoughtEntries = useMemo(
     () =>
@@ -4421,7 +4439,11 @@ export default function App() {
                   {totalGamesCount > totalAnalysesCount
                     ? ` (${(totalGamesCount - totalAnalysesCount).toLocaleString()} archived games not yet analyzed)`
                     : ''}
-                  . Stats on other tabs cover only the loaded games.
+                  .{' '}
+                  {archiveSummary
+                    ? formatArchiveLine(archiveSummary)
+                    : ARCHIVE_NOT_LOADED_MESSAGE}
+                  .
                 </span>
                 <button
                   type="button"
@@ -4450,7 +4472,7 @@ export default function App() {
               />
             ) : (
               <>
-                <SummaryMetrics summary={summary} isAnalyzing={isAnalyzing} />
+                <SummaryMetrics summary={summary} isAnalyzing={isAnalyzing} archive={archiveSummary} />
 
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                   <div className="lg:col-span-7 min-w-0">
@@ -4519,6 +4541,7 @@ export default function App() {
             profile={displayedProfile}
             games={displayedGames}
             archivedGames={archivedGamesList}
+            archive={archiveSummary}
             timeClassFilter={profileTimeClass}
             onTimeClassFilterChange={setProfileTimeClass}
             snapshots={snapshots}
@@ -4549,6 +4572,7 @@ export default function App() {
             puzzleProgress={puzzleProgress}
             lichessStats={lichessStats}
             weakThemes={weakThemes}
+            archive={archiveSummary}
             requestedDrillMove={debriefDrillMove}
             onConsumeRequestedDrill={() => setDebriefDrillMove(null)}
             onUpdatePuzzleProgress={handleUpdatePuzzleProgress}
@@ -4562,9 +4586,8 @@ export default function App() {
           <Suspense fallback={tabFallback}>
             <PlanTab
             currentPlan={currentPlan}
-            leakDecay={leakDecay}
-            ratingAim={ratingAim}
             gamesCount={totalAnalysesCount}
+            archive={archiveSummary}
             isGeneratingPlan={isGeneratingPlan}
             isGeneratingReview={isGeneratingReview}
             planError={planError}
@@ -4584,7 +4607,7 @@ export default function App() {
         {/* OPENINGS TAB */}
         {activeTab === 'openings' && (
           <Suspense fallback={tabFallback}>
-            <OpeningsTab games={gameResults} archivedGames={archivedGamesList} />
+            <OpeningsTab games={gameResults} archivedGames={archivedGamesList} archive={archiveSummary} />
           </Suspense>
         )}
 
@@ -4598,6 +4621,7 @@ export default function App() {
             statusMessage={chatStatus}
             error={chatError}
             games={gameResults}
+            archive={archiveSummary}
             thoughtNotes={thoughts}
             playerContext={playerContext}
             profileRefreshing={profileRefreshing}

@@ -150,7 +150,7 @@ export function derivePlayerCoachContext(args: {
   return { rating: null, timeClass: preferred ?? mostPlayed, username: args.username ?? undefined };
 }
 
-/** One focus leak, as surfaced by profileService.getWeeklyFocusLeak(). */
+/** One focus leak, from the full archive (`archive.weeklyFocus`, else `archive.topLeaks[0]`). */
 export interface WeeklyFocusLeakSummary {
   theme: string;
   label: string;
