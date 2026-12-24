@@ -156,6 +156,56 @@ Full endpoint shapes live in `api/supabase.ts`; this doc only fixes the
 contract the endpoints must honour (upsert keys, watermark semantics,
 proxy-only access).
 
+## Analyzing the Supabase library with Stockfish (browser batch)
+
+The daily cron imports new games into `games` but does not analyse them.
+Analysis still runs in the browser with the Stockfish WASM engine, in
+batches started from **Settings → Analyze from Supabase**. It shares the
+exact engine path as the local archived-batch flow (`runBatchAnalysis`
+in `src/App.tsx` — one engine loop, one progress UI, one cloud push);
+only the record source and the labels differ.
+
+How it works, end to end:
+
+1. **Server lists what is unanalysed.** The client pages
+   `fetchUnanalyzedGameIds` (500 ids per page, oldest first) through the
+   proxy until it has collected the requested batch size, or all of them
+   for "All". Ids that already have a local analysis are skipped
+   (`getAnalysisIds()` is checked once at the start).
+2. **Client fetches PGNs in chunks.** `fetchGames` pulls at most 100
+   games at a time. Each chunk is analysed, then dropped from memory
+   before the next chunk is fetched — fetched game records are **never
+   written to local IndexedDB** and the 3-month local cache
+   (`ensureThreeMonthCache`) is untouched.
+3. **Stockfish analyses in the browser.** Same as the local flow: engine
+   init, recycle every 15 games, per-move progress, crash recovery that
+   restarts the worker and skips the stalled game. Progress reads
+   "Supabase game X/Y".
+4. **Finished analyses are saved and uploaded.** Each finished analysis
+   is saved locally (`saveAnalysisResult`, plus the full eval) and pushed
+   to Supabase in batches of 15 via the existing cloud batch flush, with
+   the offline outbox (`queueAnalysisForSync`) as fallback. A failed
+   upload never blocks analysis.
+5. **Resumable.** Stop anytime with the Stop button: every finished
+   analysis is kept and the batch reports how many were done. Re-running
+   re-pages the server's unanalysed list, so games finished last time are
+   skipped automatically. The count in Settings refreshes after a batch
+   finishes or is stopped.
+
+How Shaunak runs it:
+
+1. Open **Settings** (sign in with Google first — the box only appears
+   when signed in). Below the archived-batch box, **Analyze from
+   Supabase** shows how many Supabase games have no Stockfish analysis
+   yet ("Checking Supabase…" while the count loads; "All Supabase games
+   analyzed." when there is nothing left).
+2. Pick a batch size — 100 / 250 / 500 / 1,000 / All — and press
+   **Analyze from Supabase** (or "Analyze next N from Supabase").
+3. Leave the tab open on the computer, plugged in. The run switches to
+   the Review tab and shows live progress; the screen stays awake while
+   analysing. Stop anytime and resume later from the same box — nothing
+   is lost and nothing is analysed twice.
+
 ## Daily Chess.com cron (brief)
 
 Once a day, a Vercel Cron job fetches the user's new Chess.com archive

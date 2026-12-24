@@ -65,6 +65,7 @@ import {
   ensureThreeMonthCache,
   fetchGames,
   fetchRecentGames,
+  fetchUnanalyzedGameIds,
 } from './services/supabaseSync.ts';
 import { StockfishEngineWorker } from './services/engineWorker.ts';
 import {
@@ -386,6 +387,8 @@ export default function App() {
   // gameResults/storedGames only ever hold the loaded pages (see below).
   const [totalGamesCount, setTotalGamesCount] = useState(0);
   const [totalAnalysesCount, setTotalAnalysesCount] = useState(0);
+  // Supabase games with no Stockfish analysis yet; null while unknown.
+  const [supabaseUnanalyzedCount, setSupabaseUnanalyzedCount] = useState<number | null>(null);
   const [libraryPagesLoaded, setLibraryPagesLoaded] = useState(0);
   const [isLoadingMoreGames, setIsLoadingMoreGames] = useState(false);
 
@@ -1757,32 +1760,52 @@ export default function App() {
   // Totals are the source of truth; the in-memory maps only hold loaded pages.
   const unanalyzedArchivedCount = Math.max(0, totalGamesCount - totalAnalysesCount);
 
-  // Analyze a configurable batch (100..1000 or all) of unanalyzed archived games from local IndexedDB
-  const handleAnalyzeArchivedBatch = useCallback(
-    async (batchLimit: number | null) => {
-      if (isAnalyzing) return;
-      const analyzedIds = await getAnalysisIds();
-      // Unanalyzed headers straight from IndexedDB (newest first), so the
-      // batch is not limited to the games currently loaded in state.
-      const pending = await getUnanalyzedGameHeaders(
-        typeof batchLimit === 'number' && batchLimit > 0
-          ? batchLimit
-          : Number.MAX_SAFE_INTEGER,
-        analyzedIds,
-      );
+  // Number of this user's Supabase games with no Stockfish analysis yet.
+  // Null while unknown (signed out, or not yet fetched). Refreshed when
+  // the Settings tab becomes active and after a Supabase batch ends.
+  const refreshSupabaseUnanalyzedCount = useCallback(async () => {
+    if (!coachUser) {
+      setSupabaseUnanalyzedCount(null);
+      return;
+    }
+    const res = await fetchUnanalyzedGameIds(1, 0);
+    if (res.ok) setSupabaseUnanalyzedCount(res.data.total);
+    // Fail-soft: on failure keep the last known count (or null).
+  }, [coachUser]);
 
-      if (pending.length === 0) return;
+  useEffect(() => {
+    if (!coachUser || activeTab !== 'settings') return;
+    void refreshSupabaseUnanalyzedCount();
+  }, [activeTab, coachUser, refreshSupabaseUnanalyzedCount]);
 
-      setActiveTab('review');
-      setError(null);
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
+  // Shared Stockfish batch-analysis core for the local archived flow and
+  // the Supabase-backed flow. The caller supplies game records one at a
+  // time (a null record counts as a skipped game); the core owns engine
+  // init, the 15-game recycle, per-move progress, engine-crash recovery,
+  // saving, the UI (every 5) and cloud (every 15) flushes, abort handling
+  // and the done/cancelled/error progress. There is deliberately only one
+  // engine path — both flows read identically apart from the labels.
+  const runBatchAnalysis = useCallback(
+    async (opts: {
+      kind: 'archived' | 'supabase';
+      totalGames: number;
+      controller: AbortController;
+      supply: {
+        next: () => Promise<{ done: boolean; record: StoredGameRecord | null }>;
+      };
+    }): Promise<void> => {
+      const { kind, totalGames, controller, supply } = opts;
+      const gameWord = kind === 'archived' ? 'Archived game' : 'Supabase game';
+      const gamesWord = kind === 'archived' ? 'archived' : 'Supabase';
+      const batchWord = kind === 'archived' ? 'Archived' : 'Supabase';
+      const errorTitle =
+        kind === 'archived' ? 'Archived analysis failed' : 'Supabase analysis failed';
 
       setProgress({
         ...IDLE_PROGRESS,
         phase: 'initializing_engine',
-        message: `Loading Stockfish for ${pending.length.toLocaleString()} archived games...`,
-        totalGames: pending.length,
+        message: `Loading Stockfish for ${totalGames.toLocaleString()} ${gamesWord} games...`,
+        totalGames,
         percent: 2,
       });
 
@@ -1839,10 +1862,10 @@ export default function App() {
           gameResults.map((g) => [g.gameId, g]),
         );
 
-        for (let gIdx = 0; gIdx < pending.length; gIdx++) {
+        for (let gIdx = 0; ; gIdx++) {
           if (controller.signal.aborted) throw new DOMException('Analysis aborted', 'AbortError');
-          const header = pending[gIdx];
-          const rec = await getGameRecord(header.gameId);
+          const { done, record: rec } = await supply.next();
+          if (done) break;
           if (!rec || !rec.pgn) {
             skippedCount += 1;
             continue;
@@ -1895,15 +1918,15 @@ export default function App() {
                 const frac = totalMovesInGame > 0 ? (moveIndex - 1) / totalMovesInGame : 0;
                 setProgress({
                   phase: 'analyzing',
-                  message: `Archived game ${gIdx + 1}/${pending.length}: move ${moveIndex}/${totalMovesInGame} (${san})`,
+                  message: `${gameWord} ${gIdx + 1}/${totalGames}: move ${moveIndex}/${totalMovesInGame} (${san})`,
                   currentGameIndex: gIdx + 1,
-                  totalGames: pending.length,
+                  totalGames,
                   currentGameOpponent: parsed.opponent,
                   currentMoveIndex: moveIndex,
                   totalMovesInGame,
                   completedSteps: baseMoves + moveIndex - 1,
                   totalSteps: baseMoves + totalMovesInGame,
-                  percent: Math.min(99, 2 + ((gIdx + frac) / pending.length) * 98),
+                  percent: Math.min(99, 2 + ((gIdx + frac) / totalGames) * 98),
                   cachedCount: 0,
                 });
               },
@@ -1939,7 +1962,7 @@ export default function App() {
 
           mergedMap.set(result.gameId, result);
           dirtyUi = true;
-          if (analyzedCount % UI_FLUSH_INTERVAL === 0 || gIdx === pending.length - 1) {
+          if (analyzedCount % UI_FLUSH_INTERVAL === 0 || gIdx === totalGames - 1) {
             flushUiResults();
           }
 
@@ -1961,11 +1984,11 @@ export default function App() {
         setProgress({
           ...IDLE_PROGRESS,
           phase: 'done',
-          message: `Analyzed ${analyzedCount.toLocaleString()} archived ${
+          message: `Analyzed ${analyzedCount.toLocaleString()} ${gamesWord} ${
             analyzedCount === 1 ? 'game' : 'games'
           }${skippedNote}.`,
-          totalGames: pending.length,
-          currentGameIndex: pending.length,
+          totalGames,
+          currentGameIndex: totalGames,
           percent: 100,
         });
       } catch (err) {
@@ -1975,12 +1998,12 @@ export default function App() {
           setProgress((prev) => ({
             ...prev,
             phase: 'cancelled',
-            message: `Archived batch stopped after ${analyzedCount.toLocaleString()} games. Completed games are saved.`,
+            message: `${batchWord} batch stopped after ${analyzedCount.toLocaleString()} games. Completed games are saved.`,
           }));
           return;
         }
         setError({
-          title: 'Archived analysis failed',
+          title: errorTitle,
           message: err instanceof Error ? err.message : 'Unexpected error.',
         });
         setProgress(IDLE_PROGRESS);
@@ -1990,7 +2013,178 @@ export default function App() {
         }
       }
     },
-    [coachUser, gameResults, isAnalyzing, markActivity, pushOrQueue],
+    [coachUser, gameResults, markActivity, pushOrQueue],
+  );
+
+  // Analyze a configurable batch (100..1000 or all) of unanalyzed archived games from local IndexedDB
+  const handleAnalyzeArchivedBatch = useCallback(
+    async (batchLimit: number | null) => {
+      if (isAnalyzing) return;
+      const analyzedIds = await getAnalysisIds();
+      // Unanalyzed headers straight from IndexedDB (newest first), so the
+      // batch is not limited to the games currently loaded in state.
+      const pending = await getUnanalyzedGameHeaders(
+        typeof batchLimit === 'number' && batchLimit > 0
+          ? batchLimit
+          : Number.MAX_SAFE_INTEGER,
+        analyzedIds,
+      );
+
+      if (pending.length === 0) return;
+
+      setActiveTab('review');
+      setError(null);
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      let headerIdx = 0;
+      const supply = {
+        next: async (): Promise<{ done: boolean; record: StoredGameRecord | null }> => {
+          if (headerIdx >= pending.length) return { done: true, record: null };
+          const header = pending[headerIdx];
+          headerIdx += 1;
+          const rec = await getGameRecord(header.gameId);
+          return { done: false, record: rec };
+        },
+      };
+
+      await runBatchAnalysis({
+        kind: 'archived',
+        totalGames: pending.length,
+        controller,
+        supply,
+      });
+    },
+    [isAnalyzing, runBatchAnalysis],
+  );
+
+  // Analyze a configurable batch (100..1000 or all) of unanalyzed games
+  // from Supabase. The server lists the unanalysed ids (oldest first),
+  // the client fetches the PGNs in chunks of 100, Stockfish analyses them
+  // in the browser, and finished analyses are saved locally and pushed to
+  // the cloud in batches. Fetched game records are never written to local
+  // IndexedDB and the 3-month local cache is untouched, so stopping and
+  // re-running resumes from the server's unanalysed list.
+  const handleAnalyzeSupabaseBatch = useCallback(
+    async (batchLimit: number | null) => {
+      if (isAnalyzing) return;
+      if (!coachUser) {
+        setError({
+          title: 'Sign in to analyze from Supabase',
+          message: 'Sign in with Google in Settings first — Supabase analysis needs your cloud account.',
+        });
+        return;
+      }
+
+      setActiveTab('review');
+      setError(null);
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      setProgress({
+        ...IDLE_PROGRESS,
+        phase: 'fetching',
+        message: 'Finding unanalyzed Supabase games...',
+        percent: 1,
+      });
+
+      try {
+        const analyzedIds = await getAnalysisIds();
+        const limit =
+          typeof batchLimit === 'number' && batchLimit > 0
+            ? batchLimit
+            : Number.MAX_SAFE_INTEGER;
+        const ids: string[] = [];
+        let offset = 0;
+        for (;;) {
+          if (controller.signal.aborted) {
+            throw new DOMException('Analysis aborted', 'AbortError');
+          }
+          const page = await fetchUnanalyzedGameIds(500, offset, controller.signal);
+          if (!page.ok) {
+            if (page.error.code === 'cancelled') {
+              throw new DOMException('Analysis aborted', 'AbortError');
+            }
+            setError({
+              title: 'Could not list unanalyzed Supabase games',
+              message: page.error.message,
+            });
+            setProgress(IDLE_PROGRESS);
+            return;
+          }
+          for (const id of page.data.gameIds) {
+            if (analyzedIds.has(id)) continue;
+            ids.push(id);
+            if (ids.length >= limit) break;
+          }
+          if (ids.length >= limit || !page.data.hasMore) break;
+          const nextOffset = page.data.nextOffset;
+          if (nextOffset <= offset) break;
+          offset = nextOffset;
+        }
+
+        if (ids.length === 0) {
+          setProgress(IDLE_PROGRESS);
+          return;
+        }
+
+        // Chunked PGN supply: fetch at most 100 games at a time, analyse
+        // them, then drop the chunk before fetching the next — fetched
+        // records are never saved to IndexedDB.
+        let idIdx = 0;
+        let queue: Array<StoredGameRecord | null> = [];
+        const supply = {
+          next: async (): Promise<{ done: boolean; record: StoredGameRecord | null }> => {
+            while (queue.length === 0) {
+              if (idIdx >= ids.length) return { done: true, record: null };
+              const chunkIds = ids.slice(idIdx, idIdx + 100);
+              idIdx += chunkIds.length;
+              const fetched = await fetchGames(chunkIds, controller.signal);
+              if (!fetched.ok) {
+                if (fetched.error.code === 'cancelled') {
+                  throw new DOMException('Analysis aborted', 'AbortError');
+                }
+                throw new Error(fetched.error.message);
+              }
+              const byId = new Map(fetched.data.games.map((g) => [g.gameId, g]));
+              // Ids the server did not return count as skipped games, so
+              // progress stays aligned with the id list.
+              queue = chunkIds.map((id) => byId.get(id) ?? null);
+            }
+            return { done: false, record: queue.shift() ?? null };
+          },
+        };
+
+        await runBatchAnalysis({
+          kind: 'supabase',
+          totalGames: ids.length,
+          controller,
+          supply,
+        });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setProgress((prev) => ({
+            ...prev,
+            phase: 'cancelled',
+            message: 'Supabase batch stopped before analysis finished. Completed games are saved.',
+          }));
+          return;
+        }
+        setError({
+          title: 'Supabase analysis failed',
+          message: err instanceof Error ? err.message : 'Unexpected error.',
+        });
+        setProgress(IDLE_PROGRESS);
+      } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+        // The server list is the resume source: re-count so Settings shows
+        // what is left whether the batch finished or was stopped.
+        void refreshSupabaseUnanalyzedCount();
+      }
+    },
+    [coachUser, isAnalyzing, refreshSupabaseUnanalyzedCount, runBatchAnalysis],
   );
 
   // Instant post-game flow: jump straight to the latest newly synced game in Game Review
@@ -3858,6 +4052,8 @@ export default function App() {
             cachedGamesCount={totalAnalysesCount}
             archivedGamesCount={totalGamesCount}
             unanalyzedArchivedCount={unanalyzedArchivedCount}
+            supabaseUnanalyzedCount={supabaseUnanalyzedCount}
+            isSignedIn={coachUser !== null}
             isAnalyzing={isAnalyzing}
             callsToday={queueState.callsToday}
             autoSyncEnabled={autoSyncEnabled}
@@ -3882,6 +4078,7 @@ export default function App() {
             onPauseArchiveSync={handlePauseArchiveSync}
             onResetArchiveCursor={handleResetArchiveCursor}
             onAnalyzeArchivedBatch={handleAnalyzeArchivedBatch}
+            onAnalyzeSupabaseBatch={handleAnalyzeSupabaseBatch}
             onExportData={handleExportData}
             onImportData={handleImportData}
             onClearAllData={handleClearAllData}

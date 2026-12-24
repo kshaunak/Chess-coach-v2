@@ -50,6 +50,14 @@ import {
  *                   `end_time`, `player_color`, ...); the client normalises
  *                   them to StoredGameRecord. Analyses come back as the
  *                   stored GameAnalysisResult JSON.
+ *   unanalyzed-ids { limit?: number, offset?: number }
+ *                   -> { gameIds: string[], total: number,
+ *                        hasMore: boolean, nextOffset: number,
+ *                        serverNow: string }
+ *                   Ids of this user's games with no analysis row, oldest
+ *                   first (max 500/page). Used by the Supabase-backed
+ *                   batch analysis: page the ids, fetch the PGNs with
+ *                   fetch-games, analyse in the browser, upload.
  *   fetch-recent  { limit?: number, offset?: number } -> { games, analyses,
  *                                                serverNow } (newest first;
  *                                                default limit 100, max 500)
@@ -80,6 +88,7 @@ export const DELTA_EPOCH_ISO = '1970-01-01T00:00:00.000Z';
 export type SupabaseProxyAction =
   | 'delta'
   | 'fetch-games'
+  | 'unanalyzed-ids'
   | 'fetch-recent'
   | 'push-game'
   | 'push-analysis'
@@ -137,6 +146,14 @@ export interface DeltaSyncData {
 export interface FetchedGamesData {
   games: StoredGameRecord[];
   analyses: GameAnalysisResult[];
+}
+
+/** One page of game ids with no analysis row, oldest first. */
+export interface UnanalyzedIdsData {
+  gameIds: string[];
+  total: number;
+  hasMore: boolean;
+  nextOffset: number;
 }
 
 /** Aggregates row + version. The row's own fields are owned by api/supabase.ts. */
@@ -523,6 +540,35 @@ export async function fetchGames(
     analyses.push(...parsed.analyses);
   }
   return succeed({ games, analyses });
+}
+
+/**
+ * One page of this user's unanalysed game ids, oldest first — the
+ * Supabase-backed batch analysis pages this, then fetches the PGNs with
+ * fetchGames(). `limit` is clamped to 1..500 (the server's max).
+ */
+export async function fetchUnanalyzedGameIds(
+  limit = 500,
+  offset = 0,
+  signal?: AbortSignal,
+): Promise<SupabaseSyncResult<UnanalyzedIdsData>> {
+  const safeLimit = Number.isFinite(limit)
+    ? Math.min(Math.max(Math.floor(limit), 1), 500)
+    : 500;
+  const safeOffset = Number.isFinite(offset) ? Math.max(Math.floor(offset), 0) : 0;
+  const res = await callProxy(
+    'unanalyzed-ids',
+    { limit: safeLimit, offset: safeOffset },
+    signal,
+  );
+  if (!res.ok) return res;
+  return succeed({
+    gameIds: asStringArray(res.data.gameIds),
+    total: typeof res.data.total === 'number' ? res.data.total : 0,
+    hasMore: res.data.hasMore === true,
+    nextOffset:
+      typeof res.data.nextOffset === 'number' ? res.data.nextOffset : safeOffset,
+  });
 }
 
 /**

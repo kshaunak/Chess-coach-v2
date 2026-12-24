@@ -52,6 +52,8 @@ interface SettingsTabProps {
   cachedGamesCount: number;
   archivedGamesCount: number;
   unanalyzedArchivedCount: number;
+  supabaseUnanalyzedCount: number | null;
+  isSignedIn: boolean;
   isAnalyzing: boolean;
   callsToday: number;
   autoSyncEnabled: boolean;
@@ -76,6 +78,7 @@ interface SettingsTabProps {
   onPauseArchiveSync: () => void;
   onResetArchiveCursor: () => Promise<void>;
   onAnalyzeArchivedBatch: (batchLimit: number | null) => Promise<void>;
+  onAnalyzeSupabaseBatch: (batchLimit: number | null) => Promise<void>;
   onExportData: () => Promise<void>;
   onImportData: (file: File) => Promise<void>;
   onClearAllData: () => Promise<void>;
@@ -108,6 +111,8 @@ export function SettingsTab({
   cachedGamesCount,
   archivedGamesCount,
   unanalyzedArchivedCount,
+  supabaseUnanalyzedCount,
+  isSignedIn,
   isAnalyzing,
   callsToday,
   autoSyncEnabled,
@@ -132,6 +137,7 @@ export function SettingsTab({
   onPauseArchiveSync,
   onResetArchiveCursor,
   onAnalyzeArchivedBatch,
+  onAnalyzeSupabaseBatch,
   onExportData,
   onImportData,
   onClearAllData,
@@ -143,6 +149,7 @@ export function SettingsTab({
   const [importingLichess, setImportingLichess] = useState(false);
   const [lichessStatus, setLichessStatus] = useState<string | null>(null);
   const [archivedBatchChoice, setArchivedBatchChoice] = useState<'100' | '250' | '500' | '1000' | 'all'>('250');
+  const [supabaseBatchChoice, setSupabaseBatchChoice] = useState<'100' | '250' | '500' | '1000' | 'all'>('250');
 
   // Slice E — storage health: IndexedDB usage estimate, store counts, sync
   // status, outbox depth, cap warning. Refreshed on mount and when the tab
@@ -503,6 +510,68 @@ export function SettingsTab({
               </div>
               <p className="text-[11px] text-[#6B7280]">
                 Runs offline in your browser and saves every finished game automatically — stop anytime and resume later.
+              </p>
+            </div>
+          )}
+
+          {/* Analyze from Supabase: games live in Supabase, not locally —
+              PGNs are fetched in chunks and only their analyses are kept. */}
+          {isSignedIn && supabaseUnanalyzedCount === 0 && (
+            <p className="text-xs text-[#6B7280]">All Supabase games analyzed.</p>
+          )}
+
+          {isSignedIn && supabaseUnanalyzedCount === null && (
+            <p className="text-xs text-[#6B7280]">Checking Supabase…</p>
+          )}
+
+          {isSignedIn && supabaseUnanalyzedCount !== null && supabaseUnanalyzedCount > 0 && (
+            <div className="rounded-lg bg-[#FAF9F7] border border-[#E5E5E0] px-3 py-2.5 space-y-2 text-xs">
+              <div className="text-xs font-semibold text-[#14171A]">Analyze from Supabase</div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[#374151] tabular-nums">
+                  <strong>{supabaseUnanalyzedCount.toLocaleString()}</strong>{' '}
+                  {supabaseUnanalyzedCount === 1 ? 'game' : 'games'} in Supabase not yet analyzed with Stockfish
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label="Supabase games batch size"
+                    value={supabaseBatchChoice}
+                    disabled={isAnalyzing}
+                    onChange={(e) =>
+                      setSupabaseBatchChoice(
+                        e.target.value as '100' | '250' | '500' | '1000' | 'all',
+                      )
+                    }
+                    className="h-7 px-2 rounded-md bg-white border border-[#D1D5DB] text-xs text-[#14171A] disabled:opacity-50"
+                  >
+                    <option value="100">100 games</option>
+                    <option value="250">250 games</option>
+                    <option value="500">500 games</option>
+                    <option value="1000">1,000 games</option>
+                    <option value="all">
+                      All ({supabaseUnanalyzedCount.toLocaleString()})
+                    </option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={isAnalyzing}
+                    onClick={() =>
+                      void onAnalyzeSupabaseBatch(
+                        supabaseBatchChoice === 'all' ? null : Number(supabaseBatchChoice),
+                      )
+                    }
+                    className="h-7 px-3 rounded-md bg-[#14171A] text-xs font-semibold text-white hover:bg-[#2A2F36] disabled:opacity-50 cursor-pointer"
+                  >
+                    {isAnalyzing
+                      ? 'Analyzing...'
+                      : supabaseBatchChoice === 'all'
+                        ? `Analyze all from Supabase (${supabaseUnanalyzedCount.toLocaleString()})`
+                        : `Analyze next ${Math.min(Number(supabaseBatchChoice), supabaseUnanalyzedCount)} from Supabase`}
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-[#6B7280]">
+                Runs in your browser and saves every finished game automatically — stop anytime and resume later. Games are fetched from Supabase as needed and only their analyses are kept.
               </p>
             </div>
           )}

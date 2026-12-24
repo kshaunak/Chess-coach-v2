@@ -16,6 +16,15 @@
  * - fetch-games:    `{ ids | gameIds: string[] }` (max 500) → those games
  *                   + their analyses. Without ids, lists most recent
  *                   (limit/offset).
+ * - unanalyzed-ids: `{ limit?, offset? }` → ids of this user's games
+ *                   with NO row in `analyses`, oldest first (by
+ *                   played_at), paginated (max 500/page), plus `total`.
+ *                   Used by the Supabase-backed batch analysis in
+ *                   Settings: the client pages the ids, fetches the PGNs
+ *                   with fetch-games, analyses them in the browser, and
+ *                   uploads the analyses. The server computes the
+ *                   difference from id-only pages, so no PGN is ever
+ *                   returned by this action.
  * - fetch-recent:   `{ limit?, offset? }` → most recent games + analyses,
  *                   default limit 100, max 500.
  * - push-game:      `{ game }` → upsert one game row (minimal shape check).
@@ -481,6 +490,49 @@ export default async function handler(
       res.status(200).json({
         games: games.map(gameRowToClient),
         analyses,
+        serverNow,
+      });
+      return;
+    }
+
+    if (action === 'unanalyzed-ids') {
+      // Id-only pages, oldest game first. PostgREST has no anti-join, so
+      // the difference is computed here in memory from id lists only —
+      // no PGN or analysis payload is fetched for this action. At the
+      // current library size (~8.5k games) that is ~17 pages per table.
+      const collectIds = async (
+        table: string,
+        selectCol: string,
+        orderCol: string,
+      ): Promise<string[]> => {
+        const ids: string[] = [];
+        let offset = 0;
+        for (;;) {
+          const rows = await sbGet(
+            table,
+            `user_id=eq.${encodeURIComponent(uid)}&select=${selectCol}` +
+              `&order=${orderCol}.asc&limit=${DELTA_MAX}&offset=${offset}`,
+          );
+          for (const row of rows) {
+            const v = row[selectCol];
+            if (typeof v === 'string' && v) ids.push(v);
+          }
+          if (rows.length < DELTA_MAX) break;
+          offset += DELTA_MAX;
+        }
+        return ids;
+      };
+      const gameIds = await collectIds('games', 'id', 'played_at');
+      const analysedIds = new Set(await collectIds('analyses', 'game_id', 'game_id'));
+      const unanalyzed = gameIds.filter((id) => !analysedIds.has(id));
+      const limit = clampLimit(body.limit, DELTA_MAX, DELTA_MAX);
+      const offset = clampOffset(body.offset);
+      const page = unanalyzed.slice(offset, offset + limit);
+      res.status(200).json({
+        gameIds: page,
+        total: unanalyzed.length,
+        hasMore: offset + page.length < unanalyzed.length,
+        nextOffset: offset + page.length,
         serverNow,
       });
       return;
