@@ -595,7 +595,15 @@ export function validateTagBatchJson(
   return result;
 }
 
-const REQUEST_TIMEOUT_MS = 35000;
+/**
+ * Client-side abort for coach API calls. 55s: the server bounds one
+ * logical Gemini generation to 45s total (GEMINI_TOTAL_TIMEOUT_MS in
+ * api/geminiClient.ts), so the client must wait past that plus network /
+ * auth overhead — inside the Vercel function's 60s maxDuration. Was 35s,
+ * which aborted mid-flight while the server was still walking the
+ * fallback chain (2026-12-24: "Summarize my recent progress" timed out).
+ */
+const REQUEST_TIMEOUT_MS = 55000;
 
 /**
  * Slice A — auth: every /api/* request carries the signed-in user's Firebase

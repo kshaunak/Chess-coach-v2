@@ -31,16 +31,17 @@
  *   Other 4xx errors (400, auth) still throw immediately — a different
  *   model will not fix them.
  * - Every Gemini call is bounded by a server-side timeout
- *   (`GEMINI_SERVER_TIMEOUT_MS`, 30s), below the client's 35s timeout, so a
- *   hung upstream call fails fast instead of hanging the request.
- *   Timeout caveat: 429/404/5xx responses return fast (no retry delay in
- *   the loop below), so a quota-exhaustion walk of all 5 models is
- *   normally a few seconds. But a SLOW attempt can still eat the whole
- *   client budget — 5 slow attempts × 30s = 150s worst case, against the
- *   client's 35s abort and the Vercel function's 60s `maxDuration`. The
- *   per-attempt timeout is deliberately NOT shortened to fit 5 attempts
- *   into 35s (7s/attempt would cut off legitimate high-thinking
- *   answers); see `docs/deployment-vercel.md` §8 for the trade-off.
+ *   (`GEMINI_SERVER_TIMEOUT_MS`, 30s), and one logical generation is
+ *   bounded by an overall budget (`GEMINI_TOTAL_TIMEOUT_MS`, 45s):
+ *   each attempt gets min(30s, remaining budget), so the worst case is
+ *   45s of Gemini time — inside the client's 55s abort and the Vercel
+ *   function's 60s `maxDuration`. 429/404/5xx responses return fast (no
+ *   retry delay in the loop below), so a quota-exhaustion walk of all 5
+ *   models is normally a few seconds. The per-attempt timeout is
+ *   deliberately NOT shortened to fit 5 attempts into a shorter budget
+ *   (7s/attempt would cut off legitimate high-thinking answers); the
+ *   total budget is the bound instead — see
+ *   `docs/deployment-vercel.md` §8 for the trade-off.
  *
  * Model IDs verified 2026-12-24 against Google's Gemini API docs
  * (ai.google.dev/gemini-api/docs/models for `gemini-helium`,
@@ -52,8 +53,20 @@ import { GoogleGenAI } from '@google/genai';
 import { GEMINI_MODEL_CHAIN, type ThinkingLevel } from '../src/config.ts';
 import { SYSTEM_INSTRUCTION } from '../src/services/coachExplanation.ts';
 
-/** Server-side timeout per Gemini attempt. Must stay below the client's 35s timeout. */
+/** Server-side timeout per Gemini attempt. */
 export const GEMINI_SERVER_TIMEOUT_MS = 30_000;
+
+/**
+ * Overall wall-clock budget for one logical generation (all attempts
+ * combined). Each attempt gets min(GEMINI_SERVER_TIMEOUT_MS, remaining
+ * budget), so Gemini time is at most 45s — inside the client's 55s abort
+ * and the Vercel function's 60s `maxDuration` (see vercel.json). A slow
+ * attempt can no longer strand the request past the client's abort: the
+ * budget expires first and the caller answers 504. Added 2026-12-24
+ * after "Summarize my recent progress" timed out on the client at 35s
+ * while the server was still walking the chain (worst case was 150s).
+ */
+export const GEMINI_TOTAL_TIMEOUT_MS = 45_000;
 
 /**
  * Maximum Gemini attempts per logical generation. Default 5 — the full
@@ -176,6 +189,7 @@ async function runSingleAttempt(
   thinkingLevel: ThinkingLevel,
   schema?: Record<string, unknown>,
   systemInstruction?: string,
+  timeoutMs: number = GEMINI_SERVER_TIMEOUT_MS,
 ): Promise<string> {
   const interaction = await withTimeout(
     ai.interactions.create({
@@ -194,7 +208,7 @@ async function runSingleAttempt(
         : {}),
       store: false,
     }),
-    GEMINI_SERVER_TIMEOUT_MS,
+    timeoutMs,
   );
   return interaction.output_text ?? '';
 }
@@ -248,9 +262,13 @@ export interface GenerateResult {
  *
  * Latency: 429 / 404 / 5xx responses return fast and the loop adds no
  * delay between attempts, so walking the chain on quota exhaustion is
- * normally a few seconds. A slow (non-error) attempt can still consume
- * up to 30s, and the client aborts at 35s — that case is unchanged from
- * the 2-attempt default and is documented in the header comment.
+ * normally a few seconds. A slow (non-error) attempt is bounded twice:
+ * by the per-attempt timeout (30s) and by the overall generation budget
+ * (`GEMINI_TOTAL_TIMEOUT_MS`, 45s) — an attempt gets min(30s, remaining
+ * budget), and once the budget is spent the generation throws a timeout
+ * error instead of starting another attempt. The 45s total sits inside
+ * the client's 55s abort and the Vercel function's 60s `maxDuration`,
+ * so the client always gets either an answer or a clean 504.
  *
  * - Attempt 1: first chain model with `input`.
  * - Later attempts (only if needed): next chain model with `input`, plus
@@ -283,7 +301,18 @@ export async function generateWithFallback(
       : SYSTEM_INSTRUCTION;
   let lastErr: unknown = null;
 
+  // Overall wall-clock budget for this generation (see
+  // GEMINI_TOTAL_TIMEOUT_MS): the clock starts here and each attempt is
+  // capped at the remaining budget, so the total can never exceed 45s.
+  const startedAt = Date.now();
+
   for (let attempt = 0; attempt < models.length; attempt++) {
+    const remainingMs = GEMINI_TOTAL_TIMEOUT_MS - (Date.now() - startedAt);
+    if (remainingMs <= 0) {
+      // Message must contain "timed out after" so isTimeoutError matches
+      // and the caller maps it to a 504 (see api/coach.ts).
+      throw new Error(`Gemini request timed out after ${GEMINI_TOTAL_TIMEOUT_MS}ms`);
+    }
     const model = models[attempt];
     const prompt =
       attempt === 0
@@ -292,7 +321,15 @@ export async function generateWithFallback(
           ? `${input}\n\n${repairHint}`
           : input;
     try {
-      const text = await runSingleAttempt(ai, model, prompt, thinkingLevel, schema, systemInstruction);
+      const text = await runSingleAttempt(
+        ai,
+        model,
+        prompt,
+        thinkingLevel,
+        schema,
+        systemInstruction,
+        Math.min(GEMINI_SERVER_TIMEOUT_MS, remainingMs),
+      );
       if (validate) {
         const parsed = validate(text);
         if (parsed !== null && parsed !== undefined) {

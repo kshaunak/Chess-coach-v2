@@ -138,14 +138,12 @@ serves matching static files and `api/*` functions **before** applying
 rewrites, so `/api/explain`, `/api/coach` and files in `dist/` are not
 shadowed by it. No cron, no redirects, no custom headers are needed.
 
-Why `maxDuration: 60`: the Gemini client allows 5 attempts × 30 s = 150 s
-worst case (quota failures return fast, so a chain walk on exhausted
-models is normally a few seconds — but slow attempts can still exceed
-it), plus up to 5 s token verification — see the timeout-math
-limitation in §8. 60 s is the **Hobby-plan ceiling**; the browser client
-aborts at 35 s anyway, so a call slower than that is already useless to
-the user. Raising `maxDuration` above 60 requires the **Pro plan**
-(up to 300 s).
+Why `maxDuration: 60`: one logical Gemini generation is bounded to a
+45 s total budget (`GEMINI_TOTAL_TIMEOUT_MS`), plus up to 5 s token
+verification — see the timeout-math limitation in §8. 60 s is the
+**Hobby-plan ceiling**; the browser client aborts at 55 s anyway, so a
+call slower than that is already useless to the user. Raising
+`maxDuration` above 60 requires the **Pro plan** (up to 300 s).
 
 ## 2. Environment variables (Vercel → Project → Settings → Environment Variables)
 
@@ -269,7 +267,7 @@ Run in this order; every step must pass before calling a deploy done.
 | Sign-in fails: `auth/unauthorized-domain` | Vercel domain not in Firebase authorized domains | §3.1. No redeploy needed — Firebase change takes effect immediately. Still open at time of writing (§0). |
 | API returns 401 for a signed-in user in the app, but 200 with a hand-sent token | Client not sending the `Authorization` header | No longer the known cause: the client now sends the Bearer token (§0). If it recurs, check `coachExplanation.ts`, not Vercel or Firebase. Do not disable auth to work around it. |
 | API returns 429 immediately / daily cap hit | `GEMINI_DAILY_CAP` (default 200/day) or per-user cap (100/day) reached — note the caps are **in-memory per function instance** and reset on deploy/redeploy, so they are a tripwire, not a billing guarantee | Wait until UTC midnight, raise the caps in §2, or (proper fix, later) move counters to Firestore. |
-| API returns 504 / function timeout | Gemini took >30 s per attempt or the five-attempt worst case exceeded `maxDuration: 60` | See the timeout math in §8. Do not raise `maxDuration` above 60 without the Pro plan. |
+| API returns 504 / function timeout | Gemini generation exceeded the 45 s total budget (`GEMINI_TOTAL_TIMEOUT_MS`) | See the timeout math in §8. Do not raise `maxDuration` above 60 without the Pro plan. |
 | App loads but shows an old version after deploy | PWA service worker serving cached `index.html`/assets | Hard-refresh; in DevTools → Application → Service Workers, unregister and reload. If it recurs, check the `VitePWA` `registerType: 'autoUpdate'` behaviour — do not ship with the service worker disabled as a first resort. |
 | Vercel complains about multiple lockfiles / wrong package manager | Both `package-lock.json` and `bun.lock` exist in the repo | `installCommand: npm install` is already pinned in `vercel.json`. If Vercel still objects, remove the stale `bun.lock` (repo uses npm) and redeploy. |
 | `npm start` / `node server.ts` errors in logs | Someone configured a custom start command pointing at `server.ts` | Remove it. Vercel does not run `server.ts` — it serves `dist/` + `api/*` functions. `node server.ts` cannot run TypeScript under plain Node. |
@@ -278,21 +276,25 @@ Run in this order; every step must pass before calling a deploy done.
 
 ## 8. Known limitations accepted for this deploy (not blockers)
 
-- **Timeout math is tight — and looser since the 5-attempt default:**
-  worst case is 5 attempts × 30 s Gemini timeout = 150 s, **plus** up
-  to 5 s token verification (JWKS fetch) ≈ **155 s**, against
-  `maxDuration: 60`. A slow attempt can therefore hit the function
-  timeout (504) even when Gemini itself would have answered. In
-  practice the common failure that walks the chain is quota exhaustion
-  (429), which returns fast with no retry delay in the loop, so a
-  5-model chain walk on exhausted models is normally a few seconds and
-  fits comfortably inside the client's 35 s abort. The per-attempt
-  timeout was deliberately NOT shortened to fit 5 attempts into 35 s
-  (7 s/attempt would cut off legitimate high-thinking answers). The
-  browser client aborts at 35 s anyway, so most users never see the
-  difference — but do not treat a 504 as proof Gemini is down. The real
-  fixes are shorter Gemini timeouts / fewer attempts, or the Pro plan
-  for a longer `maxDuration`; neither is a deploy blocker.
+- **Timeout math is bounded since the 2026-12-24 fix:** one logical
+  Gemini generation is capped at a 45 s total budget
+  (`GEMINI_TOTAL_TIMEOUT_MS` in `api/geminiClient.ts`), each attempt
+  getting min(30 s, remaining budget) — so the worst case is 45 s of
+  Gemini time, **plus** up to 5 s token verification (JWKS fetch) ≈
+  **50 s**, against `maxDuration: 60` and the browser client's 55 s
+  abort. Before the fix the worst case was 5 attempts × 30 s = 150 s,
+  which is why "Summarize my recent progress" timed out on the client
+  at 35 s while the server was still walking the chain. In practice the
+  common failure that walks the chain is quota exhaustion (429), which
+  returns fast with no retry delay in the loop, so a 5-model chain walk
+  on exhausted models is normally a few seconds. The per-attempt
+  timeout was deliberately NOT shortened to fit 5 attempts into a
+  shorter budget (7 s/attempt would cut off legitimate high-thinking
+  answers); the total budget is the bound instead. Do not treat a 504
+  as proof Gemini is down — it means the 45 s budget was exhausted.
+  The real fixes for genuinely slower answers are the Pro plan for a
+  longer `maxDuration` (and a matching client timeout); neither is a
+  deploy blocker.
 - **In-memory rate limits / daily caps** (`api/rateLimit.ts`) do not survive
   restarts and are not shared across serverless instances — on Vercel they
   are a cost tripwire, not enforcement. Platform-level controls (Vercel
