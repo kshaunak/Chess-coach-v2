@@ -419,6 +419,13 @@ export default function App() {
    * numbers.
    */
   const [archiveSummary, setArchiveSummary] = useState<ArchiveSummary | null>(null);
+  /**
+   * True once an archive load has been attempted (success or not). Tabs
+   * need this to tell "still loading" apart from "no archive exists":
+   * a null summary with this false means loading, with this true means
+   * genuinely absent (brand-new user / failed load).
+   */
+  const [archiveSummaryLoaded, setArchiveSummaryLoaded] = useState(false);
   const [archiveSync, setArchiveSync] = useState<ArchiveSyncState>({
     running: false,
     currentMonth: '',
@@ -922,6 +929,8 @@ export default function App() {
       if (parsed) setArchiveSummary(parsed);
     } catch (err) {
       console.warn('[ChessCoach] Archive summary refresh failed, keeping previous:', err);
+    } finally {
+      setArchiveSummaryLoaded(true);
     }
   }, [coachUser]);
 
@@ -4644,7 +4653,7 @@ export default function App() {
         {/* OPENINGS TAB */}
         {activeTab === 'openings' && (
           <Suspense fallback={tabFallback}>
-            <OpeningsTab games={gameResults} archivedGames={archivedGamesList} archive={archiveSummary} />
+            <OpeningsTab games={gameResults} archivedGames={archivedGamesList} archive={archiveSummary} archiveLoaded={archiveSummaryLoaded} />
           </Suspense>
         )}
 

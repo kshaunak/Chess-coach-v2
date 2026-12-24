@@ -41,6 +41,13 @@ export interface ArchiveOpening {
   scorePct?: number | null;
   /** Average engine eval (pawns, player's perspective) after move 10. Null: not stored. */
   avgEvalAfter10Pawns?: number | null;
+  /**
+   * Representative game ids for this line (most recent first, analysed
+   * first, at most 3). Absent on profiles stored before the recompute
+   * that added them — the trainer then falls back to loaded games for
+   * the line's moves, and shows "moves not available" if none exist.
+   */
+  exampleGameIds?: string[] | null;
 }
 
 export interface ArchiveTopLeak {
@@ -276,6 +283,7 @@ function parseOpenings(value: unknown): ArchiveOpening[] | null {
       games: asInt(item.games),
       scorePct: asPercent(item.scorePct ?? item.score_pct ?? item.winRate ?? item.win_rate),
       avgEvalAfter10Pawns: asNumber(item.avgEvalAfter10Pawns ?? item.avg_eval_after_10_pawns),
+      exampleGameIds: asStringArray(item.exampleGameIds ?? item.example_game_ids),
     });
   }
   return out.length > 0 ? out : null;

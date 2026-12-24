@@ -117,6 +117,7 @@ export interface AggregatesData {
     games: number;
     scorePct: number;
     avgEvalAfter10Pawns: number | null;
+    exampleGameIds: string[];
   }>;
   repertoire: ReturnType<typeof adviseRepertoire>;
 }
@@ -158,6 +159,14 @@ export interface ArchiveOpening {
   games: number;
   scorePct: number;
   avgEvalAfter10Pawns: number | null;
+  /**
+   * Representative game ids for this line (most recent first, analysed
+   * games first, at most 3). The repertoire trainer fetches one example
+   * game's PGN on demand via the fetch-games proxy to quiz its moves —
+   * the archive stores no move lists. Old stored profiles have no field;
+   * the client treats a missing/empty list as "no fetchable example".
+   */
+  exampleGameIds: string[];
 }
 
 export interface ArchiveTopLeak {
@@ -577,6 +586,34 @@ function computeConversion(
   };
 }
 
+/**
+ * Representative game ids per opening line, keyed `${color}::${opening}`.
+ * At most 3 per line, most recent first, analysed games first (their PGN
+ * is what the repertoire trainer quizzes). Games with no played_at sort
+ * last. Pure helper — shared by the archive `openings` and the aggregates
+ * row's `openingStats` so both carry the same ids.
+ */
+function exampleGameIdsByOpening(
+  games: GameRowView[],
+  analysedIds: Set<string>,
+): Map<string, string[]> {
+  const ordered = [...games].sort((a, b) => {
+    const aAn = analysedIds.has(a.id) ? 0 : 1;
+    const bAn = analysedIds.has(b.id) ? 0 : 1;
+    if (aAn !== bAn) return aAn - bAn;
+    return b.endTime - a.endTime;
+  });
+  const out = new Map<string, string[]>();
+  for (const g of ordered) {
+    const key = `${g.playerColor}::${g.opening || 'Standard Game'}`;
+    const list = out.get(key) ?? [];
+    if (list.length >= 3) continue;
+    list.push(g.id);
+    out.set(key, list);
+  }
+  return out;
+}
+
 function buildArchive(args: {
   computedAt: string;
   games: GameRowView[];
@@ -660,6 +697,7 @@ function buildArchive(args: {
   // avgEvalAfter10Pawns is null for every line today: the per-game
   // evalAfterMove10Cp is not a stored column, so there is nothing to
   // average (same evals gap as `conversion`).
+  const exampleIds = exampleGameIdsByOpening(games, analysedIds);
   const openings: ArchiveOpening[] = openingRows
     .filter((r) => r.games >= 3)
     .map((r) => ({
@@ -669,6 +707,7 @@ function buildArchive(args: {
       games: r.games,
       scorePct: r.winRate,
       avgEvalAfter10Pawns: r.avgEvalAfter10Pawns,
+      exampleGameIds: exampleIds.get(`${r.color}::${r.opening}`) ?? [],
     }));
 
   // Tilt: games ordered by played_at. "After loss/win" = the blunder rate
@@ -961,6 +1000,12 @@ export async function recomputeAggregates(uid: string): Promise<{
   // rebuilt flagged-move lists, which only carry key moments.
   const overallBlundersPerGame =
     gamesAnalysed > 0 ? round2(totalBlunders / gamesAnalysed) : null;
+  // Same representative game ids as the archive openings, so the
+  // aggregates-row fallback path carries them too.
+  const openingExampleIds = exampleGameIdsByOpening(
+    gameViews,
+    new Set(analyses.map((a) => a.gameId)),
+  );
 
   const aggregates: AggregatesData = {
     version: prevVersion + 1,
@@ -989,6 +1034,7 @@ export async function recomputeAggregates(uid: string): Promise<{
       games: r.games,
       scorePct: r.winRate,
       avgEvalAfter10Pawns: r.avgEvalAfter10Pawns,
+      exampleGameIds: openingExampleIds.get(`${r.color}::${r.opening}`) ?? [],
     })),
     repertoire,
   };

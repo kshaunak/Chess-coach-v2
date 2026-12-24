@@ -18,6 +18,8 @@ import type {
   PlayerColor,
   StoredGameHeader,
 } from '../types/chess.ts';
+import type { ArchiveSummary } from '../services/archiveSummary.ts';
+import { fetchGames } from '../services/supabaseSync.ts';
 import { findOpeningPlan } from '../data/openingPlans.ts';
 import type { StockfishEngineWorker } from '../services/engineWorker.ts';
 import { playChessSound, playMoveSoundForSan } from '../utils/soundEffects.ts';
@@ -29,6 +31,14 @@ interface OpeningRepertoireTrainerProps {
   games: GameAnalysisResult[];
   archivedGames?: StoredGameHeader[];
   getEngine: () => StockfishEngineWorker;
+  /**
+   * Full-archive summary (`profile.archive`). The line list comes from
+   * here — never from loaded games — so the trainer is populated on first
+   * open even before Review loads any analyses into state.
+   */
+  archive?: ArchiveSummary | null;
+  /** True once an archive load has been attempted (success or not). */
+  archiveLoaded?: boolean;
 }
 
 interface RepertoireLine {
@@ -38,15 +48,12 @@ interface RepertoireLine {
   ecoCode?: string;
   moves: ParsedOpeningMove[]; // up to 16 plies (8 full moves)
   moveSignature: string;
-  /** FEN (board + turn + castling + en passant) after ply 8 — the position key. */
-  positionKey: string;
-  /** Other move orders that reach the same position (transpositions). */
-  altSignatures: string[];
   games: number;
-  wins: number;
-  draws: number;
-  losses: number;
-  winRate: number;
+  /**
+   * Score % = (wins + 0.5 * draws) / games * 100, from the archive.
+   * Displayed as "score", not "win rate" — draws count as half.
+   */
+  scorePct: number;
   avgEvalAfter10Cp: number | null;
   leakMove?: {
     ply: number;
@@ -54,7 +61,20 @@ interface RepertoireLine {
     san: string;
     evalDropCp: number;
   };
+  /** Representative game ids from the archive (most recent first). */
+  exampleGameIds: string[];
 }
+
+/** Per-line move loading state. Moves are fetched on demand, never invented. */
+type LoadedLineMoves =
+  | { status: 'loading'; moves: ParsedOpeningMove[]; leakMove?: RepertoireLine['leakMove'] }
+  | { status: 'ready'; moves: ParsedOpeningMove[]; leakMove?: RepertoireLine['leakMove'] }
+  | {
+      status: 'unavailable';
+      moves: ParsedOpeningMove[];
+      leakMove?: RepertoireLine['leakMove'];
+      note: string;
+    };
 
 interface LineMastery {
   attempts: number;
@@ -140,173 +160,177 @@ function replaySanLineToOpeningMoves(sans: string[]): ParsedOpeningMove[] {
 }
 
 /**
- * Position key: FEN after ply 8 (or the final ply for shorter lines),
- * reduced to board + side to move + castling + en passant. Two lines that
- * reach the same position via different move orders (transpositions) share
- * this key and are merged into one drill.
+ * Line list from the full archive (`archive.openings`, every line with
+ * >= 3 games, counts and score %). This is the trainer's only line
+ * source — loaded games never decide which lines exist, so the trainer
+ * is populated on first open even when Review has loaded nothing yet.
+ * Moves are NOT in the archive; they load on demand per line (see
+ * loadLineMoves). Old stored profiles without `exampleGameIds` still
+ * render: their lines fall back to loaded games for moves.
  */
-function positionKeyForMoves(moves: ParsedOpeningMove[]): string {
-  if (moves.length === 0) return '';
-  const idx = Math.min(8, moves.length) - 1;
-  const fen = moves[idx]?.fenAfter ?? '';
-  return fen.split(' ').slice(0, 4).join(' ');
+function buildArchiveLines(
+  archive: ArchiveSummary | null | undefined,
+  color: PlayerColor,
+): RepertoireLine[] {
+  const openings = (archive?.openings ?? []).filter(
+    (o) => o.opening && (o.color === color || !o.color),
+  );
+  return openings
+    .map((o) => ({
+      id: `archive::${color}::${o.opening}`,
+      color,
+      opening: o.opening as string,
+      ecoCode: o.ecoCode ?? undefined,
+      moves: [] as ParsedOpeningMove[],
+      moveSignature: '',
+      games: o.games ?? 0,
+      scorePct: o.scorePct ?? 0,
+      avgEvalAfter10Cp:
+        typeof o.avgEvalAfter10Pawns === 'number'
+          ? Math.round(o.avgEvalAfter10Pawns * 100)
+          : null,
+      leakMove: undefined,
+      exampleGameIds: o.exampleGameIds ?? [],
+    }))
+    .sort((a, b) => b.games - a.games);
 }
 
-function buildRepertoireLines(
-  games: GameAnalysisResult[],
+/** SAN list for a stored PGN (first 16 plies max, via replaySanLineToOpeningMoves). */
+function sansFromPgn(pgn: string): string[] {
+  if (!pgn) return [];
+  const chess = new Chess();
+  try {
+    chess.loadPgn(pgn, { strict: false });
+  } catch {
+    return [];
+  }
+  try {
+    return chess.history();
+  } catch {
+    return [];
+  }
+}
+
+/** Worst early slip (≥100cp drop within the first 16 plies) from a fetched analysis. */
+function leakFromAnalysis(
+  analysis: GameAnalysisResult | undefined,
+): RepertoireLine['leakMove'] {
+  if (!analysis?.flaggedMoves) return undefined;
+  let worst: RepertoireLine['leakMove'];
+  for (const m of analysis.flaggedMoves) {
+    const dropCp = m.evalDrop ?? 0;
+    if (m.ply > MAX_QUIZ_PLIES || dropCp < 100) continue;
+    if (!worst || dropCp > worst.evalDropCp) {
+      worst = {
+        ply: m.ply,
+        moveNumber: m.moveNumber,
+        san: m.playedMoveSan,
+        evalDropCp: dropCp,
+      };
+    }
+  }
+  return worst;
+}
+
+/** Worst early slip from a locally analysed game's opening drops. */
+function worstLeakFromDrops(
+  drops: GameAnalysisResult['openingDrops'],
+): RepertoireLine['leakMove'] {
+  if (!drops || drops.length === 0) return undefined;
+  let worst: RepertoireLine['leakMove'];
+  for (const drop of drops) {
+    const dropCp = drop.evalDropCp ?? 0;
+    if (dropCp >= 100 && drop.ply <= MAX_QUIZ_PLIES) {
+      if (!worst || dropCp > worst.evalDropCp) {
+        worst = {
+          ply: drop.ply,
+          moveNumber: drop.moveNumber,
+          san: drop.san,
+          evalDropCp: dropCp,
+        };
+      }
+    }
+  }
+  return worst;
+}
+
+/**
+ * Local fallback for lines whose stored archive has no example game ids
+ * (profiles written before the recompute that added them): reuse the
+ * games already loaded on this device for the same opening + colour.
+ */
+function findLocalLineMoves(
+  opening: string,
   color: PlayerColor,
+  games: GameAnalysisResult[],
   archivedGames?: StoredGameHeader[],
-): RepertoireLine[] {
-  const grouped = new Map<
-    string,
-    {
-      opening: string;
-      ecoCode?: string;
-      moves: ParsedOpeningMove[];
-      sampleSans?: string[];
-      games: number;
-      wins: number;
-      draws: number;
-      losses: number;
-      eval10Sum: number;
-      eval10Count: number;
-      worstLeak?: RepertoireLine['leakMove'];
-      signatures: Set<string>;
-    }
-  >();
-
-  const analyzedIds = new Set<string>();
+): { moves: ParsedOpeningMove[]; leakMove?: RepertoireLine['leakMove'] } | null {
+  let best: { moves: ParsedOpeningMove[]; leakMove?: RepertoireLine['leakMove'] } | null = null;
   for (const g of games) {
-    analyzedIds.add(g.gameId);
-    if (g.playerColor !== color) continue;
-    const rawMoves = g.openingMoves ?? [];
-    if (rawMoves.length < 4) continue;
-    const moves = rawMoves.slice(0, MAX_QUIZ_PLIES);
-    // Slice C v2: position-keyed, not line-name-keyed — transpositions merge.
-    const key = positionKeyForMoves(moves);
-
-    const existing = grouped.get(key) ?? {
-      opening: g.opening || 'Unknown opening',
-      ecoCode: g.ecoCode,
-      moves,
-      games: 0,
-      wins: 0,
-      draws: 0,
-      losses: 0,
-      eval10Sum: 0,
-      eval10Count: 0,
-      worstLeak: undefined,
-      signatures: new Set<string>(),
-    };
-    existing.signatures.add(formatLineMoves(moves.slice(0, 10)));
-
-    existing.games += 1;
-    if (g.result === 'win') existing.wins += 1;
-    else if (g.result === 'draw') existing.draws += 1;
-    else existing.losses += 1;
-
-    if (typeof g.evalAfterMove10Cp === 'number') {
-      existing.eval10Sum += g.evalAfterMove10Cp;
-      existing.eval10Count += 1;
+    if (g.playerColor !== color || (g.opening || 'Standard Game') !== opening) continue;
+    const moves = (g.openingMoves ?? []).slice(0, MAX_QUIZ_PLIES);
+    if (moves.length < 4) continue;
+    if (!best || moves.length > best.moves.length) {
+      best = { moves, leakMove: worstLeakFromDrops(g.openingDrops) };
     }
+  }
+  if (best) return best;
+  for (const raw of archivedGames ?? []) {
+    if (raw.playerColor !== color || (raw.opening || 'Standard Game') !== opening) continue;
+    if (!raw.openingSanLine) continue;
+    const moves = replaySanLineToOpeningMoves(
+      raw.openingSanLine.split(' ').filter(Boolean),
+    );
+    if (moves.length >= 4) return { moves };
+  }
+  return null;
+}
 
-    if (moves.length > existing.moves.length) {
-      existing.moves = moves;
-    }
-
-    if (g.openingDrops && g.openingDrops.length > 0) {
-      for (const drop of g.openingDrops) {
-        const dropCp = drop.evalDropCp ?? 0;
-        if (dropCp >= 100 && drop.ply <= MAX_QUIZ_PLIES) {
-          if (!existing.worstLeak || dropCp > existing.worstLeak.evalDropCp) {
-            existing.worstLeak = {
-              ply: drop.ply,
-              moveNumber: drop.moveNumber,
-              san: drop.san,
-              evalDropCp: dropCp,
-            };
-          }
+/**
+ * Load one line's quiz moves. First tries the archive's example game ids
+ * via the existing fetch-games proxy (PGN → first 16 plies), then the
+ * local fallback above. Never invents moves: when nothing yields a
+ * usable move list the line reports `unavailable` with an honest note.
+ */
+async function loadLineMoves(
+  line: RepertoireLine,
+  games: GameAnalysisResult[],
+  archivedGames?: StoredGameHeader[],
+): Promise<LoadedLineMoves> {
+  if (line.exampleGameIds.length > 0) {
+    try {
+      const res = await fetchGames(line.exampleGameIds.slice(0, 3));
+      if (res.ok) {
+        const gameById = new Map(res.data.games.map((g) => [g.gameId, g]));
+        const analysisById = new Map(res.data.analyses.map((a) => [a.gameId, a]));
+        for (const id of line.exampleGameIds) {
+          const game = gameById.get(id);
+          if (!game?.pgn) continue;
+          const moves = replaySanLineToOpeningMoves(
+            sansFromPgn(game.pgn).slice(0, MAX_QUIZ_PLIES),
+          );
+          if (moves.length < 4) continue;
+          return {
+            status: 'ready',
+            moves,
+            leakMove: leakFromAnalysis(analysisById.get(id)),
+          };
         }
       }
-    }
-
-    if (!existing.ecoCode && g.ecoCode) existing.ecoCode = g.ecoCode;
-    grouped.set(key, existing);
-  }
-
-  if (archivedGames && archivedGames.length > 0) {
-    for (const raw of archivedGames) {
-      if (analyzedIds.has(raw.gameId) || raw.playerColor !== color) continue;
-      if (!raw.openingSanLine) continue;
-      const sans = raw.openingSanLine.split(' ').filter(Boolean);
-      if (sans.length < 4) continue;
-      const replayed = replaySanLineToOpeningMoves(sans);
-      if (replayed.length < 4) continue;
-      const key = positionKeyForMoves(replayed);
-      const existing = grouped.get(key) ?? {
-        opening: raw.opening || 'Unknown opening',
-        ecoCode: raw.ecoCode,
-        moves: replayed,
-        sampleSans: sans,
-        games: 0,
-        wins: 0,
-        draws: 0,
-        losses: 0,
-        eval10Sum: 0,
-        eval10Count: 0,
-        worstLeak: undefined,
-        signatures: new Set<string>(),
-      };
-      existing.signatures.add(formatLineMoves(replayed.slice(0, 10)));
-      existing.games += 1;
-      if (raw.result === 'win') existing.wins += 1;
-      else if (raw.result === 'draw') existing.draws += 1;
-      else existing.losses += 1;
-      if (!existing.ecoCode && raw.ecoCode) existing.ecoCode = raw.ecoCode;
-      if (replayed.length > existing.moves.length) {
-        existing.moves = replayed;
-      }
-      grouped.set(key, existing);
+    } catch {
+      // Fall through to the local fallback below.
     }
   }
-
-  const sortedCandidates = Array.from(grouped.entries()).sort(([, a], [, b]) => {
-    if (b.games !== a.games) return b.games - a.games;
-    return (b.worstLeak?.evalDropCp ?? 0) - (a.worstLeak?.evalDropCp ?? 0);
-  });
-
-  const out: RepertoireLine[] = [];
-  for (const [id, entry] of sortedCandidates.slice(0, 60)) {
-    const resolvedMoves =
-      entry.moves.length >= 4
-        ? entry.moves
-        : entry.sampleSans
-          ? replaySanLineToOpeningMoves(entry.sampleSans)
-          : [];
-    if (resolvedMoves.length < 4) continue;
-    const repSignature = formatLineMoves(resolvedMoves.slice(0, 10));
-    out.push({
-      id: `${color}__${id}`,
-      color,
-      opening: entry.opening,
-      ecoCode: entry.ecoCode,
-      moves: resolvedMoves,
-      moveSignature: repSignature,
-      positionKey: id,
-      altSignatures: Array.from(entry.signatures)
-        .filter((s) => s !== repSignature)
-        .slice(0, 2),
-      games: entry.games,
-      wins: entry.wins,
-      draws: entry.draws,
-      losses: entry.losses,
-      winRate: entry.games > 0 ? Math.round((entry.wins / entry.games) * 100) : 0,
-      avgEvalAfter10Cp:
-        entry.eval10Count > 0 ? Math.round(entry.eval10Sum / entry.eval10Count) : null,
-      leakMove: entry.worstLeak,
-    });
-  }
-  return out;
+  const local = findLocalLineMoves(line.opening, line.color, games, archivedGames);
+  if (local) return { status: 'ready', moves: local.moves, leakMove: local.leakMove };
+  return {
+    status: 'unavailable',
+    moves: [],
+    note:
+      line.exampleGameIds.length > 0
+        ? 'No example game for this line could be loaded. Refresh your coach profile to rebuild the archive, then try again.'
+        : 'This line has no example game stored yet. Refresh your coach profile to rebuild the archive, then try again.',
+  };
 }
 
 function uciFromSan(fen: string, san: string): { from: string; to: string } | null {
@@ -323,33 +347,48 @@ export function OpeningRepertoireTrainer({
   games,
   archivedGames,
   getEngine,
+  archive,
+  archiveLoaded,
 }: OpeningRepertoireTrainerProps) {
-  const whiteLines = useMemo(
-    () => buildRepertoireLines(games, 'white', archivedGames),
-    [archivedGames, games],
-  );
-  const blackLines = useMemo(
-    () => buildRepertoireLines(games, 'black', archivedGames),
-    [archivedGames, games],
-  );
+  // Lines come from the full archive, not from loaded games — the trainer
+  // is populated on first open even when Review has loaded nothing yet.
+  const whiteLines = useMemo(() => buildArchiveLines(archive, 'white'), [archive]);
+  const blackLines = useMemo(() => buildArchiveLines(archive, 'black'), [archive]);
 
   const [color, setColor] = useState<PlayerColor>(() =>
     blackLines.length > whiteLines.length ? 'black' : 'white',
   );
   const [filter, setFilter] = useState<LineFilter>('all');
   const [mastery, setMastery] = useState<MasteryMap>(() => loadMastery());
+  // Per-line move lists, fetched on demand (see loadLineMoves).
+  const [loadedMoves, setLoadedMoves] = useState<Record<string, LoadedLineMoves>>({});
+
+  // Openings the archive flags as a top leak (by opening name). Leak
+  // details still come from the fetched example game; this only marks
+  // which lines the 'leaks' filter shows before their moves load.
+  const leakOpeningLabels = useMemo(
+    () =>
+      new Set(
+        (archive?.topLeaks ?? [])
+          .map((l) => l.label ?? '')
+          .filter((label) => label.length > 0),
+      ),
+    [archive],
+  );
 
   const activeColorLines = color === 'white' ? whiteLines : blackLines;
   const visibleLines = useMemo(() => {
-    if (filter === 'leaks') return activeColorLines.filter((l) => Boolean(l.leakMove));
+    if (filter === 'leaks')
+      return activeColorLines.filter((l) => leakOpeningLabels.has(l.opening));
     if (filter === 'popular') return activeColorLines.filter((l) => l.games >= 2);
     return activeColorLines;
-  }, [activeColorLines, filter]);
+  }, [activeColorLines, filter, leakOpeningLabels]);
 
   const [selectedLineId, setSelectedLineId] = useState<string | null>(
     () => visibleLines[0]?.id ?? null,
   );
-  const activeLine = useMemo(
+  // Selected line's metadata (stable identity — independent of move loading).
+  const selectedLine = useMemo(
     () =>
       visibleLines.find((l) => l.id === selectedLineId) ??
       activeColorLines.find((l) => l.id === selectedLineId) ??
@@ -357,6 +396,50 @@ export function OpeningRepertoireTrainer({
       null,
     [activeColorLines, selectedLineId, visibleLines],
   );
+  // Moves for the selected line only; null while its fetch is in flight.
+  const selectedLoaded = selectedLine ? loadedMoves[selectedLine.id] : undefined;
+  const movesStatus: LoadedLineMoves['status'] | null = selectedLine
+    ? (selectedLoaded?.status ?? 'loading')
+    : null;
+  const unavailableNote =
+    selectedLoaded?.status === 'unavailable' ? selectedLoaded.note : null;
+  // The quiz line: metadata + loaded moves. Rebuilt only when this line's
+  // own loaded entry changes, so another line finishing its fetch never
+  // resets the run in progress.
+  const activeLine = useMemo((): RepertoireLine | null => {
+    if (!selectedLine) return null;
+    const moves =
+      selectedLoaded?.status === 'ready' ? selectedLoaded.moves : ([] as ParsedOpeningMove[]);
+    return {
+      ...selectedLine,
+      moves,
+      moveSignature:
+        moves.length >= 4 ? formatLineMoves(moves.slice(0, 10)) : '',
+      leakMove: selectedLoaded?.leakMove,
+    };
+  }, [selectedLine, selectedLoaded]);
+
+  // Fetch the selected line's moves on demand (fetch-games proxy, then
+  // local fallback). Runs once per line; the guard skips already-loaded
+  // lines when games/archivedGames identities change.
+  useEffect(() => {
+    if (!selectedLine || loadedMoves[selectedLine.id]) return;
+    let cancelled = false;
+    setLoadedMoves((prev) =>
+      prev[selectedLine.id]
+        ? prev
+        : { ...prev, [selectedLine.id]: { status: 'loading', moves: [] } },
+    );
+    void (async () => {
+      const result = await loadLineMoves(selectedLine, games, archivedGames);
+      if (!cancelled) {
+        setLoadedMoves((prev) => ({ ...prev, [selectedLine.id]: result }));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedLine, loadedMoves, games, archivedGames]);
 
   // Drill playback state
   const [plyIndex, setPlyIndex] = useState(0); // 0..activeLine.moves.length
@@ -654,12 +737,43 @@ export function OpeningRepertoireTrainer({
     onMove: (from, to) => handleDrop(from, to),
   });
 
-  const leakCount = activeColorLines.filter((l) => Boolean(l.leakMove)).length;
+  const leakCount = activeColorLines.filter((l) =>
+    leakOpeningLabels.has(l.opening),
+  ).length;
   const masteredCount = activeColorLines.filter(
     (l) => (mastery[l.id]?.consecutivePerfectRuns ?? 0) >= MASTERED_CONSECUTIVE_RUNS,
   ).length;
 
+  // The empty state is only for a genuinely empty archive. While the
+  // archive is still loading (or failed to load) the trainer shows
+  // loading / refresh-your-profile instead — never "no lines yet".
   if (whiteLines.length === 0 && blackLines.length === 0) {
+    if (archive === null || archive === undefined) {
+      if (!archiveLoaded) {
+        return (
+          <section className="bg-white border border-[#E5E5E0] rounded-xl py-14 px-6 text-center">
+            <Loader2 size={18} className="animate-spin mx-auto text-[#6B7280]" />
+            <p className="mt-3 text-sm font-semibold text-[#14171A]">
+              Loading your full-archive repertoire…
+            </p>
+            <p className="mt-1 text-xs text-[#6B7280]">
+              Your opening lines come from all your analysed games, not just the ones loaded on
+              this device.
+            </p>
+          </section>
+        );
+      }
+      return (
+        <section className="bg-white border border-[#E5E5E0] rounded-xl py-14 px-6 text-center">
+          <p className="text-sm font-semibold text-[#14171A]">
+            Full-archive repertoire not loaded yet
+          </p>
+          <p className="mt-1 text-xs text-[#6B7280]">
+            Refresh your coach profile in the Coach tab, then come back here.
+          </p>
+        </section>
+      );
+    }
     return (
       <section className="bg-white border border-[#E5E5E0] rounded-xl py-14 px-6 text-center">
         <p className="text-sm font-semibold text-[#14171A]">No opening lines to drill yet</p>
@@ -758,12 +872,36 @@ export function OpeningRepertoireTrainer({
           <section className="lg:col-span-7 bg-white border border-[#E5E5E0] rounded-xl p-4 sm:p-5 space-y-4">
             {activeLine && (
               <>
+                {movesStatus === 'loading' ? (
+                  <div className="py-14 px-6 text-center">
+                    <Loader2 size={18} className="animate-spin mx-auto text-[#6B7280]" />
+                    <p className="mt-3 text-sm font-medium text-[#14171A]">
+                      Loading moves for {activeLine.opening}…
+                    </p>
+                    <p className="mt-1 text-xs text-[#6B7280]">
+                      Fetching an example game from your full archive.
+                    </p>
+                  </div>
+                ) : movesStatus === 'unavailable' ? (
+                  <div className="py-14 px-6 text-center">
+                    <p className="text-sm font-semibold text-[#14171A]">
+                      Moves not available for this line
+                    </p>
+                    <p className="mt-1 text-xs text-[#6B7280]">
+                      {unavailableNote ?? 'No example game could be loaded for this line.'}
+                    </p>
+                    <p className="mt-1 text-xs text-[#6B7280]">
+                      Your other lines are still listed on the right — pick another one to quiz.
+                    </p>
+                  </div>
+                ) : (
+                  <>
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-semibold text-[#14171A]">{activeLine.opening}</h3>
                     <p className="text-xs text-[#5C6470] mt-0.5 tabular-nums">
                       {activeLine.ecoCode ? `${activeLine.ecoCode} · ` : ''}
-                      {activeLine.games} {activeLine.games === 1 ? 'game' : 'games'} · {activeLine.winRate}% win rate
+                      {activeLine.games} {activeLine.games === 1 ? 'game' : 'games'} · {activeLine.scorePct}% score
                       {activeLine.leakMove
                         ? ` · Slip @ ${activeLine.leakMove.moveNumber}${activeLine.color === 'white' ? '.' : '...'} ${activeLine.leakMove.san}`
                         : ''}
@@ -913,6 +1051,8 @@ export function OpeningRepertoireTrainer({
                     </div>
                   </div>
                 )}
+                  </>
+                )}
               </>
             )}
           </section>
@@ -931,6 +1071,14 @@ export function OpeningRepertoireTrainer({
                 const lineMastery = mastery[line.id];
                 const isMastered =
                   (lineMastery?.consecutivePerfectRuns ?? 0) >= MASTERED_CONSECUTIVE_RUNS;
+                // Loaded moves for this row (signature + slip); unloaded
+                // rows show a tap-to-load hint instead of an empty line.
+                const loaded = loadedMoves[line.id];
+                const signature =
+                  loaded?.status === 'ready'
+                    ? formatLineMoves(loaded.moves.slice(0, 10))
+                    : '';
+                const leakMove = loaded?.leakMove;
                 return (
                   <li key={line.id}>
                     <button
@@ -949,23 +1097,21 @@ export function OpeningRepertoireTrainer({
                             <CheckCircle2 size={13} className="text-[#15803D]" aria-label="Mastered" />
                           )}
                           <span className="font-mono text-[11px] text-[#5C6470] tabular-nums">
-                            {line.games}g · {line.winRate}%
+                            {line.games}g · {line.scorePct}%
                           </span>
                         </div>
                       </div>
                       <div className="mt-1 font-mono text-[11px] text-[#6B7280] truncate">
-                        {line.moveSignature}
+                        {signature ||
+                          (loaded?.status === 'loading'
+                            ? 'Loading moves…'
+                            : 'Tap to load this line’s moves')}
                       </div>
-                      {line.altSignatures.length > 0 && (
-                        <div className="mt-0.5 font-mono text-[11px] text-[#6B7280] truncate">
-                          Also reached via: {line.altSignatures.join(' · ')}
-                        </div>
-                      )}
-                      {line.leakMove && (
+                      {leakMove && (
                         <div className="mt-1 text-[11px] text-[#C81E1E] font-medium">
-                          Slip at {line.leakMove.moveNumber}
-                          {line.color === 'white' ? '.' : '...'} {line.leakMove.san} (−
-                          {(line.leakMove.evalDropCp / 100).toFixed(2)})
+                          Slip at {leakMove.moveNumber}
+                          {line.color === 'white' ? '.' : '...'} {leakMove.san} (−
+                          {(leakMove.evalDropCp / 100).toFixed(2)})
                         </div>
                       )}
                     </button>
@@ -979,3 +1125,4 @@ export function OpeningRepertoireTrainer({
     </div>
   );
 }
+

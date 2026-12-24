@@ -30,6 +30,8 @@ interface OpeningsTabProps {
   archivedGames?: StoredGameHeader[];
   /** Full-archive summary (`profile.archive`); null until it loads. */
   archive?: ArchiveSummary | null;
+  /** True once an archive load has been attempted (success or not). */
+  archiveLoaded?: boolean;
 }
 
 interface DrillFeedback {
@@ -44,7 +46,7 @@ interface DrillFeedback {
   message: string;
 }
 
-export function OpeningsTab({ games, archivedGames, archive }: OpeningsTabProps) {
+export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: OpeningsTabProps) {
   const [openingsView, setOpeningsView] = useState<'trainer' | 'stats' | 'scout'>('trainer');
   const [colorFilter, setColorFilter] = useState<'all' | PlayerColor>('all');
   const [explorerNotes, setExplorerNotes] = useState<Record<string, string>>({});
@@ -304,7 +306,42 @@ export function OpeningsTab({ games, archivedGames, archive }: OpeningsTabProps)
     onMove: (from, to) => handleDrillDrop(from, to),
   });
 
-  if (games.length === 0 && (archivedGames?.length ?? 0) === 0 && openingsView !== 'scout') {
+  // The trainer reads its lines from the full archive, so it must render
+  // even when no games are loaded on this device yet. Only block the tab
+  // when there is genuinely nothing: no local games AND no archive lines.
+  // While the archive itself is still loading, show loading — not the
+  // "no data" empty state.
+  const archiveOpeningCount = (archive?.openings ?? []).length;
+  if (
+    games.length === 0 &&
+    (archivedGames?.length ?? 0) === 0 &&
+    archiveOpeningCount === 0 &&
+    openingsView !== 'scout'
+  ) {
+    if (!archiveLoaded) {
+      return (
+        <div className="space-y-4">
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => setOpeningsView('scout')}
+              className="h-8 px-3 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
+            >
+              Scout an opponent
+            </button>
+          </div>
+          <div className="bg-white border border-[#E5E5E0] rounded-xl py-16 px-6 text-center">
+            <Loader2 size={18} className="animate-spin mx-auto text-[#6B7280]" />
+            <p className="mt-3 text-sm font-medium text-[#14171A]">
+              Loading your full-archive openings…
+            </p>
+            <p className="mt-1 text-xs text-[#6B7280]">
+              If this takes a while, refresh your coach profile in the Coach tab.
+            </p>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="space-y-4">
         <div className="flex justify-end">
@@ -386,7 +423,13 @@ export function OpeningsTab({ games, archivedGames, archive }: OpeningsTabProps)
       </div>
 
       {openingsView === 'trainer' ? (
-        <OpeningRepertoireTrainer games={games} archivedGames={archivedGames} getEngine={getEngine} />
+        <OpeningRepertoireTrainer
+          games={games}
+          archivedGames={archivedGames}
+          getEngine={getEngine}
+          archive={archive}
+          archiveLoaded={archiveLoaded}
+        />
       ) : openingsView === 'scout' ? (
         <OpponentScoutPanel lastOpponent={games[0]?.opponent ?? null} />
       ) : (
