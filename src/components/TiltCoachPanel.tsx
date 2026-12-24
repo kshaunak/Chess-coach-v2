@@ -1,20 +1,33 @@
 /**
- * TiltCoachPanel.tsx — Tranche 2: time and tilt coaching.
+ * TiltCoachPanel.tsx — Tranche 2: time and tilt coaching (Slice C rewire).
  *
- * Shows the patterns a coach would name, computed from analysed games
- * (see tiltCoach.ts): thrown wins, time-trouble losses, and the live tilt
- * streak. When the user has lost two games in a row, it nudges them to
- * take a break — and records the break in the training log, so the weekly
- * check-in sees it.
+ * Tilt PATTERNS (blunders after a loss vs after a win, late-night win rate
+ * and blunders) come from the full archive via the `archive` prop — never
+ * from the games on this device. When the archive has not loaded, the
+ * pattern section says so honestly instead of showing device-only numbers.
+ *
+ * Live session tilt (2+ losses in a row right now) still comes from recent
+ * local games and is labelled as live/session.
+ *
+ * Thrown wins and time-trouble losses are per-game lists the archive does
+ * not store, so those two lists still come from analysed games on the
+ * device and are labelled "From games on this device".
  *
  * Copy is careful about what the data cannot prove: the analysis records
  * carry no termination reason, so a loss is described as "with very little
  * time left", never "on time".
  */
 import { useMemo, useState } from 'react';
-import { AlertTriangle, Clock3, Coffee, TrendingDown } from 'lucide-react';
+import { AlertTriangle, Clock3, Coffee, Moon, TrendingDown } from 'lucide-react';
 import type { GameAnalysisResult } from '../types/chess.ts';
-import { buildTiltSummary } from '../services/tiltCoach.ts';
+import {
+  buildArchiveTiltPatternNote,
+  detectLiveSessionTilt,
+  findThrownWins,
+  findTimeTroubleLosses,
+  tiltPatternFromArchive,
+} from '../services/tiltCoach.ts';
+import { formatArchiveUpdated, type ArchiveSummary } from '../services/archiveSummary.ts';
 import { recordTrainingActivity } from '../services/weeklyCheckIn.ts';
 
 const BREAK_DISMISS_KEY = 'chess_coach_tilt_break_dismissed_v1';
@@ -30,15 +43,28 @@ function loadDismissed(): Record<string, boolean> {
   }
 }
 
-export function TiltCoachPanel({ games }: { games: GameAnalysisResult[] }) {
-  const summary = useMemo(() => buildTiltSummary(games), [games]);
+export interface TiltCoachPanelProps {
+  /** Recent local games: live session streak + the two per-game lists only. */
+  games: GameAnalysisResult[];
+  /** Full-archive summary (`profile.archive`); null until it loads. */
+  archive?: ArchiveSummary | null;
+}
+
+export function TiltCoachPanel({ games, archive }: TiltCoachPanelProps) {
+  const pattern = useMemo(() => tiltPatternFromArchive(archive ?? null), [archive]);
+  const live = useMemo(() => detectLiveSessionTilt(games), [games]);
+  const thrownWins = useMemo(() => findThrownWins(games), [games]);
+  const timeTroubleLosses = useMemo(() => findTimeTroubleLosses(games), [games]);
+  const patternNote = useMemo(
+    () => buildArchiveTiltPatternNote(pattern, live),
+    [live, pattern],
+  );
+  const archiveLine = formatArchiveUpdated(archive?.computedAt ?? null);
   const [dismissed, setDismissed] = useState<Record<string, boolean>>(() => loadDismissed());
   const [breakTaken, setBreakTaken] = useState(false);
 
-  if (!summary.hasEnoughData) return null;
-
-  const tiltKey = summary.tilt.lastLossAt ? String(summary.tilt.lastLossAt) : null;
-  const showNudge = summary.tilt.inTilt && tiltKey !== null && !dismissed[tiltKey] && !breakTaken;
+  const tiltKey = live.lastLossAt ? String(live.lastLossAt) : null;
+  const showNudge = live.inTilt && tiltKey !== null && !dismissed[tiltKey] && !breakTaken;
 
   const handleBreak = () => {
     void recordTrainingActivity('breaks');
@@ -64,13 +90,13 @@ export function TiltCoachPanel({ games }: { games: GameAnalysisResult[] }) {
           Time &amp; tilt
         </h2>
         <span className="text-[11px] font-mono text-[#6B7280]">
-          {summary.tilt.lossesLast7Days} losses in the last 7 days
+          {archiveLine ?? 'Full-archive tilt figures not loaded yet'}
         </span>
       </div>
 
-      {summary.patternNote && (
+      {patternNote && (
         <p className="text-xs text-[#374151] leading-relaxed bg-[#FAF9F7] border border-[#EFEFEA] rounded-lg px-3 py-2.5">
-          {summary.patternNote}
+          {patternNote}
         </p>
       )}
 
@@ -82,8 +108,8 @@ export function TiltCoachPanel({ games }: { games: GameAnalysisResult[] }) {
           <div className="flex items-start gap-2 text-xs text-[#92400E]">
             <AlertTriangle size={15} className="shrink-0 mt-0.5" />
             <span className="leading-relaxed">
-              <strong>{summary.tilt.consecutiveLosses} losses in a row.</strong> Take a break
-              before the next game — playing on tilt is how losing streaks get longer.
+              <strong>Live session: {live.consecutiveLosses} losses in a row.</strong> Take a
+              break before the next game — playing on tilt is how losing streaks get longer.
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -113,19 +139,79 @@ export function TiltCoachPanel({ games }: { games: GameAnalysisResult[] }) {
         </div>
       )}
 
+      {/* Archive tilt patterns — full archive, or an honest not-loaded state. */}
+      {!pattern ? (
+        <div className="rounded-lg border border-[#EFEFEA] bg-[#FAF9F7] px-3.5 py-3 text-xs text-[#6B7280] leading-relaxed">
+          Full-archive tilt figures not loaded yet — blunders after a loss vs after a win, and
+          late-night results, will appear here once the archive summary loads. The live-session
+          streak above still works from your recent games.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="rounded-lg border border-[#EFEFEA] bg-[#FAF9F7] p-3.5">
+            <h3 className="text-xs font-semibold text-[#14171A] flex items-center gap-1.5">
+              <TrendingDown size={13} />
+              After a loss vs after a win
+            </h3>
+            <p className="mt-1.5 text-xs text-[#374151] leading-relaxed tabular-nums">
+              {pattern.afterLossBlundersPerGame !== null ? (
+                <>
+                  <strong>{pattern.afterLossBlundersPerGame.toFixed(2)}</strong> blunders per
+                  game after a loss
+                </>
+              ) : (
+                'Blunders after a loss: not in the archive yet'
+              )}
+              {pattern.afterWinBlundersPerGame !== null && (
+                <>
+                  {' '}vs <strong>{pattern.afterWinBlundersPerGame.toFixed(2)}</strong> after a
+                  win
+                </>
+              )}
+              .
+            </p>
+          </div>
+          <div className="rounded-lg border border-[#EFEFEA] bg-[#FAF9F7] p-3.5">
+            <h3 className="text-xs font-semibold text-[#14171A] flex items-center gap-1.5">
+              <Moon size={13} />
+              Late night
+            </h3>
+            <p className="mt-1.5 text-xs text-[#374151] leading-relaxed tabular-nums">
+              {pattern.lateNightWinRate !== null && pattern.lateNightGames !== null ? (
+                <>
+                  <strong>{pattern.lateNightWinRate}%</strong> win rate over{' '}
+                  <strong>{pattern.lateNightGames}</strong>{' '}
+                  {pattern.lateNightGames === 1 ? 'game' : 'games'}
+                </>
+              ) : (
+                'Late-night results: not in the archive yet'
+              )}
+              {pattern.lateNightBlundersPerGame !== null && (
+                <>
+                  {' '}· <strong>{pattern.lateNightBlundersPerGame.toFixed(2)}</strong> blunders
+                  per game
+                </>
+              )}
+              .
+            </p>
+          </div>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
           <h3 className="text-xs font-semibold text-[#14171A] flex items-center gap-1.5">
             <TrendingDown size={13} />
-            Thrown wins ({summary.thrownWins.length})
+            Thrown wins ({thrownWins.length})
           </h3>
-          {summary.thrownWins.length === 0 ? (
+          <p className="text-[11px] text-[#6B7280]">From games on this device</p>
+          {thrownWins.length === 0 ? (
             <p className="mt-1.5 text-xs text-[#6B7280] leading-relaxed">
               No game where you were winning and did not convert — good.
             </p>
           ) : (
             <ul className="mt-1.5 space-y-1.5 text-xs text-[#374151]">
-              {summary.thrownWins.slice(0, 3).map((g) => (
+              {thrownWins.slice(0, 3).map((g) => (
                 <li key={g.gameId} className="leading-relaxed">
                   vs {g.opponent} ({g.date}) — reached +
                   {(g.peakEvalCp / 100).toFixed(1)} and {g.result === 'loss' ? 'lost' : 'drew'}
@@ -141,15 +227,16 @@ export function TiltCoachPanel({ games }: { games: GameAnalysisResult[] }) {
         <div>
           <h3 className="text-xs font-semibold text-[#14171A] flex items-center gap-1.5">
             <Clock3 size={13} />
-            Time-trouble losses ({summary.timeTroubleLosses.length})
+            Time-trouble losses ({timeTroubleLosses.length})
           </h3>
-          {summary.timeTroubleLosses.length === 0 ? (
+          <p className="text-[11px] text-[#6B7280]">From games on this device</p>
+          {timeTroubleLosses.length === 0 ? (
             <p className="mt-1.5 text-xs text-[#6B7280] leading-relaxed">
               No losses with very little time left on the clock.
             </p>
           ) : (
             <ul className="mt-1.5 space-y-1.5 text-xs text-[#374151]">
-              {summary.timeTroubleLosses.slice(0, 3).map((g) => (
+              {timeTroubleLosses.slice(0, 3).map((g) => (
                 <li key={g.gameId} className="leading-relaxed">
                   vs {g.opponent} ({g.date}) — lost with {g.scrambleMoves} scramble move
                   {g.scrambleMoves === 1 ? '' : 's'}

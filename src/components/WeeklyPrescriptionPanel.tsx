@@ -1,13 +1,25 @@
 import { useMemo, useState } from 'react';
 import { Target, CheckCircle2, BookOpen, Swords, Sparkles, AlertCircle, Trophy, RefreshCw } from 'lucide-react';
 import type { GameAnalysisResult, ThoughtNoteRecord } from '../types/chess.ts';
-import { getWeeklyFocusLeakFromGames } from '../services/profileService.ts';
-import { worstOpeningFromFlaggedMoves } from '../services/coachLoop.ts';
+import {
+  ARCHIVE_NOT_LOADED_MESSAGE,
+  formatArchiveLine,
+  type ArchiveSummary,
+} from '../services/archiveSummary.ts';
 
 interface WeeklyPrescriptionPanelProps {
   games: GameAnalysisResult[];
   thoughtNotes: Record<string, ThoughtNoteRecord>;
   onNavigateTab: (tabId: string) => void;
+  /**
+   * Slice B — full-archive summary (profile.archive, parsed in App via
+   * parseArchiveSummary). The one focus leak comes from
+   * archive.weeklyFocus (else archive.topLeaks[0]) and the worst opening
+   * from archive.openings. `games` is kept for App compatibility but is
+   * no longer used to compute any prescription: when `archive` is null
+   * the panel shows the not-loaded state instead of loaded-games leaks.
+   */
+  archive?: ArchiveSummary | null;
 }
 
 interface PrescriptionItem {
@@ -21,74 +33,98 @@ interface PrescriptionItem {
 }
 
 export function WeeklyPrescriptionPanel({
-  games,
   thoughtNotes,
   onNavigateTab,
+  archive = null,
 }: WeeklyPrescriptionPanelProps) {
   const [completedTasks, setCompletedTasks] = useState<Record<string, boolean>>({});
 
-  // Slice 3: exactly ONE focus leak for the week, computed from the analysed
-  // games. The plan is built around it; the other cards are maintenance.
-  const focusLeak = useMemo(() => getWeeklyFocusLeakFromGames(games), [games]);
-
+  // Slice B: exactly ONE focus leak for the week, from the full archive —
+  // the server's single weekly focus first, else the top archive leak
+  // (opening-line leaks: the archive carries no per-move theme tags).
+  // No example move is shown: the archive carries example game ids only.
   const prescriptions = useMemo(() => {
     const list: PrescriptionItem[] = [];
+    // Thought notes are a local record, not a loaded-games summary figure,
+    // so the time-trouble card is available even without the archive. It
+    // goes last: the one focus leak is always first.
+    const notesArray = Object.values(thoughtNotes);
+    const rushingNotes = notesArray.filter(
+      (n) => n.note.toLowerCase().includes('time') || n.note.toLowerCase().includes('rush') || n.note.toLowerCase().includes('fast'),
+    ).length;
+    const psychologyCard: PrescriptionItem | null =
+      rushingNotes > 0
+        ? {
+            id: 'psychology-time',
+            title: 'Manage time pressure on move 15–25',
+            category: 'Psychology',
+            priority: 'High',
+            description: `Your post-game thought notes indicate time trouble. Allocate at least 30 seconds for complex middlegame decisions.`,
+            actionLabel: 'Train time-pressure drills',
+            targetTab: 'train',
+          }
+        : null;
 
-    // One focus leak first — replaces the generic tactics card.
-    if (focusLeak) {
+    if (!archive) {
+      if (psychologyCard) list.push(psychologyCard);
+      return list;
+    }
+
+    const focus = archive.weeklyFocus?.label
+      ? { label: archive.weeklyFocus.label, reason: archive.weeklyFocus.reason ?? '' }
+      : archive.topLeaks?.[0]?.label
+        ? {
+            label: archive.topLeaks[0].label,
+            reason:
+              archive.topLeaks[0].count !== null &&
+              archive.topLeaks[0].count !== undefined &&
+              archive.topLeaks[0].games !== null &&
+              archive.topLeaks[0].games !== undefined
+                ? `${archive.topLeaks[0].count} flagged moves across ${archive.topLeaks[0].games} games` +
+                  (archive.topLeaks[0].ratePerGame !== null && archive.topLeaks[0].ratePerGame !== undefined
+                    ? ` — about ${archive.topLeaks[0].ratePerGame} per game.`
+                    : '.')
+                : '',
+          }
+        : null;
+    if (focus) {
       list.push({
         id: 'focus-leak',
-        title: `Fix your one leak: ${focusLeak.label}`,
+        title: `Fix your one leak: ${focus.label}`,
         category: 'Tactics',
         priority: 'High',
-        description: `${focusLeak.evidence} ${focusLeak.suggestion}`,
+        description: focus.reason
+          ? `${focus.reason} Drill it in Train until it feels automatic.`
+          : `${focus.label} is your single biggest leak in the full archive. Drill it in Train until it feels automatic.`,
         actionLabel: 'Train Blunders & Puzzles',
         targetTab: 'train',
       });
     }
     // No focus leak yet: no generic tactics card — the panel stays empty
-    // until the analysed games show a real leak.
-    // Worst opening from flagged moves only — same definition as Train's
-    // worst-opening drill (coachLoop), not a second loss-rate loop.
-    const worstOpening = worstOpeningFromFlaggedMoves(
-      games.flatMap((g) => g.flaggedMoves),
-    );
-    const worstLossRate = worstOpening?.lossRate ?? 0;
-
-    if (worstOpening && worstLossRate >= 0.5) {
+    // until the archive shows a real leak.
+    // Worst opening from the full archive: the lowest score percent
+    // (wins + 0.5 * draws) among lines with 3+ games. Same definition as
+    // the archive's opening stats, not a second loss-rate loop.
+    const worstOpening = (archive.openings ?? [])
+      .filter((o) => (o.games ?? 0) >= 3 && o.scorePct !== null && o.scorePct !== undefined)
+      .sort((a, b) => (a.scorePct as number) - (b.scorePct as number))[0];
+    if (worstOpening && (worstOpening.scorePct as number) < 50) {
       list.push({
         id: 'opening-fix',
         title: `Fix your ${worstOpening.opening} opening line`,
         category: 'Openings',
         priority: 'High',
-        description: `You are struggling here with a ${Math.round(worstLossRate * 100)}% loss rate across recent games. Review move 1-6 theory in the Opening Trainer.`,
+        description: `You score ${Math.round(worstOpening.scorePct as number)}% across ${worstOpening.games} games${worstOpening.color ? ` as ${worstOpening.color}` : ''} in this line. Review move 1-6 theory in the Opening Trainer.`,
         actionLabel: 'Drill opening repertoire',
         targetTab: 'openings',
       });
     }
-    // No opening with a >=50% loss rate: no generic opening card.
-
-    // Check thought notes for psychological / time trouble patterns
-    const notesArray = Object.values(thoughtNotes);
-    const rushingNotes = notesArray.filter(
-      (n) => n.note.toLowerCase().includes('time') || n.note.toLowerCase().includes('rush') || n.note.toLowerCase().includes('fast'),
-    ).length;
-
-    if (rushingNotes > 0) {
-      list.push({
-        id: 'psychology-time',
-        title: 'Manage time pressure on move 15–25',
-        category: 'Psychology',
-        priority: 'High',
-        description: `Your post-game thought notes indicate time trouble. Allocate at least 30 seconds for complex middlegame decisions.`,
-        actionLabel: 'Train time-pressure drills',
-        targetTab: 'train',
-      });
-    }
+    // No opening scoring under 50%: no generic opening card.
     // No time-trouble signal in the notes: no generic endgame card.
+    if (psychologyCard) list.push(psychologyCard);
 
     return list;
-  }, [focusLeak, games, thoughtNotes]);
+  }, [archive, thoughtNotes]);
 
   const toggleTask = (id: string) => {
     setCompletedTasks((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -109,7 +145,9 @@ export function WeeklyPrescriptionPanel({
             </span>
           </div>
           <p className="mt-0.5 text-xs text-[#6B7280]">
-            Your tailored 3-point training regimen for this week, built around one focus leak, from your {games.length} analyzed games and past thought notes.
+            {archive
+              ? `Your tailored 3-point training regimen for this week, built around one focus leak. ${formatArchiveLine(archive)}`
+              : ARCHIVE_NOT_LOADED_MESSAGE}
           </p>
         </div>
 
@@ -130,7 +168,9 @@ export function WeeklyPrescriptionPanel({
 
       {prescriptions.length === 0 ? (
         <p className="text-xs text-[#6B7280] leading-relaxed">
-          No prescription yet — analyse a few more games and the coach will pick one real leak to fix.
+          {archive
+            ? 'No prescription yet — the full archive shows no clear leak to fix this week.'
+            : 'No prescription yet — the full-archive figures have not loaded, so the coach cannot pick a real leak to fix.'}
         </p>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -153,9 +193,9 @@ export function WeeklyPrescriptionPanel({
                         ? 'bg-[#FEF3C7] text-[#92400E]'
                         : item.category === 'Tactics'
                           ? 'bg-[#FEE2E2] text-[#991B1B]'
-                          : item.category === 'Psychology'
-                            ? 'bg-[#EDE9FE] text-[#5B21B6]'
-                            : 'bg-[#E0F2FE] text-[#0369A1]'
+                        : item.category === 'Psychology'
+                          ? 'bg-[#EDE9FE] text-[#5B21B6]'
+                          : 'bg-[#E0F2FE] text-[#0369A1]'
                     }`}
                   >
                     {item.category}

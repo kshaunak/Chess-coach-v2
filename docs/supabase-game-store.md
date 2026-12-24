@@ -78,6 +78,59 @@ If a later change needs a new column or table, add a new migration file
   already computes (`blunders`, `mistakes`, `missed_wins`) are stored;
   the UI shows only average blunders per game.
 
+### Player profile archive (`profile.archive`)
+
+`recomputeAggregates` (`api/aggregates.ts`) adds one object to the
+`player_profiles.profile` JSONB, computed from the **full** library (all
+games + all analyses, within the 20,000-row page ceiling). No migration
+is needed — `profile` is free-form JSONB. All existing profile fields
+are unchanged; `archive` is purely additive. Field names are exact —
+the client summary features read these names.
+
+| Field | Meaning |
+|---|---|
+| `computedAt` | ISO timestamp of the recompute. |
+| `gamesTotal`, `gamesAnalysed` | Games in `games` / games with an `analyses` row. |
+| `currentRating`, `aimRating`, `aimDelta`, `horizonWeeks`, `confidence` (`low`/`medium`/`high`), `aimReasons` (string[]), `ratingTrendPerMonth`, `gamesPerWeek` | Same values as the top-level profile / aggregates (rating aim from `estimateRatingAim`). |
+| `blundersPerGame`, `mistakesPerGame`, `missedWinsPerGame` | Overall rates across analysed games, from the stored `blunders` / `mistakes` / `missed_wins` columns (null when nothing is analysed). |
+| `perTimeClass` | Object keyed by time class (`blitz`, `rapid`, `bullet`, `daily`, …). Each value: `{ games, gamesAnalysed, winRate (0–100 or null), blundersPerGame, mistakesPerGame, missedWinsPerGame, currentRating }` — `currentRating` is the latest `user_rating` in that class, or null. Win rate is a score % (draws count as half). |
+| `winRateByColour` | `{ white: { games, winRate }, black: { games, winRate } }`, score % (draws count as half), null with no games. |
+| `openings` | **All** lines with ≥ 3 games (not just the top 20 in `aggregates.openings`): `{ opening, ecoCode, color ('white'/'black'), games, scorePct (0–100), avgEvalAfter10Pawns }`. Reuses `computeOpeningStats`, so analysed games and the unanalysed archive are both counted. |
+| `topLeaks` | Up to 5, by opening line (most flagged moves per game, min 3 games): `{ label, kind: 'opening', games, count, ratePerGame, exampleGameIds }` — `exampleGameIds` is up to 3 game ids with the most flagged moves in that line. |
+| `tilt` | `{ afterLossBlundersPerGame, afterWinBlundersPerGame, lateNightWinRate, lateNightGames, lateNightBlundersPerGame }`. "After loss/win" = blunders per game in the game immediately following a loss vs following a win, ordering games by `played_at` (results-based only; `games.termination` is not used). "Late night" = games whose `played_at` hour is 22:00–04:59 **UTC** — the hour is read in UTC so the window is identical for every reader regardless of local timezone. Rates are null when the bucket has no (analysed) games. |
+| `conversion` | `{ winningPositions, converted, drawn, lost, conversionRate (0–100 or null) }`, **or `null` as a whole** (see below). "Reached a winning position" means the user's eval exceeded +300cp at any point, derived from `analyses.evals`. |
+| `timePressure` | `{ share }` — always `null` today (see below). |
+| `beatPastSelf` | `{ recent: { label: 'Last 30 days', games, winRate, blundersPerGame }, older: { label: '90–120 days ago', games, winRate, blundersPerGame }, byOpening: [...] }`. `byOpening` holds at most 8 openings, only where **both** windows have ≥ 3 analysed games: `{ opening, color, gamesRecent, gamesOlder, recentBlundersPerGame, olderBlundersPerGame, recentWinRate, olderWinRate }` (`gamesRecent`/`gamesOlder` are analysed-game counts; rates are computed over those analysed games). Sorted by blunder-rate improvement (older minus recent) first. Windows are relative to the recompute time. |
+| `recent30d` | Same object as `beatPastSelf.recent`, repeated for convenience. |
+| `weeklyFocus` | `{ label, reason }` — the single top leak's label plus a one-sentence reason — or `null` when no leak qualifies (fewer than 3 games per line, or no flagged moves). |
+
+**What is null, and why (do not fake these):**
+
+- `conversion` is `null` as a whole. The conversion rule is
+  implemented in `api/aggregates.ts` (`computeConversion`): `evals[i]`
+  is the centipawn eval after ply `i` (0-based, White to move on even
+  indices) from the **mover's** perspective, so the user's eval at
+  index `i` is `evals[i]` when the mover is the user and `-evals[i]`
+  otherwise (mover-is-user ⟺ `(i % 2 === 0) === (userColor ===
+  'white')`); a game counts as winning only if some user-perspective
+  eval exceeds +300cp. But the only writer (`api/supabase.ts`
+  `toAnalysisRow`) stores `evals: null` on every row — full per-ply
+  evals stay local-only — so no analysed game has a usable evals array
+  and the field is honestly null. It is **not** estimated from
+  `key_moments` (flagged moves only — a sparse, biased sample that
+  cannot say whether a game ever reached +300cp). If a future writer
+  populates `evals` under the index convention above, the code computes
+  it for real; until then the client must treat `null` as "unknown",
+  not "zero".
+- `avgEvalAfter10Pawns` is `null` on every archive opening, for the
+  same reason: the per-game `evalAfterMove10Cp` is not a stored column,
+  so `computeOpeningStats` has nothing to average.
+- `timePressure.share` is `null`: the analyses table stores no
+  time-pressure move counters.
+- Leaks are opening-line only: `key_moments` carry no theme tags, so
+  leaks cannot be split by thinking-error or theme, and per-move FENs
+  are not stored.
+
 ### Indexes
 
 - `games (user_id, played_at DESC)` — history lists, newest first.

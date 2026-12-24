@@ -1,10 +1,19 @@
 /**
- * tiltCoach.ts — Tranche 2: time and tilt coaching.
+ * tiltCoach.ts — Tranche 2: time and tilt coaching (Slice C rewire).
  *
- * Pure helpers (no Gemini, no network, no re-analysis) that turn analysed
- * games into the patterns a coach would name: thrown wins, time-trouble
- * losses, and tilt streaks. Everything is computed from data the app
- * already has.
+ * Two data sources, kept separate on purpose:
+ * - ARCHIVE tilt patterns (blunders after a loss vs after a win, late-night
+ *   play) come from `profile.archive.tilt` — the full archive, never from
+ *   the ~150 games on the device. See `tiltPatternFromArchive`.
+ * - LIVE session tilt (2+ losses in a row right now) still comes from
+ *   recent local games — it is, by definition, about this session, not
+ *   history. See `detectLiveSessionTilt`.
+ *
+ * Thrown wins and time-trouble losses are per-game lists, not summary
+ * figures: the archive stores no per-game lists, so those two lists still
+ * come from analysed games on the device and are labelled as such in the
+ * panel. They are not summary figures and are never presented as archive
+ * figures.
  *
  * Honest limit, recorded here because it shapes the UI copy: the analysis
  * records carry no termination reason, so "lost on time" cannot be
@@ -13,6 +22,7 @@
  * "with very little time left", never "on time".
  */
 import type { EvaluatedMove, GameAnalysisResult } from '../types/chess.ts';
+import type { ArchiveSummary, ArchiveTilt } from './archiveSummary.ts';
 
 export interface ThrownWin {
   gameId: string;
@@ -36,28 +46,20 @@ export interface TimeTroubleLoss {
   worstMove: EvaluatedMove | null;
 }
 
-export interface TiltStreak {
-  /** Consecutive losses at the head of the (newest-first) game list. */
+export interface ArchiveTiltPattern {
+  afterLossBlundersPerGame: number | null;
+  afterWinBlundersPerGame: number | null;
+  lateNightWinRate: number | null;
+  lateNightGames: number | null;
+  lateNightBlundersPerGame: number | null;
+}
+
+/** Live-session streak only: consecutive losses at the head of the newest-first list. */
+export interface LiveSessionTilt {
   consecutiveLosses: number;
   /** True when the streak is live: 2+ losses and the latest within 24h. */
   inTilt: boolean;
   lastLossAt: number | null;
-  /** Losses in the last 7 days, for the pattern line. */
-  lossesLast7Days: number;
-  gamesLast7Days: number;
-  /** Blunders per game in games played within 60 minutes after a loss. */
-  afterLossBlundersPerGame: number | null;
-  /** Blunders per game overall, for comparison. */
-  overallBlundersPerGame: number | null;
-}
-
-export interface TiltSummary {
-  thrownWins: ThrownWin[];
-  timeTroubleLosses: TimeTroubleLoss[];
-  tilt: TiltStreak;
-  /** One plain-language pattern line, grounded in the numbers above. */
-  patternNote: string | null;
-  hasEnoughData: boolean;
 }
 
 function worstFlagged(game: GameAnalysisResult): EvaluatedMove | null {
@@ -101,10 +103,39 @@ export function findTimeTroubleLosses(games: GameAnalysisResult[]): TimeTroubleL
     .sort((a, b) => b.scrambleMoves + b.timePressureMoves - (a.scrambleMoves + a.timePressureMoves));
 }
 
+/**
+ * Archive tilt pattern, or null when the archive (or its tilt block) has
+ * not loaded yet. Every field stays nullable: a partially-filled tilt
+ * block renders what it has and says nothing about the rest.
+ */
+export function tiltPatternFromArchive(
+  archive: ArchiveSummary | null | undefined,
+): ArchiveTiltPattern | null {
+  const tilt: ArchiveTilt | null | undefined = archive?.tilt;
+  if (!tilt) return null;
+  const pattern: ArchiveTiltPattern = {
+    afterLossBlundersPerGame: tilt.afterLossBlundersPerGame ?? null,
+    afterWinBlundersPerGame: tilt.afterWinBlundersPerGame ?? null,
+    lateNightWinRate: tilt.lateNightWinRate ?? null,
+    lateNightGames: tilt.lateNightGames ?? null,
+    lateNightBlundersPerGame: tilt.lateNightBlundersPerGame ?? null,
+  };
+  const hasAnything = Object.values(pattern).some((v) => v !== null);
+  return hasAnything ? pattern : null;
+}
+
 const SESSION_GAP_MS = 3 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-export function detectTiltStreak(games: GameAnalysisResult[], now = Date.now()): TiltStreak {
+/**
+ * Live session tilt from recent local games: how many losses in a row
+ * right now. This is deliberately local — the archive cannot know whether
+ * the player is mid-streak in this session.
+ */
+export function detectLiveSessionTilt(
+  games: GameAnalysisResult[],
+  now = Date.now(),
+): LiveSessionTilt {
   const sorted = [...games].sort((a, b) => b.endTime - a.endTime);
   let consecutiveLosses = 0;
   for (const g of sorted) {
@@ -118,62 +149,40 @@ export function detectTiltStreak(games: GameAnalysisResult[], now = Date.now()):
   }
   const lastLoss = sorted.find((g) => g.result === 'loss');
   const lastLossAt = lastLoss ? lastLoss.endTime * 1000 : null;
-  const inTilt = consecutiveLosses >= 2 && lastLossAt !== null && now - lastLossAt <= DAY_MS;
-
-  const weekAgo = now - 7 * DAY_MS;
-  const lastWeek = sorted.filter((g) => g.endTime * 1000 >= weekAgo);
-  const lossesLast7Days = lastWeek.filter((g) => g.result === 'loss').length;
-
-  // Games played within 60 minutes after a loss, and their blunder rate.
-  const lossTimes = sorted.filter((g) => g.result === 'loss').map((g) => g.endTime * 1000);
-  const afterLossGames = sorted.filter((g) =>
-    lossTimes.some((t) => g.endTime * 1000 > t && g.endTime * 1000 - t <= 60 * 60 * 1000),
-  );
-  const blundersOf = (list: GameAnalysisResult[]): number | null => {
-    if (list.length === 0) return null;
-    const blunders = list.reduce(
-      (sum, g) => sum + g.flaggedMoves.filter((m) => m.classification === 'blunder').length,
-      0,
-    );
-    return Number((blunders / list.length).toFixed(2));
-  };
-
   return {
     consecutiveLosses,
-    inTilt,
+    inTilt: consecutiveLosses >= 2 && lastLossAt !== null && now - lastLossAt <= DAY_MS,
     lastLossAt,
-    lossesLast7Days,
-    gamesLast7Days: lastWeek.length,
-    afterLossBlundersPerGame: blundersOf(afterLossGames),
-    overallBlundersPerGame: blundersOf(sorted),
   };
 }
 
-export function buildTiltSummary(games: GameAnalysisResult[], now = Date.now()): TiltSummary {
-  const thrownWins = findThrownWins(games);
-  const timeTroubleLosses = findTimeTroubleLosses(games);
-  const tilt = detectTiltStreak(games, now);
-
-  let patternNote: string | null = null;
-  if (tilt.inTilt) {
-    patternNote = `${tilt.consecutiveLosses} losses in a row — this is the point where most players keep playing and play worse. Take a break; the games will still be there tomorrow.`;
-  } else if (
-    tilt.afterLossBlundersPerGame !== null &&
-    tilt.overallBlundersPerGame !== null &&
-    tilt.afterLossBlundersPerGame > tilt.overallBlundersPerGame
-  ) {
-    patternNote = `After a loss you blunder ${tilt.afterLossBlundersPerGame} times per game, against ${tilt.overallBlundersPerGame} overall. The pattern is not the chess — it is playing on tilt. One short break after a loss is worth more than another game.`;
-  } else if (thrownWins.length >= 2) {
-    patternNote = `${thrownWins.length} games where you were winning and did not convert. The leak is not finding the win — it is the one fast move after it. Slow down once the position is won.`;
-  } else if (timeTroubleLosses.length >= 2) {
-    patternNote = `${timeTroubleLosses.length} losses with very little time left on the clock. The fix is earlier in the game: bank time on the obvious moves so the hard ones still have time.`;
+/**
+ * One plain-language pattern line, grounded in the archive pattern first
+ * and the live streak second. Returns null when neither says anything.
+ */
+export function buildArchiveTiltPatternNote(
+  pattern: ArchiveTiltPattern | null,
+  live: LiveSessionTilt,
+): string | null {
+  if (live.inTilt) {
+    return `${live.consecutiveLosses} losses in a row right now — this is the point where most players keep playing and play worse. Take a break; the games will still be there tomorrow.`;
   }
-
-  return {
-    thrownWins,
-    timeTroubleLosses,
-    tilt,
-    patternNote,
-    hasEnoughData: games.length >= 3,
-  };
+  if (
+    pattern &&
+    pattern.afterLossBlundersPerGame !== null &&
+    pattern.afterWinBlundersPerGame !== null &&
+    pattern.afterLossBlundersPerGame > pattern.afterWinBlundersPerGame
+  ) {
+    return `After a loss you blunder ${pattern.afterLossBlundersPerGame} times per game, against ${pattern.afterWinBlundersPerGame} after a win. The pattern is not the chess — it is playing on tilt. One short break after a loss is worth more than another game.`;
+  }
+  if (
+    pattern &&
+    pattern.lateNightWinRate !== null &&
+    pattern.lateNightGames !== null &&
+    pattern.lateNightGames >= 10 &&
+    pattern.lateNightWinRate < 40
+  ) {
+    return `Late-night games are your weakest slot: ${pattern.lateNightWinRate}% win rate over ${pattern.lateNightGames} games. The clock on the wall is beating the clock on the board — play the serious games earlier.`;
+  }
+  return null;
 }

@@ -1,8 +1,22 @@
 import type { AnalysisSummary } from '../types/chess.ts';
+import {
+  ARCHIVE_NOT_LOADED_MESSAGE,
+  formatArchiveLine,
+  type ArchiveSummary,
+} from '../services/archiveSummary.ts';
 
 interface SummaryMetricsProps {
   summary: AnalysisSummary;
   isAnalyzing: boolean;
+  /**
+   * Slice B — full-archive summary (profile.archive, parsed in App via
+   * parseArchiveSummary). Games analysed and blunders per game come from
+   * it. `summary` is kept for App compatibility (it still passes the
+   * loaded-games summary) but is no longer displayed: when `archive` is
+   * null the panel shows the not-loaded state instead of the
+   * loaded-games numbers.
+   */
+  archive?: ArchiveSummary | null;
 }
 
 /**
@@ -10,9 +24,14 @@ interface SummaryMetricsProps {
  * average blunders per game. Total blunders, total mistakes, mistakes per
  * game and the worst-blunder drop were removed from the UI. The underlying
  * analysis (flaggedMoves) is untouched and still powers blunder drills.
+ *
+ * Slice B: both figures now come from the full archive, not the loaded
+ * games.
  */
-export function SummaryMetrics({ summary, isAnalyzing }: SummaryMetricsProps) {
-  const hasData = summary.gamesAnalyzed > 0;
+export function SummaryMetrics({ summary: _summary, isAnalyzing: _isAnalyzing, archive = null }: SummaryMetricsProps) {
+  const gamesAnalysed = archive?.gamesAnalysed ?? archive?.gamesTotal ?? null;
+  const blundersPerGame = archive?.blundersPerGame ?? null;
+  const hasData = gamesAnalysed !== null && blundersPerGame !== null;
 
   return (
     <section
@@ -26,15 +45,11 @@ export function SummaryMetrics({ summary, isAnalyzing }: SummaryMetricsProps) {
           </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-3xl font-semibold tracking-tight text-[#14171A] font-mono tabular-nums">
-              {hasData ? summary.gamesAnalyzed : isAnalyzing ? '0' : '—'}
+              {hasData && gamesAnalysed !== null ? gamesAnalysed.toLocaleString() : '—'}
             </span>
           </div>
           <div className="mt-1.5 text-xs text-[#6B7280] tabular-nums">
-            {hasData
-              ? summary.cachedGames > 0
-                ? `${summary.cachedGames} loaded from cache`
-                : 'Evaluated at depth 12'
-              : 'Up to 2 latest monthly archives'}
+            {hasData ? formatArchiveLine(archive) : ARCHIVE_NOT_LOADED_MESSAGE}
           </div>
         </div>
 
@@ -44,11 +59,11 @@ export function SummaryMetrics({ summary, isAnalyzing }: SummaryMetricsProps) {
           </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-3xl font-semibold tracking-tight text-[#14171A] font-mono tabular-nums">
-              {hasData ? summary.blundersPerGame.toFixed(2) : '—'}
+              {hasData && blundersPerGame !== null ? blundersPerGame.toFixed(2) : '—'}
             </span>
           </div>
           <div className="mt-1.5 text-xs text-[#6B7280] tabular-nums">
-            Excludes positions under −8.00
+            {hasData ? 'Full archive · excludes positions under −8.00' : ARCHIVE_NOT_LOADED_MESSAGE}
           </div>
         </div>
       </div>

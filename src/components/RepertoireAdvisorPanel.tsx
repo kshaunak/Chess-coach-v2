@@ -2,18 +2,27 @@ import { useMemo } from 'react';
 import { BookOpen, Compass, Swords, Target } from 'lucide-react';
 import {
   adviseRepertoire,
+  colourInputsFromArchive,
   type AdvisorContext,
   type ColourOpeningInput,
   type ColourRepertoireAdvice,
   type RecommendedLine,
 } from '../services/repertoireAdvisor.ts';
+import { formatArchiveUpdated, type ArchiveSummary } from '../services/archiveSummary.ts';
 
 interface RepertoireAdvisorPanelProps {
-  /** Aggregated White stats (already computed upstream — see docs/repertoire-advisor.md). */
-  white: ColourOpeningInput;
-  /** Aggregated Black stats (already computed upstream). */
-  black: ColourOpeningInput;
-  /** Optional context (e.g. dominant time control from profileService). */
+  /** Full-archive summary (`profile.archive`); null until it loads. */
+  archive?: ArchiveSummary | null;
+  /**
+   * Deprecated, ignored: inputs used to be built from opening stats over
+   * loaded games and are now derived from `archive.openings`. Kept
+   * optional so existing call sites keep compiling until the coordinator
+   * rewires them.
+   */
+  white?: ColourOpeningInput;
+  /** Deprecated, ignored — see `white`. */
+  black?: ColourOpeningInput;
+  /** Optional context (e.g. dominant time control from the archive). */
   context?: AdvisorContext;
 }
 
@@ -76,7 +85,7 @@ function RecommendedLineCard({ line }: { line: RecommendedLine }) {
       </dl>
       <p className="text-[11px] text-[#6B7280]">
         {line.evidence.games > 0
-          ? `Evidence: ${line.evidence.games} ${line.evidence.games === 1 ? 'game' : 'games'} in the ${line.verdict === 'keep' ? 'line to keep' : 'line being replaced'}. Score % = (wins + ½ draws) / games.`
+          ? `Evidence: ${line.evidence.games} ${line.evidence.games === 1 ? 'game' : 'games'} in the ${line.verdict === 'keep' ? 'line to keep' : 'line being replaced'} (full archive). Score % = (wins + ½ draws) / games.`
           : 'No games in this line yet — this is a generic solid starting point, not a verdict on your play.'}
       </p>
 
@@ -125,15 +134,17 @@ function ColourSection({ advice }: { advice: ColourRepertoireAdvice }) {
 /**
  * Decision-focused repertoire advice: what to play, not a table of what
  * was played. History appears only as evidence (score %, blunder rate,
- * eval after move 10) under each recommendation.
- *
- * Wired into OpeningsTab's stats view — see docs/repertoire-advisor.md.
+ * eval after move 10) under each recommendation — and that history now
+ * comes from the full archive (`archive.openings`), never from the games
+ * loaded on this device.
  */
-export function RepertoireAdvisorPanel({ white, black, context }: RepertoireAdvisorPanelProps) {
+export function RepertoireAdvisorPanel({ archive, context }: RepertoireAdvisorPanelProps) {
+  const inputs = useMemo(() => colourInputsFromArchive(archive ?? null), [archive]);
   const advice = useMemo(
-    () => adviseRepertoire(white, black, context),
-    [white, black, context],
+    () => (inputs ? adviseRepertoire(inputs.white, inputs.black, context) : null),
+    [context, inputs],
   );
+  const archiveLine = formatArchiveUpdated(archive?.computedAt ?? null);
 
   return (
     <section className="bg-white border border-[#E5E5E0] rounded-xl p-4 sm:p-5 space-y-5">
@@ -147,12 +158,23 @@ export function RepertoireAdvisorPanel({ white, black, context }: RepertoireAdvi
             half a win; blunder rate is the share of games in the line with an opening
             blunder.
           </p>
+          <p className="mt-1 text-[11px] font-mono text-[#6B7280]">
+            {archiveLine ?? 'Full-archive repertoire figures not loaded yet'}
+          </p>
         </div>
       </div>
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <ColourSection advice={advice.white} />
-        <ColourSection advice={advice.black} />
-      </div>
+      {!advice ? (
+        <p className="text-xs text-[#6B7280] leading-relaxed">
+          Full-archive repertoire figures not loaded yet — the &ldquo;play this instead of
+          that&rdquo; advice is computed over your whole archive and will appear here once
+          the archive summary loads.
+        </p>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <ColourSection advice={advice.white} />
+          <ColourSection advice={advice.black} />
+        </div>
+      )}
     </section>
   );
 }

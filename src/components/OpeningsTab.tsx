@@ -11,10 +11,10 @@ import {
 } from '../services/openingsService.ts';
 import { pickDominantTimeClass } from '../services/aimEstimator.ts';
 import {
-  lineStatFromOpeningRow,
+  dominantTimeClassFromArchive,
   type AdvisorContext,
-  type ColourOpeningInput,
 } from '../services/repertoireAdvisor.ts';
+import type { ArchiveSummary } from '../services/archiveSummary.ts';
 import { RepertoireAdvisorPanel } from './RepertoireAdvisorPanel.tsx';
 import { checkLichessOpeningExplorer } from '../services/lichessApi.ts';
 import { StockfishEngineWorker } from '../services/engineWorker.ts';
@@ -28,6 +28,8 @@ import { useClickToMove } from '../utils/useClickToMove.ts';
 interface OpeningsTabProps {
   games: GameAnalysisResult[];
   archivedGames?: StoredGameHeader[];
+  /** Full-archive summary (`profile.archive`); null until it loads. */
+  archive?: ArchiveSummary | null;
 }
 
 interface DrillFeedback {
@@ -42,7 +44,7 @@ interface DrillFeedback {
   message: string;
 }
 
-export function OpeningsTab({ games, archivedGames }: OpeningsTabProps) {
+export function OpeningsTab({ games, archivedGames, archive }: OpeningsTabProps) {
   const [openingsView, setOpeningsView] = useState<'trainer' | 'stats' | 'scout'>('trainer');
   const [colorFilter, setColorFilter] = useState<'all' | PlayerColor>('all');
   const [explorerNotes, setExplorerNotes] = useState<Record<string, string>>({});
@@ -80,59 +82,16 @@ export function OpeningsTab({ games, archivedGames }: OpeningsTabProps) {
     [colorFilter, stats],
   );
 
-  // Slice B: repertoire-advisor inputs built from the already-computed
-  // opening stats — no new data loading. OpeningStatRow.winRate IS the
-  // score % ((wins + ½ draws) / games), so it is passed as scorePct, never
-  // recomputed from a win-rate. computeOpeningStats returns no per-line
-  // blunder rate, so blunderRatePct is null ("unknown", never 0) until a
-  // later pass supplies one. prefersSharp is NOT passed: no evidence
-  // source for it exists.
-  const advisorWhite = useMemo<ColourOpeningInput>(
-    () => ({
-      colour: 'white',
-      lines: stats
-        .filter((row) => row.color === 'white')
-        .map((row) =>
-          lineStatFromOpeningRow({
-            opening: row.opening,
-            ecoCode: row.ecoCode,
-            games: row.games,
-            wins: row.wins,
-            draws: row.draws,
-            losses: row.losses,
-            scorePct: row.winRate,
-            avgEvalAfter10Pawns: row.avgEvalAfter10Pawns,
-            blunderRatePct: null,
-          }),
-        ),
-    }),
-    [stats],
-  );
-  const advisorBlack = useMemo<ColourOpeningInput>(
-    () => ({
-      colour: 'black',
-      lines: stats
-        .filter((row) => row.color === 'black')
-        .map((row) =>
-          lineStatFromOpeningRow({
-            opening: row.opening,
-            ecoCode: row.ecoCode,
-            games: row.games,
-            wins: row.wins,
-            draws: row.draws,
-            losses: row.losses,
-            scorePct: row.winRate,
-            avgEvalAfter10Pawns: row.avgEvalAfter10Pawns,
-            blunderRatePct: null,
-          }),
-        ),
-    }),
-    [stats],
-  );
+  // Slice C: the repertoire advice is derived from the full archive
+  // (`archive.openings`) inside RepertoireAdvisorPanel — never from the
+  // opening stats over loaded games. The stats table below still uses the
+  // local stats; only the advice is archive-sourced. prefersSharp is NOT
+  // passed: no evidence source for it exists.
   const advisorContext = useMemo<AdvisorContext>(() => {
-    const dominantTimeClass = pickDominantTimeClass(games);
+    const dominantTimeClass =
+      dominantTimeClassFromArchive(archive ?? null) ?? pickDominantTimeClass(games);
     return dominantTimeClass ? { dominantTimeClass } : {};
-  }, [games]);
+  }, [archive, games]);
 
   const handleCheckBook = async (row: OpeningStatRow) => {
     setCheckingKey(row.key);
@@ -432,8 +391,8 @@ export function OpeningsTab({ games, archivedGames }: OpeningsTabProps) {
         <OpponentScoutPanel lastOpponent={games[0]?.opponent ?? null} />
       ) : (
         <>
-          {/* Repertoire advisor — what to play, from the stats above. */}
-          <RepertoireAdvisorPanel white={advisorWhite} black={advisorBlack} context={advisorContext} />
+          {/* Repertoire advisor — what to play, from the full archive. */}
+          <RepertoireAdvisorPanel archive={archive} context={advisorContext} />
 
           {/* Interactive Deviation Drill panel */}
           {drillRow && drillRow.fallbackOutOfBookMove && drillFen && (

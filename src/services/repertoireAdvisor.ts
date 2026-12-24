@@ -1,5 +1,5 @@
 /**
- * Repertoire advisor — slice 6.
+ * Repertoire advisor — slice 6 (Slice C rewire).
  *
  * Pure functions only: no network, no database, no game re-analysis.
  * The caller (a later integration pass in OpeningsTab) supplies already
@@ -7,6 +7,12 @@
  * `computeOpeningStats()` in openingsService.ts — and this module turns
  * them into a decision: what Shaunak SHOULD play, not just what he HAS
  * played.
+ *
+ * Slice C: the per-line stats now come from the full archive
+ * (`archive.openings`) via `colourInputsFromArchive`, not from games
+ * loaded on the device. The old device-stats adapter
+ * (`lineStatFromOpeningRow`) is kept for the server aggregates pass,
+ * which still builds repertoire advice from OpeningStatRows.
  *
  * Score convention (must match slice 4's fix in openingsService.ts):
  *   score % = (wins + 0.5 * draws) / games * 100
@@ -19,6 +25,8 @@
  * it) until a later pass supplies it. `null` means "unknown" — never 0.
  * A line is never judged on a blunder rate that was not supplied.
  */
+
+import type { ArchiveSummary } from './archiveSummary.ts';
 
 export type PlayerColour = 'white' | 'black';
 
@@ -638,4 +646,61 @@ export function adviseRepertoire(
     white: adviseColour({ ...white, colour: 'white' }, context),
     black: adviseColour({ ...black, colour: 'black' }, context),
   };
+}
+
+/**
+ * Slice C: build the advisor inputs from the full archive
+ * (`archive.openings`) instead of from games loaded on the device.
+ * Returns null when the archive has no opening rows — the panel then shows
+ * its not-loaded state instead of advice built from a partial sample.
+ *
+ * The archive carries no per-line blunder rate and (currently) a null
+ * avgEvalAfter10Pawns, so both stay null ("unknown", never 0) and lines
+ * are judged on score % and games alone.
+ */
+export function colourInputsFromArchive(
+  archive: ArchiveSummary | null | undefined,
+): { white: ColourOpeningInput; black: ColourOpeningInput } | null {
+  const rows = archive?.openings ?? [];
+  if (rows.length === 0) return null;
+  const toInput = (colour: PlayerColour): ColourOpeningInput => {
+    const lines: OpeningLineStat[] = rows
+      .filter((r) => (r.color ?? '').toLowerCase() === colour)
+      .map((r) => ({
+        name: (r.opening ?? 'Standard Game').trim() || 'Standard Game',
+        ecoCode: r.ecoCode ?? undefined,
+        games: r.games ?? 0,
+        scorePct: r.scorePct ?? 0,
+        blunderRatePct: null,
+        avgEvalAfter10Pawns: r.avgEvalAfter10Pawns ?? null,
+      }));
+    return {
+      colour,
+      lines,
+      totalGames: lines.reduce((sum, l) => sum + l.games, 0),
+    };
+  };
+  return { white: toInput('white'), black: toInput('black') };
+}
+
+/**
+ * Slice C: dominant time class from the archive's per-time-class game
+ * counts, for the advisor's time-control context. Null when the archive
+ * carries no per-time-class breakdown.
+ */
+export function dominantTimeClassFromArchive(
+  archive: ArchiveSummary | null | undefined,
+): string | null {
+  const perTimeClass = archive?.perTimeClass;
+  if (!perTimeClass) return null;
+  let best: string | null = null;
+  let bestGames = -1;
+  for (const [tc, entry] of Object.entries(perTimeClass)) {
+    const games = entry?.games ?? 0;
+    if (games > bestGames) {
+      bestGames = games;
+      best = tc;
+    }
+  }
+  return best;
 }

@@ -13,13 +13,14 @@ import type {
   PuzzleProgress,
 } from '../types/chess.ts';
 import { getGameFullEval, getGameRecord, makeMoveKey } from '../services/db.ts';
+import { fetchGames } from '../services/supabaseSync.ts';
+import { formatArchiveUpdated, type ArchiveSummary } from '../services/archiveSummary.ts';
 import { cpToPawns, MATE_CLAMP_CP, StockfishEngineWorker } from '../services/engineWorker.ts';
 import { formatEvalCp } from '../services/analysisService.ts';
 import { fetchLichessPuzzleByTheme } from '../services/lichessApi.ts';
 import { requestMoveExplanation, THEME_LABELS } from '../services/coachExplanation.ts';
 import {
   buildBlindSpotDrills,
-  worstOpeningFromFlaggedMoves,
   type BlindSpotDrill,
   type DebriefPly,
 } from '../services/coachLoop.ts';
@@ -29,6 +30,7 @@ import {
   recordRetestAttempt,
   scheduleBlunderRetest,
   schedulePuzzleRetest,
+  sortRetestsByArchiveLeaks,
   type RetestItem,
 } from '../services/retestLoop.ts';
 import { EndgameDrillsPanel } from './EndgameDrillsPanel.tsx';
@@ -55,6 +57,8 @@ interface TrainTabProps {
   onConsumeRequestedDrill?: () => void;
   onUpdatePuzzleProgress: (progress: PuzzleProgress) => void;
   onRecordLichessAttempt: (theme: string, angle: string | null, correct: boolean) => void;
+  /** Full-archive summary (`profile.archive`); null until it loads. */
+  archive?: ArchiveSummary | null;
 }
 
 interface DrillStepTarget {
@@ -80,6 +84,7 @@ export function TrainTab({
   onConsumeRequestedDrill,
   onUpdatePuzzleProgress,
   onRecordLichessAttempt,
+  archive,
 }: TrainTabProps) {
   const [mode, setMode] = useState<'own' | 'personal' | 'lichess' | 'endgames' | 'blindspots'>('own');
   const puzzleRating = usePuzzleRating();
@@ -167,12 +172,61 @@ export function TrainTab({
       });
   }, [allMoves, explanations, puzzleProgress, sessionNow, tags, weakThemes]);
 
-  // Slice C: worst-opening drill — the opening with the worst loss rate
-  // (min 2 games) among flagged moves, with its worst slip as the drill.
-  const worstOpening = useMemo(
-    () => worstOpeningFromFlaggedMoves(allMoves),
-    [allMoves],
+  // Slice C: re-tests are ordered by the archive's leak labels (worst
+  // leak first) once the archive loads; without it, due-date order.
+  const sortedRetests = useMemo(
+    () => sortRetestsByArchiveLeaks(retests, archive ?? null),
+    [archive, retests],
   );
+
+  // Slice C: weakest-opening drill — from the archive's top leak (most
+  // flagged moves per game in the full archive), not from the flagged
+  // moves on this device. "Drill it" fetches an example game on demand
+  // and opens its worst flagged move as the drill.
+  const weakestArchiveLeak = useMemo(
+    () => (archive?.topLeaks ?? [])[0] ?? null,
+    [archive],
+  );
+  const archiveLine = formatArchiveUpdated(archive?.computedAt ?? null);
+  const [weakestDrilling, setWeakestDrilling] = useState(false);
+  const [weakestDrillError, setWeakestDrillError] = useState<string | null>(null);
+  const [retestJumpError, setRetestJumpError] = useState<string | null>(null);
+
+  const drillWeakestLeak = useCallback(() => {
+    const leak = weakestArchiveLeak;
+    if (!leak || (leak.exampleGameIds ?? []).length === 0 || weakestDrilling) return;
+    setWeakestDrilling(true);
+    setWeakestDrillError(null);
+    void (async () => {
+      try {
+        const res = await fetchGames((leak.exampleGameIds ?? []).slice(0, 4));
+        if (!res.ok) {
+          setWeakestDrillError(`Could not fetch an example game (${res.error.message}).`);
+          return;
+        }
+        let worst: EvaluatedMove | null = null;
+        for (const analysis of res.data.analyses) {
+          for (const m of analysis.flaggedMoves) {
+            if (!worst || m.evalDrop > worst.evalDrop) worst = m;
+          }
+        }
+        if (!worst) {
+          setWeakestDrillError(
+            'No flagged move could be loaded from the example games — open one of them in Review to drill it.',
+          );
+          return;
+        }
+        setMode('own');
+        setActiveOwnMove(worst);
+      } catch (err) {
+        setWeakestDrillError(
+          err instanceof Error ? err.message : 'Could not fetch an example game.',
+        );
+      } finally {
+        setWeakestDrilling(false);
+      }
+    })();
+  }, [weakestArchiveLeak, weakestDrilling]);
 
   // Keep the currently shown move pinned in state so updating puzzleProgress (which removes
   // it from duePuzzles immediately) does NOT skip away before the user reads the feedback.
@@ -1095,7 +1149,9 @@ export function TrainTab({
   }, [blindSpotIdx, blindSpots]);
 
   // Slice C: jump to a due re-test — a blunder re-opens its drill, a
-  // Lichess puzzle loads a fresh puzzle of the same theme.
+  // Lichess puzzle loads a fresh puzzle of the same theme. A blunder
+  // whose game is not on this device is fetched on demand through the
+  // fetch-games proxy instead of failing silently.
   const handleJumpToRetest = useCallback(
     (item: RetestItem) => {
       if (item.kind === 'blunder' && item.gameId !== undefined && item.ply !== undefined) {
@@ -1103,10 +1159,38 @@ export function TrainTab({
           (m) => m.gameId === item.gameId && m.ply === item.ply,
         );
         if (move) {
+          setRetestJumpError(null);
           setMode('own');
           setActiveOwnMove(move);
           return;
         }
+        setRetestJumpError(null);
+        void (async () => {
+          try {
+            const res = await fetchGames([item.gameId as string]);
+            if (!res.ok) {
+              setRetestJumpError(`Could not open that re-test game (${res.error.message}).`);
+              return;
+            }
+            const fetched =
+              res.data.analyses
+                .flatMap((a) => a.flaggedMoves)
+                .find((m) => m.ply === item.ply) ?? null;
+            if (!fetched) {
+              setRetestJumpError(
+                'That re-test game is not on this device and no flagged move could be loaded for it.',
+              );
+              return;
+            }
+            setMode('own');
+            setActiveOwnMove(fetched);
+          } catch (err) {
+            setRetestJumpError(
+              err instanceof Error ? err.message : 'Could not open that re-test game.',
+            );
+          }
+        })();
+        return;
       }
       if (item.kind === 'lichess') {
         setMode('lichess');
@@ -1168,15 +1252,15 @@ export function TrainTab({
       {ownPromotionPicker}
       {lichessPromotionPicker}
       {blindSpotPromotionPicker}
-      {/* Slice C: re-tests due — failed blunders/puzzles return at +1/+3/+7 days until passed twice. */}
-      {retests.length > 0 && (
+      {/* Slice C: re-tests due — failed blunders/puzzles return at +1/+3/+7 days until passed twice. Ordered worst archive leak first once the archive loads. */}
+      {sortedRetests.length > 0 && (
         <div className="bg-[#FFFBEB] border border-[#FDE68A] rounded-xl p-4 space-y-2.5">
           <div className="flex items-center gap-2 text-xs font-semibold text-[#92400E]">
             <History size={14} />
-            Re-tests due ({retests.length}) — failed items come back until you pass them twice
+            Re-tests due ({sortedRetests.length}) — failed items come back until you pass them twice
           </div>
           <div className="flex flex-wrap gap-2">
-            {retests.map((item) => (
+            {sortedRetests.map((item) => (
               <button
                 key={item.key}
                 type="button"
@@ -1188,6 +1272,11 @@ export function TrainTab({
               </button>
             ))}
           </div>
+          {retestJumpError && (
+            <p role="alert" className="text-xs text-[#991B1B]">
+              {retestJumpError}
+            </p>
+          )}
         </div>
       )}
 
@@ -1324,29 +1413,36 @@ export function TrainTab({
       </div>
 
       {mode === 'personal' ? (
-        <PersonalLessonsPanel moves={allMoves} />
+        <PersonalLessonsPanel archive={archive} />
       ) : mode === 'endgames' ? (
         <EndgameDrillsPanel getEngine={getEngine} />
       ) : mode === 'own' ? (
         <>
-          {/* Slice C: worst-opening drill — wired from openings stats via flagged moves. */}
-          {worstOpening && (
+          {/* Slice C: weakest-opening drill — from the full archive's top leak, not from loaded games. */}
+          {weakestArchiveLeak && (
             <div className="bg-white border border-[#E5E5E0] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
               <div className="text-xs text-[#374151] leading-relaxed">
                 <span className="font-semibold text-[#14171A]">
-                  Weakest opening: {worstOpening.opening}
+                  Weakest opening: {weakestArchiveLeak.label}
                 </span>{' '}
-                — {Math.round(worstOpening.lossRate * 100)}% loss rate across{' '}
-                {worstOpening.games} games. Worst slip:{' '}
-                {worstOpening.worstMove.moveNumber}. {worstOpening.worstMove.playedMoveSan} vs{' '}
-                {worstOpening.worstMove.opponent}.
+                — {(weakestArchiveLeak.ratePerGame ?? 0).toFixed(2)} flagged moves per game
+                across {weakestArchiveLeak.games ?? 0} games in the full archive.
+                {archiveLine && (
+                  <span className="block text-[11px] font-mono text-[#6B7280]">{archiveLine}</span>
+                )}
+                {weakestDrillError && (
+                  <span role="alert" className="block text-[#991B1B]">
+                    {weakestDrillError}
+                  </span>
+                )}
               </div>
               <button
                 type="button"
-                onClick={() => setActiveOwnMove(worstOpening.worstMove)}
-                className="h-8 px-3.5 text-xs font-semibold bg-[#14171A] text-white rounded-lg hover:bg-[#2A2F36] cursor-pointer whitespace-nowrap"
+                onClick={drillWeakestLeak}
+                disabled={weakestDrilling || (weakestArchiveLeak.exampleGameIds ?? []).length === 0}
+                className="h-8 px-3.5 text-xs font-semibold bg-[#14171A] text-white rounded-lg hover:bg-[#2A2F36] disabled:opacity-50 cursor-pointer whitespace-nowrap"
               >
-                Drill it
+                {weakestDrilling ? 'Loading game…' : 'Drill it'}
               </button>
             </div>
           )}

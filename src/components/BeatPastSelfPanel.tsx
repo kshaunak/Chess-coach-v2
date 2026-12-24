@@ -2,17 +2,20 @@ import { useMemo } from 'react';
 import { TrendingDown, TrendingUp, Minus } from 'lucide-react';
 import type { GameAnalysisResult } from '../types/chess.ts';
 import {
-  BEAT_PAST_SELF_BASELINE_END_DAYS_AGO,
-  BEAT_PAST_SELF_BASELINE_START_DAYS_AGO,
-  BEAT_PAST_SELF_MIN_GAMES_PER_WINDOW,
-  BEAT_PAST_SELF_RECENT_DAYS,
-  computeBeatPastSelf,
-  describePhaseShift,
+  beatPastSelfFromArchive,
   type BeatPastSelfVerdict,
 } from '../services/beatPastSelf.ts';
+import { formatArchiveUpdated, type ArchiveSummary } from '../services/archiveSummary.ts';
 
 interface BeatPastSelfPanelProps {
-  games: GameAnalysisResult[];
+  /** Full-archive summary (`profile.archive`); null until it loads. */
+  archive?: ArchiveSummary | null;
+  /**
+   * Deprecated, ignored: the comparison used to be computed from loaded
+   * games and is now read from the archive. Kept optional so existing
+   * call sites keep compiling until the coordinator rewires them.
+   */
+  games?: GameAnalysisResult[];
 }
 
 const VERDICT_STYLE: Record<
@@ -51,14 +54,14 @@ function formatDelta(
 }
 
 /**
- * Slice C — "Beat your past self": per-opening then-vs-now comparison.
- * Renders only the headline stats the tab allows (games analysed +
- * blunders per game); the per-opening blunders-per-game deltas here ARE
- * the comparison itself, not a new breakdown dashboard. Accuracy is not
- * shown: it is not stored on analysed games (see beatPastSelf.ts).
+ * Slice C — "Beat your past self": per-opening then-vs-now comparison,
+ * read from the full archive (`archive.beatPastSelf`). The archive carries
+ * only blunders per game and win rate per window, so those are the only
+ * metrics shown — no W/D/L splits, no flagged-per-game, no accuracy.
  */
-export function BeatPastSelfPanel({ games }: BeatPastSelfPanelProps) {
-  const result = useMemo(() => computeBeatPastSelf(games), [games]);
+export function BeatPastSelfPanel({ archive }: BeatPastSelfPanelProps) {
+  const result = useMemo(() => beatPastSelfFromArchive(archive ?? null), [archive]);
+  const archiveLine = formatArchiveUpdated(archive?.computedAt ?? null);
 
   return (
     <section className="bg-white border border-[#E5E5E0] rounded-xl p-5 space-y-4">
@@ -66,26 +69,27 @@ export function BeatPastSelfPanel({ games }: BeatPastSelfPanelProps) {
         <div>
           <h3 className="text-sm font-semibold text-[#14171A]">Beat your past self</h3>
           <p className="mt-0.5 text-xs text-[#6B7280]">
-            Same openings, then vs now — last {BEAT_PAST_SELF_RECENT_DAYS} days vs{' '}
-            {BEAT_PAST_SELF_BASELINE_START_DAYS_AGO}–{BEAT_PAST_SELF_BASELINE_END_DAYS_AGO} days ago
+            Same openings, then vs now — from the full archive
           </p>
         </div>
         <span className="text-[11px] text-[#6B7280] tabular-nums">
-          {result.recentGames} recent · {result.baselineGames} from ~3 months ago
+          {archiveLine ?? 'Full-archive comparison not loaded yet'}
         </span>
       </div>
 
-      {!result.hasEnoughData || !result.overall ? (
+      {!result ? (
+        <div className="border-t border-[#EFEFEA] pt-4 space-y-2">
+          <p className="text-sm text-[#1F2937]">Full-archive comparison not loaded yet.</p>
+          <p className="text-xs leading-relaxed text-[#5C6470]">
+            The recent-vs-older comparison is computed over your whole archive. It will appear
+            here once the archive summary loads — nothing here is computed from the games on
+            this device.
+          </p>
+        </div>
+      ) : !result.hasEnoughData || !result.overall ? (
         <div className="border-t border-[#EFEFEA] pt-4 space-y-2">
           <p className="text-sm text-[#1F2937]">Not enough data yet to compare you against your past self.</p>
           <p className="text-xs leading-relaxed text-[#5C6470]">{result.notEnoughDataReason}</p>
-          <p className="text-xs leading-relaxed text-[#6B7280]">
-            Each opening needs at least {BEAT_PAST_SELF_MIN_GAMES_PER_WINDOW} analysed games in the
-            last {BEAT_PAST_SELF_RECENT_DAYS} days and at least{' '}
-            {BEAT_PAST_SELF_MIN_GAMES_PER_WINDOW} from {BEAT_PAST_SELF_BASELINE_START_DAYS_AGO}–
-            {BEAT_PAST_SELF_BASELINE_END_DAYS_AGO} days ago. Analyse more games in the openings
-            you play most and this comparison will appear.
-          </p>
         </div>
       ) : (
         <>
@@ -95,14 +99,15 @@ export function BeatPastSelfPanel({ games }: BeatPastSelfPanelProps) {
           <p className="text-xs text-[#5C6470] tabular-nums">
             Overall in these openings: {result.overall.then.blundersPerGame.toFixed(2)} →{' '}
             {result.overall.now.blundersPerGame.toFixed(2)} blunders per game ·{' '}
-            {result.overall.then.winRate}% → {result.overall.now.winRate}% win rate
+            {result.overall.then.winRate}% → {result.overall.now.winRate}% win rate ·{' '}
+            {result.overall.then.games} games {result.overall.then.label.toLowerCase()} ·{' '}
+            {result.overall.now.games} games {result.overall.now.label.toLowerCase()}
           </p>
 
           <ul className="space-y-3">
             {result.comparisons.map((c) => {
               const verdict = VERDICT_STYLE[c.verdict];
               const VerdictIcon = verdict.Icon;
-              const phaseShift = describePhaseShift(c);
               const blunderDelta = formatDelta(c.blundersPerGameDelta, 2, '', true);
               const winDelta = formatDelta(c.winRateDelta, 0, ' pts', false);
               return (
@@ -125,7 +130,7 @@ export function BeatPastSelfPanel({ games }: BeatPastSelfPanelProps) {
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-3 text-xs tabular-nums">
+                  <div className="grid grid-cols-2 gap-3 text-xs tabular-nums">
                     <div>
                       <div className="text-[11px] text-[#6B7280]">Blunders / game</div>
                       <div className="mt-0.5 font-mono font-semibold text-[#14171A]">
@@ -135,7 +140,8 @@ export function BeatPastSelfPanel({ games }: BeatPastSelfPanelProps) {
                         </span>
                       </div>
                       <div className="text-[11px] text-[#6B7280]">
-                        {c.then.games} games then · {c.now.games} now
+                        {c.then.games} games {c.then.label.toLowerCase()} · {c.now.games}{' '}
+                        {c.now.label.toLowerCase()}
                       </div>
                     </div>
                     <div>
@@ -147,32 +153,21 @@ export function BeatPastSelfPanel({ games }: BeatPastSelfPanelProps) {
                         </span>
                       </div>
                       <div className="text-[11px] text-[#6B7280]">
-                        {c.then.wins}W / {c.then.draws}D / {c.then.losses}L → {c.now.wins}W /{' '}
-                        {c.now.draws}D / {c.now.losses}L
+                        {c.then.label} → {c.now.label}
                       </div>
-                    </div>
-                    <div>
-                      <div className="text-[11px] text-[#6B7280]">Flagged / game</div>
-                      <div className="mt-0.5 font-mono font-semibold text-[#14171A]">
-                        {c.then.flaggedPerGame.toFixed(2)} → {c.now.flaggedPerGame.toFixed(2)}
-                      </div>
-                      <div className="text-[11px] text-[#6B7280]">mistakes + blunders</div>
                     </div>
                   </div>
 
-                  <p className="text-xs text-[#4B5563]">
-                    {c.verdictText}
-                    {phaseShift ? ` ${phaseShift}` : ''}
-                  </p>
+                  <p className="text-xs text-[#4B5563]">{c.verdictText}</p>
                 </li>
               );
             })}
           </ul>
 
           <p className="text-[11px] leading-relaxed text-[#6B7280]">
-            Compared only where an opening has at least {BEAT_PAST_SELF_MIN_GAMES_PER_WINDOW}{' '}
-            analysed games in each window. Accuracy isn&apos;t shown here — it is calculated in
-            Game Review from full per-move evals and isn&apos;t stored with analysed games.
+            Full archive · compared only where an opening has games in both windows. The
+            archive stores blunders per game and win rate only — no accuracy or W/D/L split
+            is shown here.
           </p>
         </>
       )}

@@ -13,6 +13,7 @@
  */
 import type { EvaluatedMove } from '../types/chess.ts';
 import { getMeta, makeMoveKey, setMeta } from './db.ts';
+import type { ArchiveSummary } from './archiveSummary.ts';
 
 export const RETEST_META_KEY = 'retest_items_v1';
 /** Days until the next re-test after the 1st / 2nd / 3rd+ failure. */
@@ -71,6 +72,43 @@ export async function getDueRetests(now = Date.now()): Promise<RetestItem[]> {
   return all
     .filter((i) => i.dueAt <= now)
     .sort((a, b) => a.dueAt - b.dueAt);
+}
+
+/**
+ * Slice C: prioritise due re-tests by the archive's leak labels.
+ *
+ * What stays local, and why: the re-test RECORDS themselves (which items
+ * exist, their pass/fail counts, due dates) live in IndexedDB on this
+ * device — they are the user's own practice history, and the archive
+ * stores no per-item practice state. Only the ORDER changes: an item
+ * whose game is one of an archive top leak's example games, or whose
+ * label names a leak, is shown first (in leak order, most frequent leak
+ * first), because re-testing the worst leak first is worth more than
+ * re-testing in due-date order. Items matching no leak keep their
+ * due-date order after the leak items. With no archive, the order is
+ * unchanged (due date only).
+ */
+export function sortRetestsByArchiveLeaks(
+  items: RetestItem[],
+  archive: ArchiveSummary | null | undefined,
+): RetestItem[] {
+  const leaks = archive?.topLeaks ?? [];
+  if (leaks.length === 0) return [...items].sort((a, b) => a.dueAt - b.dueAt);
+  const leakRank = (item: RetestItem): number => {
+    for (let i = 0; i < leaks.length; i++) {
+      const leak = leaks[i];
+      const label = (leak.label ?? '').toLowerCase();
+      if (item.gameId && (leak.exampleGameIds ?? []).includes(item.gameId)) return i;
+      if (label && item.label.toLowerCase().includes(label)) return i;
+    }
+    return Number.POSITIVE_INFINITY;
+  };
+  return [...items].sort((a, b) => {
+    const ra = leakRank(a);
+    const rb = leakRank(b);
+    if (ra !== rb) return ra - rb;
+    return a.dueAt - b.dueAt;
+  });
 }
 
 export async function getRetestItem(key: string): Promise<RetestItem | null> {

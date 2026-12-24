@@ -40,6 +40,33 @@
  *   coach already computes (blunders/mistakes/missed wins per game);
  *   the aggregates keep only rating/aim, repertoire scores, top 3 leaks,
  *   time-pressure share, missed-win rate, and games analysed.
+ *
+ * Archive profile (`profile.archive`, added for the client summary
+ * features — see `docs/supabase-game-store.md` for the full schema):
+ * one extra object on the player profile, computed from the FULL library
+ * (all games + all analyses, not just the analysed subset the estimator
+ * uses). It covers per-time-class splits, win rate by colour, ALL opening
+ * lines with >= 3 games, top 5 leaks with example games, tilt
+ * (post-loss / post-win blunders, late-night play, UTC hours), winning-
+ * position conversion, beat-past-self windows, recent-30-day form, and a
+ * single weekly focus. Existing `AggregatesData` / `PlayerProfileData`
+ * fields are unchanged — the archive is purely additive.
+ *
+ * Archive limits (same stored-column limits, restated for the archive):
+ * - `conversion` is null: `analyses.evals` is always NULL in practice —
+ *   `api/supabase.ts` writes `evals: null` on every row ("full per-ply
+ *   evals stay local-only"), so no stored per-ply eval exists to test
+ *   for a +300cp winning position. The conversion code below is written
+ *   and documented, and runs only if a future writer ever populates
+ *   `evals`; until then the field is honestly null, not estimated from
+ *   `key_moments` (flagged moves only — a sparse, biased sample that
+ *   cannot tell whether a game ever reached +300cp).
+ * - `avgEvalAfter10Pawns` on every archive opening is null: the
+ *   per-game `evalAfterMove10Cp` is not a stored column either, so
+ *   `computeOpeningStats` has nothing to average. (Same `evals` gap.)
+ * - `timePressure.share` stays null (no counters stored, as above).
+ * - Leaks are opening-line only: `key_moments` carry no theme tags.
+ * - Per-move FENs are not stored, so nothing here needs them.
  */
 import { sbGet, sbUpsert } from './supabaseAdmin.ts';
 import { estimateRatingAim } from '../src/services/aimEstimator.ts';
@@ -110,6 +137,99 @@ export interface PlayerProfileData {
   timePressureShare: number | null;
   missedWinRate: number | null;
   gamesAnalysed: number;
+  /** Full-library summary for the client summary features; see docs/supabase-game-store.md. */
+  archive: ArchiveData;
+}
+
+export interface ArchivePerTimeClass {
+  games: number;
+  gamesAnalysed: number;
+  winRate: number | null;
+  blundersPerGame: number | null;
+  mistakesPerGame: number | null;
+  missedWinsPerGame: number | null;
+  currentRating: number | null;
+}
+
+export interface ArchiveOpening {
+  opening: string;
+  ecoCode: string;
+  color: 'white' | 'black';
+  games: number;
+  scorePct: number;
+  avgEvalAfter10Pawns: number | null;
+}
+
+export interface ArchiveTopLeak {
+  label: string;
+  kind: 'opening';
+  games: number;
+  count: number;
+  ratePerGame: number;
+  exampleGameIds: string[];
+}
+
+export interface ArchiveWindow {
+  label: string;
+  games: number;
+  winRate: number | null;
+  blundersPerGame: number | null;
+}
+
+export interface ArchiveData {
+  computedAt: string;
+  gamesTotal: number;
+  gamesAnalysed: number;
+  currentRating: number | null;
+  aimRating: number | null;
+  aimDelta: number | null;
+  horizonWeeks: number;
+  confidence: 'low' | 'medium' | 'high';
+  aimReasons: string[];
+  ratingTrendPerMonth: number | null;
+  gamesPerWeek: number;
+  blundersPerGame: number | null;
+  mistakesPerGame: number | null;
+  missedWinsPerGame: number | null;
+  perTimeClass: Record<string, ArchivePerTimeClass>;
+  winRateByColour: {
+    white: { games: number; winRate: number | null };
+    black: { games: number; winRate: number | null };
+  };
+  openings: ArchiveOpening[];
+  topLeaks: ArchiveTopLeak[];
+  tilt: {
+    afterLossBlundersPerGame: number | null;
+    afterWinBlundersPerGame: number | null;
+    lateNightWinRate: number | null;
+    lateNightGames: number;
+    lateNightBlundersPerGame: number | null;
+  };
+  /** Null while `analyses.evals` is unpopulated (see header comment). */
+  conversion: {
+    winningPositions: number;
+    converted: number;
+    drawn: number;
+    lost: number;
+    conversionRate: number | null;
+  } | null;
+  timePressure: { share: number | null };
+  beatPastSelf: {
+    recent: ArchiveWindow;
+    older: ArchiveWindow;
+    byOpening: Array<{
+      opening: string;
+      color: 'white' | 'black';
+      gamesRecent: number;
+      gamesOlder: number;
+      recentBlundersPerGame: number | null;
+      olderBlundersPerGame: number | null;
+      recentWinRate: number | null;
+      olderWinRate: number | null;
+    }>;
+  };
+  recent30d: ArchiveWindow;
+  weeklyFocus: { label: string; reason: string } | null;
 }
 
 function round2(n: number): number {
@@ -129,18 +249,26 @@ async function fetchAllRows(
   table: string,
   uid: string,
   order: string,
+  select: string,
 ): Promise<Array<Record<string, unknown>>> {
   const out: Array<Record<string, unknown>> = [];
   for (let page = 0; page < MAX_PAGES; page++) {
     const query =
       `user_id=eq.${encodeURIComponent(uid)}` +
-      `&select=*&order=${order}&limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}`;
+      `&select=${encodeURIComponent(select)}&order=${order}&limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}`;
     const rows = await sbGet(table, query);
     out.push(...rows);
     if (rows.length < PAGE_SIZE) break;
   }
   return out;
 }
+
+// Columns fetched per table: only what recomputeAggregates uses. `games.pgn`
+// is kilobytes per row and is never needed here, so it is never selected.
+const GAME_COLUMNS =
+  'id,played_at,user_rating,user_color,result,time_class,opening,opening_eco,white_username,black_username,opponent,opponent_rating';
+const ANALYSIS_COLUMNS =
+  'game_id,blunders,mistakes,missed_wins,key_moments,evals,analysed_at';
 
 interface GameRowView {
   id: string;
@@ -338,10 +466,368 @@ function computeTopLeaks(
     }));
 }
 
+/** Score percentage (0–100): wins + half a draw, or null with no games. */
+function scorePctOf(wins: number, draws: number, games: number): number | null {
+  return games > 0 ? round2(((wins + 0.5 * draws) / games) * 100) : null;
+}
+
+function meanOrNull(total: number, n: number): number | null {
+  return n > 0 ? round2(total / n) : null;
+}
+
+interface AnalysisCounts {
+  blunders: number;
+  mistakes: number;
+  missedWins: number;
+  flagged: number;
+}
+
+/** Top 5 leaks by opening line, with up to 3 example games each (most flagged moves first). */
+function computeArchiveTopLeaks(
+  analyses: GameAnalysisResult[],
+): ArchiveTopLeak[] {
+  const byOpening = new Map<
+    string,
+    { games: number; flagged: number; perGame: Array<{ id: string; flagged: number; endTime: number }> }
+  >();
+  for (const game of analyses) {
+    const key = game.opening || 'Standard Game';
+    const entry = byOpening.get(key) ?? { games: 0, flagged: 0, perGame: [] };
+    entry.games += 1;
+    entry.flagged += game.flaggedMoves.length;
+    entry.perGame.push({ id: game.gameId, flagged: game.flaggedMoves.length, endTime: game.endTime });
+    byOpening.set(key, entry);
+  }
+  return [...byOpening.entries()]
+    .filter(([, v]) => v.games >= 3 && v.flagged > 0)
+    .sort((a, b) => b[1].flagged / b[1].games - a[1].flagged / a[1].games)
+    .slice(0, 5)
+    .map(([label, v]) => ({
+      label,
+      kind: 'opening' as const,
+      games: v.games,
+      count: v.flagged,
+      ratePerGame: round2(v.flagged / v.games),
+      exampleGameIds: [...v.perGame]
+        .sort((a, b) => b.flagged - a.flagged || b.endTime - a.endTime)
+        .slice(0, 3)
+        .map((g) => g.id),
+    }));
+}
+
+/**
+ * Winning-position conversion from `analyses.evals`.
+ *
+ * CONVERSION RULE (exact): `evals[i]` is the centipawn eval after ply `i`
+ * (0-based: index 0 is the position after White's 1st move) from the
+ * MOVER's perspective — White to move on even indices, Black on odd
+ * ones. The user's perspective at index `i` is therefore
+ * `evals[i]` when the mover is the user, `-evals[i]` otherwise, i.e.
+ * mover-is-user ⟺ `(i % 2 === 0) === (userColor === 'white')`. A game
+ * counts as "reached a winning position" only if some user-perspective
+ * eval exceeds +300cp; it is then converted / drawn / lost by result.
+ *
+ * In practice this returns null: the only writer (`api/supabase.ts`
+ * `toAnalysisRow`) stores `evals: null` on every row — full per-ply
+ * evals stay local-only — so no analysed game has a usable evals array.
+ * It is NOT estimated from `key_moments`: those hold flagged moves only,
+ * a sparse biased sample that cannot say whether a game ever reached
+ * +300cp. If a future writer populates `evals` under the index
+ * convention above, this computes for real.
+ */
+function computeConversion(
+  analyses: GameAnalysisResult[],
+  evalsByGameId: Map<string, number[] | null>,
+): ArchiveData['conversion'] {
+  let winningPositions = 0;
+  let converted = 0;
+  let drawn = 0;
+  let lost = 0;
+  let usable = 0;
+  for (const game of analyses) {
+    const evals = evalsByGameId.get(game.gameId);
+    if (!evals || evals.length === 0) continue;
+    usable += 1;
+    const userIsWhite = game.playerColor === 'white';
+    let reachedWinning = false;
+    for (let i = 0; i < evals.length; i++) {
+      const evalCp = evals[i];
+      if (typeof evalCp !== 'number' || !Number.isFinite(evalCp)) continue;
+      const moverIsUser = (i % 2 === 0) === userIsWhite;
+      const userEvalCp = moverIsUser ? evalCp : -evalCp;
+      if (userEvalCp > 300) {
+        reachedWinning = true;
+        break;
+      }
+    }
+    if (!reachedWinning) continue;
+    winningPositions += 1;
+    if (game.result === 'win') converted += 1;
+    else if (game.result === 'draw') drawn += 1;
+    else lost += 1;
+  }
+  if (usable === 0) return null;
+  return {
+    winningPositions,
+    converted,
+    drawn,
+    lost,
+    conversionRate:
+      winningPositions > 0 ? round2((converted / winningPositions) * 100) : null,
+  };
+}
+
+function buildArchive(args: {
+  computedAt: string;
+  games: GameRowView[];
+  analyses: GameAnalysisResult[];
+  countsByGameId: Map<string, AnalysisCounts>;
+  evalsByGameId: Map<string, number[] | null>;
+  openingRows: ReturnType<typeof computeOpeningStats>;
+  aim: ReturnType<typeof estimateRatingAim>;
+  totals: { blunders: number; mistakes: number; missedWins: number };
+}): ArchiveData {
+  const { computedAt, games, analyses, countsByGameId, evalsByGameId, openingRows, aim, totals } = args;
+  const gamesTotal = games.length;
+  const gamesAnalysed = analyses.length;
+  const analysedIds = new Set(analyses.map((a) => a.gameId));
+
+  const winLossDraw = (list: GameRowView[]) => {
+    let wins = 0;
+    let draws = 0;
+    for (const g of list) {
+      if (g.result === 'win') wins += 1;
+      else if (g.result === 'draw') draws += 1;
+    }
+    return { wins, draws };
+  };
+  const analysedTotals = (list: GameRowView[]) => {
+    let n = 0;
+    let blunders = 0;
+    let mistakes = 0;
+    let missedWins = 0;
+    for (const g of list) {
+      const c = countsByGameId.get(g.id);
+      if (!c) continue;
+      n += 1;
+      blunders += c.blunders;
+      mistakes += c.mistakes;
+      missedWins += c.missedWins;
+    }
+    return { n, blunders, mistakes, missedWins };
+  };
+
+  // Per time class (all games for games/winRate/currentRating; analysed
+  // games only for the per-game error rates).
+  const perTimeClass: Record<string, ArchivePerTimeClass> = {};
+  const byTimeClass = new Map<string, GameRowView[]>();
+  for (const g of games) {
+    const tc = (g.timeClass || 'rapid').toLowerCase();
+    const list = byTimeClass.get(tc) ?? [];
+    list.push(g);
+    byTimeClass.set(tc, list);
+  }
+  for (const [tc, list] of byTimeClass) {
+    const { wins, draws } = winLossDraw(list);
+    const at = analysedTotals(list);
+    const latestRated = [...list]
+      .filter((g) => g.endTime > 0 && g.playerRating > 0)
+      .sort((a, b) => b.endTime - a.endTime)[0];
+    perTimeClass[tc] = {
+      games: list.length,
+      gamesAnalysed: at.n,
+      winRate: scorePctOf(wins, draws, list.length),
+      blundersPerGame: meanOrNull(at.blunders, at.n),
+      mistakesPerGame: meanOrNull(at.mistakes, at.n),
+      missedWinsPerGame: meanOrNull(at.missedWins, at.n),
+      currentRating: latestRated ? latestRated.playerRating : null,
+    };
+  }
+
+  // Win rate by colour (score %: draws count as half).
+  const winRateByColour = {
+    white: { games: 0, winRate: null as number | null },
+    black: { games: 0, winRate: null as number | null },
+  };
+  for (const color of ['white', 'black'] as const) {
+    const list = games.filter((g) => g.playerColor === color);
+    const { wins, draws } = winLossDraw(list);
+    winRateByColour[color] = { games: list.length, winRate: scorePctOf(wins, draws, list.length) };
+  }
+
+  // All opening lines with >= 3 games (reuses computeOpeningStats, which
+  // already merges analysed games with the unanalysed archive).
+  // avgEvalAfter10Pawns is null for every line today: the per-game
+  // evalAfterMove10Cp is not a stored column, so there is nothing to
+  // average (same evals gap as `conversion`).
+  const openings: ArchiveOpening[] = openingRows
+    .filter((r) => r.games >= 3)
+    .map((r) => ({
+      opening: r.opening,
+      ecoCode: r.ecoCode,
+      color: r.color,
+      games: r.games,
+      scorePct: r.winRate,
+      avgEvalAfter10Pawns: r.avgEvalAfter10Pawns,
+    }));
+
+  // Tilt: games ordered by played_at. "After loss/win" = the blunder rate
+  // of the game immediately following a loss vs following a win.
+  // Games with no played_at cannot be ordered and are skipped here.
+  const ordered = [...games].filter((g) => g.endTime > 0).sort((a, b) => a.endTime - b.endTime);
+  let afterLossBlunders = 0;
+  let afterLossGames = 0;
+  let afterWinBlunders = 0;
+  let afterWinGames = 0;
+  for (let i = 1; i < ordered.length; i++) {
+    const prev = ordered[i - 1];
+    const curr = countsByGameId.get(ordered[i].id);
+    if (!curr) continue;
+    if (prev.result === 'loss') {
+      afterLossBlunders += curr.blunders;
+      afterLossGames += 1;
+    } else if (prev.result === 'win') {
+      afterWinBlunders += curr.blunders;
+      afterWinGames += 1;
+    }
+  }
+  // Late night = played_at hour 22:00–04:59 UTC (played_at is stored as
+  // timestamptz; the hour is read in UTC so the window is the same for
+  // every reader regardless of local timezone).
+  const lateNight = games.filter((g) => {
+    if (g.endTime <= 0) return false;
+    const hour = new Date(g.endTime * 1000).getUTCHours();
+    return hour >= 22 || hour < 5;
+  });
+  const lateNightAnalysed = analysedTotals(lateNight);
+  const { wins: lnWins, draws: lnDraws } = winLossDraw(lateNight);
+
+  const topLeaks = computeArchiveTopLeaks(analyses);
+
+  // Beat past self: last 30 days vs 90–120 days ago, relative to now.
+  // `games` counts all games in the window; winRate is over all of them;
+  // blundersPerGame is over the analysed games in the window.
+  const nowMs = Date.parse(computedAt);
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const inWindow = (g: GameRowView, fromMs: number, toMs: number) =>
+    g.endTime > 0 && g.endTime * 1000 >= fromMs && g.endTime * 1000 < toMs;
+  const windowStats = (fromMs: number, toMs: number, label: string): ArchiveWindow => {
+    const list = games.filter((g) => inWindow(g, fromMs, toMs));
+    const { wins, draws } = winLossDraw(list);
+    const at = analysedTotals(list);
+    return {
+      label,
+      games: list.length,
+      winRate: scorePctOf(wins, draws, list.length),
+      blundersPerGame: meanOrNull(at.blunders, at.n),
+    };
+  };
+  const recent = windowStats(nowMs - 30 * DAY_MS, nowMs, 'Last 30 days');
+  const older = windowStats(nowMs - 120 * DAY_MS, nowMs - 90 * DAY_MS, '90–120 days ago');
+  // byOpening: only openings where BOTH windows have >= 3 analysed
+  // games. gamesRecent/gamesOlder are analysed-game counts in each
+  // window; winRate/blunders are computed over those analysed games.
+  // Sorted by blunder-rate improvement (older minus recent) first, so the
+  // lines that improved most come first.
+  const byOpeningMap = new Map<
+    string,
+    {
+      opening: string;
+      color: 'white' | 'black';
+      recent: GameRowView[];
+      older: GameRowView[];
+    }
+  >();
+  const pushWindowGame = (g: GameRowView, which: 'recent' | 'older') => {
+    if (!analysedIds.has(g.id)) return;
+    const key = `${g.playerColor}::${g.opening || 'Standard Game'}`;
+    const entry = byOpeningMap.get(key) ?? {
+      opening: g.opening || 'Standard Game',
+      color: g.playerColor,
+      recent: [],
+      older: [],
+    };
+    entry[which].push(g);
+    byOpeningMap.set(key, entry);
+  };
+  for (const g of games) {
+    if (inWindow(g, nowMs - 30 * DAY_MS, nowMs)) pushWindowGame(g, 'recent');
+    else if (inWindow(g, nowMs - 120 * DAY_MS, nowMs - 90 * DAY_MS)) pushWindowGame(g, 'older');
+  }
+  const byOpening = [...byOpeningMap.values()]
+    .filter((e) => e.recent.length >= 3 && e.older.length >= 3)
+    .map((e) => {
+      const r = analysedTotals(e.recent);
+      const o = analysedTotals(e.older);
+      const rw = winLossDraw(e.recent);
+      const ow = winLossDraw(e.older);
+      return {
+        opening: e.opening,
+        color: e.color,
+        gamesRecent: e.recent.length,
+        gamesOlder: e.older.length,
+        recentBlundersPerGame: meanOrNull(r.blunders, r.n),
+        olderBlundersPerGame: meanOrNull(o.blunders, o.n),
+        recentWinRate: scorePctOf(rw.wins, rw.draws, e.recent.length),
+        olderWinRate: scorePctOf(ow.wins, ow.draws, e.older.length),
+      };
+    })
+    .sort(
+      (a, b) =>
+        (b.olderBlundersPerGame ?? 0) - (b.recentBlundersPerGame ?? 0) -
+        ((a.olderBlundersPerGame ?? 0) - (a.recentBlundersPerGame ?? 0)) ||
+        b.gamesRecent + b.gamesOlder - (a.gamesRecent + a.gamesOlder),
+    )
+    .slice(0, 8);
+
+  const weeklyFocus =
+    topLeaks.length > 0
+      ? {
+          label: topLeaks[0].label,
+          reason: `${topLeaks[0].label} costs ${topLeaks[0].ratePerGame} flagged moves per game across ${topLeaks[0].games} games — drill it this week.`,
+        }
+      : null;
+
+  return {
+    computedAt,
+    gamesTotal,
+    gamesAnalysed,
+    currentRating: aim.currentRating,
+    aimRating: aim.aimRating,
+    aimDelta: aim.aimDelta,
+    horizonWeeks: aim.horizonWeeks,
+    confidence: aim.confidence,
+    aimReasons: aim.reasons,
+    ratingTrendPerMonth: aim.trend.perMonth,
+    gamesPerWeek: aim.trend.gamesPerWeek,
+    blundersPerGame: meanOrNull(totals.blunders, gamesAnalysed),
+    mistakesPerGame: meanOrNull(totals.mistakes, gamesAnalysed),
+    missedWinsPerGame: meanOrNull(totals.missedWins, gamesAnalysed),
+    perTimeClass,
+    winRateByColour,
+    openings,
+    topLeaks,
+    tilt: {
+      afterLossBlundersPerGame: meanOrNull(afterLossBlunders, afterLossGames),
+      afterWinBlundersPerGame: meanOrNull(afterWinBlunders, afterWinGames),
+      lateNightWinRate: scorePctOf(lnWins, lnDraws, lateNight.length),
+      lateNightGames: lateNight.length,
+      lateNightBlundersPerGame: meanOrNull(lateNightAnalysed.blunders, lateNightAnalysed.n),
+    },
+    conversion: computeConversion(analyses, evalsByGameId),
+    // No time-pressure counters are stored in the analyses table.
+    timePressure: { share: null },
+    beatPastSelf: { recent, older, byOpening },
+    recent30d: recent,
+    weeklyFocus,
+  };
+}
+
 function buildPlayerProfile(
   uid: string,
   username: string | null,
   agg: AggregatesData,
+  archive: ArchiveData,
 ): PlayerProfileData {
   return {
     userId: uid,
@@ -359,6 +845,7 @@ function buildPlayerProfile(
     timePressureShare: agg.timePressureShare,
     missedWinRate: agg.missedWinRate,
     gamesAnalysed: agg.gamesAnalysed,
+    archive,
   };
 }
 
@@ -371,8 +858,8 @@ export async function recomputeAggregates(uid: string): Promise<{
   profile: PlayerProfileData;
 }> {
   const [gameRows, analysisRows, existingAgg] = await Promise.all([
-    fetchAllRows('games', uid, 'played_at.desc'),
-    fetchAllRows('analyses', uid, 'updated_at.desc'),
+    fetchAllRows('games', uid, 'played_at.desc', GAME_COLUMNS),
+    fetchAllRows('analyses', uid, 'updated_at.desc', ANALYSIS_COLUMNS),
     sbGet(
       'aggregates',
       `user_id=eq.${encodeURIComponent(uid)}&select=version&limit=1`,
@@ -387,15 +874,38 @@ export async function recomputeAggregates(uid: string): Promise<{
   const headers = gameViews.map(gameViewToHeader);
 
   const analyses: GameAnalysisResult[] = [];
+  const countsByGameId = new Map<string, AnalysisCounts>();
+  const evalsByGameId = new Map<string, number[] | null>();
   let totalBlunders = 0;
+  let totalMistakes = 0;
   let totalMissedWins = 0;
   for (const row of analysisRows) {
     if (typeof row.game_id !== 'string') continue;
     const game = gamesById.get(row.game_id);
     if (!game) continue;
-    analyses.push(analysisRowToSummary(row, game));
-    totalBlunders += typeof row.blunders === 'number' ? row.blunders : 0;
-    totalMissedWins += typeof row.missed_wins === 'number' ? row.missed_wins : 0;
+    const summary = analysisRowToSummary(row, game);
+    analyses.push(summary);
+    const blunders = typeof row.blunders === 'number' ? row.blunders : 0;
+    const mistakes = typeof row.mistakes === 'number' ? row.mistakes : 0;
+    const missedWins = typeof row.missed_wins === 'number' ? row.missed_wins : 0;
+    totalBlunders += blunders;
+    totalMistakes += mistakes;
+    totalMissedWins += missedWins;
+    countsByGameId.set(row.game_id, {
+      blunders,
+      mistakes,
+      missedWins,
+      flagged: summary.flaggedMoves.length,
+    });
+    // Stored evals are SMALLINT[] from the mover's perspective, or NULL
+    // (today: always NULL — see computeConversion). Kept as-is; a
+    // non-array value is treated as absent rather than guessed at.
+    evalsByGameId.set(
+      row.game_id,
+      Array.isArray(row.evals) && row.evals.every((v) => typeof v === 'number')
+        ? (row.evals as number[])
+        : null,
+    );
   }
   const gamesAnalysed = analyses.length;
 
@@ -482,7 +992,17 @@ export async function recomputeAggregates(uid: string): Promise<{
     })),
     repertoire,
   };
-  const profile = buildPlayerProfile(uid, username, aggregates);
+  const archive = buildArchive({
+    computedAt,
+    games: gameViews,
+    analyses,
+    countsByGameId,
+    evalsByGameId,
+    openingRows,
+    aim,
+    totals: { blunders: totalBlunders, mistakes: totalMistakes, missedWins: totalMissedWins },
+  });
+  const profile = buildPlayerProfile(uid, username, aggregates, archive);
 
   await sbUpsert(
     'aggregates',
