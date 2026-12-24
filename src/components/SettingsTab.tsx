@@ -82,6 +82,13 @@ interface SettingsTabProps {
       no rows fetched). Called when Settings opens so the cloud figures
       show the real library, not the known-ids cache size. */
   onRefreshCloudCounts: () => Promise<void>;
+  /** True once a cloud figure is available (exact server counts, or the
+      stored full-archive summary). While false the cloud card shows a
+      "couldn't be loaded — retry" state instead of the known-ids cache
+      size, which is not the cloud total. */
+  cloudCountsReady: boolean;
+  /** Last `counts` failure, if any (shown only as a retry hint). */
+  cloudCountsError?: string | null;
   onStartArchiveSync: () => Promise<void>;
   onPauseArchiveSync: () => void;
   onResetArchiveCursor: () => Promise<void>;
@@ -152,6 +159,8 @@ export function SettingsTab({
   onSignOut,
   onSyncCloudNow,
   onRefreshCloudCounts,
+  cloudCountsReady,
+  cloudCountsError,
   onStartArchiveSync,
   onPauseArchiveSync,
   onResetArchiveCursor,
@@ -354,7 +363,26 @@ export function SettingsTab({
                 {cloud.userDisplayName || cloud.userEmail}
               </div>
               <div className="text-[#15803D] tabular-nums">
-                {cloud.cloudGamesCount} archived · {cloud.cloudAnalysesCount} analyzed in cloud · Last sync: {formatTimeAgo(cloud.lastSyncAt)}
+                {cloudCountsReady ? (
+                  <>
+                    {cloud.cloudGamesCount.toLocaleString()} archived ·{' '}
+                    {cloud.cloudAnalysesCount.toLocaleString()} analyzed in cloud · Last sync:{' '}
+                    {formatTimeAgo(cloud.lastSyncAt)}
+                  </>
+                ) : (
+                  <>
+                    Cloud library size couldn&apos;t be loaded · Last sync:{' '}
+                    {formatTimeAgo(cloud.lastSyncAt)}{' '}
+                    <button
+                      type="button"
+                      onClick={() => void onRefreshCloudCounts()}
+                      title={cloudCountsError ?? undefined}
+                      className="font-semibold underline underline-offset-2 cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </>
+                )}
               </div>
             </div>
             <button

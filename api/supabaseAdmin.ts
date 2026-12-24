@@ -117,8 +117,16 @@ export async function sbGet(
  * Uses PostgREST `Prefer: count=exact` with `limit=0` and reads the total
  * from the `content-range` response header (`*\/N` when no rows are
  * returned). Callers must always scope `query` to their user's user_id.
- * Returns 0 when the header is absent or unparseable (never throws for a
- * missing header — callers treat 0 as "unknown" and fall back).
+ *
+ * The select list must be a column the table actually has: it used to
+ * be `select=id`, which made PostgREST 400 the `analyses` count
+ * (that table has no `id` column — its key is (user_id, game_id)) and
+ * took the whole `counts` action down with it, so the client kept
+ * showing the known-ids cache size (~502) as the cloud total forever.
+ * `select=*` works for every table and returns no rows with limit=0.
+ * A missing/unparseable header throws instead of returning 0, so a
+ * broken count fails loudly and the client falls back to the stored
+ * archive figure rather than displaying a wrong 0.
  */
 export async function sbCount(table: string, query: string): Promise<number> {
   const config = getConfig();
@@ -126,7 +134,7 @@ export async function sbCount(table: string, query: string): Promise<number> {
   let response: Response;
   try {
     response = await fetch(
-      `${config.baseUrl}/rest/v1/${table}${separator}${query}&select=id&limit=0`,
+      `${config.baseUrl}/rest/v1/${table}${separator}${query}&select=*&limit=0`,
       {
         method: 'GET',
         headers: {
@@ -150,7 +158,10 @@ export async function sbCount(table: string, query: string): Promise<number> {
   }
   const contentRange = response.headers.get('content-range');
   const match = contentRange ? /\/(\d+)\s*$/.exec(contentRange) : null;
-  return match ? Number(match[1]) : 0;
+  if (!match) {
+    throw new Error('Supabase count response was missing the total.');
+  }
+  return Number(match[1]);
 }
 
 /**

@@ -426,6 +426,51 @@ export default function App() {
    * genuinely absent (brand-new user / failed load).
    */
   const [archiveSummaryLoaded, setArchiveSummaryLoaded] = useState(false);
+  /**
+   * Exact Supabase counts from the server `counts` action, set ONLY by
+   * refreshCloudCounts on success. This is the one place the displayed
+   * cloud figures may come from, besides the stored archive summary
+   * below. `cloudStatus.cloudGamesCount` is deliberately NOT a display
+   * figure: it tracks the known-ids cache (only the ids a sync touched,
+   * ~500 after the first-run fill), and showing it as the cloud total
+   * is how the app got stuck on "502" — including the push-success
+   * callbacks that keep overwriting it with the cache size.
+   */
+  const [serverCloudCounts, setServerCloudCounts] = useState<{
+    games: number;
+    analyses: number;
+  } | null>(null);
+  /** Last `counts` failure, if any — surfaced in Settings with a retry. */
+  const [cloudCountsError, setCloudCountsError] = useState<string | null>(null);
+  /**
+   * Cloud figures shown in Settings and the archive-search card. Order:
+   * exact server counts → the stored full-archive summary (Profile
+   * already proves it loads: gamesTotal / gamesAnalysed) → null, in
+   * which case the UI says the count couldn't be loaded and offers a
+   * retry instead of showing a wrong number.
+   */
+  const displayCloudCounts = useMemo(() => {
+    if (serverCloudCounts) {
+      return { games: serverCloudCounts.games, analyses: serverCloudCounts.analyses };
+    }
+    const games = archiveSummary?.gamesTotal ?? archiveSummary?.gamesAnalysed ?? null;
+    const analyses = archiveSummary?.gamesAnalysed ?? null;
+    if (games !== null && analyses !== null) return { games, analyses };
+    return null;
+  }, [serverCloudCounts, archiveSummary]);
+  /**
+   * The `cloud` object Settings receives: sync state from cloudStatus,
+   * but the two counts from displayCloudCounts (0 while none is
+   * available — Settings hides them behind cloudCountsReady).
+   */
+  const cloudStatusForDisplay = useMemo(
+    () => ({
+      ...cloudStatus,
+      cloudGamesCount: displayCloudCounts?.games ?? 0,
+      cloudAnalysesCount: displayCloudCounts?.analyses ?? 0,
+    }),
+    [cloudStatus, displayCloudCounts],
+  );
   const [archiveSync, setArchiveSync] = useState<ArchiveSyncState>({
     running: false,
     currentMonth: '',
@@ -889,26 +934,27 @@ export default function App() {
   }, []);
 
   /**
-   * Replace the Settings cloud figures with the true Supabase counts.
-   * The known-ids sets (used for push dedup) only ever learn the ids a
-   * sync actually touched — 500 after the first-run fill — so they
-   * undercount the real library. The exact counts are cheap (no rows
-   * fetched) and are refreshed after every sync and whenever Settings
-   * opens. Fails soft: on any error the known-ids numbers stay on
-   * screen.
+   * Fetch the true Supabase counts into serverCloudCounts — the only
+   * writer of the displayed cloud figures. The known-ids sets (used for
+   * push dedup) only ever learn the ids a sync actually touched — 500
+   * after the first-run fill — so they undercount the real library and
+   * are never shown as the cloud total. The exact counts are cheap (no
+   * rows fetched) and are refreshed after every sync and whenever
+   * Settings opens. On failure the previous counts stay (or, if none
+   * ever loaded, the UI falls back to the stored archive summary and
+   * then to an honest "couldn't load — retry" state); the error is
+   * recorded for Settings instead of failing silently.
    */
   const refreshCloudCounts = useCallback(async () => {
     if (!coachUser) return;
     const res = await fetchCloudCounts();
     if (!res.ok) {
-      console.warn('[ChessCoach] Cloud counts refresh failed, keeping known-ids counts:', res.error);
+      console.warn('[ChessCoach] Cloud counts refresh failed, keeping previous counts:', res.error);
+      setCloudCountsError(res.error.message);
       return;
     }
-    setCloudStatus((prev) => ({
-      ...prev,
-      cloudGamesCount: res.data.games,
-      cloudAnalysesCount: res.data.analyses,
-    }));
+    setServerCloudCounts({ games: res.data.games, analyses: res.data.analyses });
+    setCloudCountsError(null);
   }, [coachUser]);
 
   /**
@@ -4430,7 +4476,7 @@ export default function App() {
             <ArchiveSearchPanel
               isSignedIn={coachUser !== null}
               isOnline={typeof navigator === 'undefined' ? true : navigator.onLine}
-              totalGamesCount={Math.max(cloudStatus.cloudGamesCount, totalGamesCount)}
+              totalGamesCount={displayCloudCounts?.games ?? 0}
               pinnedIds={pinnedGameIds}
               openingGameId={archiveOpeningGameId}
               onTogglePin={(hit) => void handleToggleArchivePin(hit)}
@@ -4520,7 +4566,7 @@ export default function App() {
               />
             ) : (
               <>
-                <SummaryMetrics summary={summary} isAnalyzing={isAnalyzing} archive={archiveSummary} />
+                <SummaryMetrics summary={summary} isAnalyzing={isAnalyzing} archive={archiveSummary} archiveLoading={!archiveSummaryLoaded} />
 
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                   <div className="lg:col-span-7 min-w-0">
@@ -4705,7 +4751,9 @@ export default function App() {
             autoOpenLastGame={autoOpenLastGame}
             lichessUsername={lichessUsername}
             lastAutoSyncAt={lastAutoSyncAt}
-            cloud={cloudStatus}
+            cloud={cloudStatusForDisplay}
+            cloudCountsReady={displayCloudCounts !== null}
+            cloudCountsError={cloudCountsError}
             archive={archiveSync}
             onUsernameChange={handleUsernameChange}
             onLichessUsernameChange={handleLichessUsernameChange}

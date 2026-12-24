@@ -14,9 +14,12 @@ interface SummaryMetricsProps {
    * it. `summary` is kept for App compatibility (it still passes the
    * loaded-games summary) but is no longer displayed: when `archive` is
    * null the panel shows the not-loaded state instead of the
-   * loaded-games numbers.
+   * loaded-games numbers. `archiveLoading` tells a still-loading
+   * archive apart from a genuinely absent one, so first open shows
+   * "Loading…" instead of implying the figures failed to load.
    */
   archive?: ArchiveSummary | null;
+  archiveLoading?: boolean;
 }
 
 /**
@@ -28,10 +31,13 @@ interface SummaryMetricsProps {
  * Slice B: both figures now come from the full archive, not the loaded
  * games.
  */
-export function SummaryMetrics({ summary: _summary, isAnalyzing: _isAnalyzing, archive = null }: SummaryMetricsProps) {
+export function SummaryMetrics({ summary: _summary, isAnalyzing: _isAnalyzing, archive = null, archiveLoading = false }: SummaryMetricsProps) {
   const gamesAnalysed = archive?.gamesAnalysed ?? archive?.gamesTotal ?? null;
   const blundersPerGame = archive?.blundersPerGame ?? null;
   const hasData = gamesAnalysed !== null && blundersPerGame !== null;
+  const notLoadedNote = archiveLoading
+    ? 'Loading full-archive figures…'
+    : ARCHIVE_NOT_LOADED_MESSAGE;
 
   return (
     <section
@@ -49,7 +55,7 @@ export function SummaryMetrics({ summary: _summary, isAnalyzing: _isAnalyzing, a
             </span>
           </div>
           <div className="mt-1.5 text-xs text-[#6B7280] tabular-nums">
-            {hasData ? formatArchiveLine(archive) : ARCHIVE_NOT_LOADED_MESSAGE}
+            {hasData ? formatArchiveLine(archive) : notLoadedNote}
           </div>
         </div>
 
@@ -63,7 +69,7 @@ export function SummaryMetrics({ summary: _summary, isAnalyzing: _isAnalyzing, a
             </span>
           </div>
           <div className="mt-1.5 text-xs text-[#6B7280] tabular-nums">
-            {hasData ? 'Full archive · excludes positions under −8.00' : ARCHIVE_NOT_LOADED_MESSAGE}
+            {hasData ? 'Full archive · excludes positions under −8.00' : notLoadedNote}
           </div>
         </div>
       </div>
