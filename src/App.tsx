@@ -69,6 +69,13 @@ import {
 } from './services/supabaseSync.ts';
 import { StockfishEngineWorker } from './services/engineWorker.ts';
 import {
+  DEFAULT_BATCH_WORKER_CHOICE,
+  isBatchWorkerChoice,
+  resolveBatchPoolSize,
+  StockfishEnginePool,
+  type BatchWorkerChoice,
+} from './services/enginePool.ts';
+import {
   ANALYSIS_DEPTH,
   analyzeParsedGame,
   classifyMoveNature,
@@ -293,6 +300,11 @@ export default function App() {
   // rating was 1144). Null until fetched, or when no real username is set.
   const [liveRatings, setLiveRatings] = useState<ChessComRatings | null>(null);
   const [analysisScope, setAnalysisScope] = useState<AnalysisScope>(DEFAULT_ANALYSIS_SCOPE);
+  // Parallel batch analysis: 'auto' resolves from hardwareConcurrency
+  // (one core left free, max 6 workers); 1/2/4 pin the pool size down for
+  // a weak machine or a hot laptop. Local device preference, not cloud.
+  const [batchWorkerChoice, setBatchWorkerChoice] =
+    useState<BatchWorkerChoice>(DEFAULT_BATCH_WORKER_CHOICE);
   const [gameResults, setGameResults] = useState<GameAnalysisResult[]>([]);
   const [storedGames, setStoredGames] = useState<Record<string, StoredGameHeader>>({});
   const [explanations, setExplanations] = useState<Record<string, MoveExplanation>>({});
@@ -393,6 +405,7 @@ export default function App() {
   const [isLoadingMoreGames, setIsLoadingMoreGames] = useState(false);
 
   const engineRef = useRef<StockfishEngineWorker | null>(null);
+  const batchPoolRef = useRef<StockfishEnginePool | null>(null);
   const coachEngineRef = useRef<StockfishEngineWorker | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
@@ -448,6 +461,7 @@ export default function App() {
       getGameHeadersPage(LIBRARY_PAGE_SIZE, 0),
       getAnalysisPage(LIBRARY_PAGE_SIZE, 0),
       getCounts(),
+      getMeta<string>('batch_worker_choice'),
     ]);
     const [
       storedUser,
@@ -471,6 +485,7 @@ export default function App() {
       firstGamePage,
       firstAnalysisPage,
       counts,
+      storedBatchWorkerChoice,
     ] = [
       valueOf(results[0], 'username'),
       valueOf(results[1], 'analysis_scope'),
@@ -493,9 +508,13 @@ export default function App() {
       valueOf(results[18], 'games'),
       valueOf(results[19], 'analyses'),
       valueOf(results[20], 'counts'),
+      valueOf(results[21], 'batch_worker_choice'),
     ];
 
     if (storedUser) setUsername(storedUser);
+    if (isBatchWorkerChoice(storedBatchWorkerChoice)) {
+      setBatchWorkerChoice(storedBatchWorkerChoice);
+    }
     if (typeof storedAutoSyncEnabled === 'boolean') setAutoSyncEnabled(storedAutoSyncEnabled);
     if (typeof storedAutoSyncAnalyze === 'boolean') setAutoSyncAnalyze(storedAutoSyncAnalyze);
     if (typeof storedAutoOpenLastGame === 'boolean') setAutoOpenLastGame(storedAutoOpenLastGame);
@@ -638,6 +657,7 @@ export default function App() {
       chatAbortRef.current?.abort();
       archiveAbortRef.current?.abort();
       engineRef.current?.terminate();
+      batchPoolRef.current?.terminateAll();
       coachEngineRef.current?.terminate();
     };
   }, [hydrateFromDb]);
@@ -771,6 +791,11 @@ export default function App() {
   const handleLichessUsernameChange = useCallback((value: string) => {
     setLichessUsername(value);
     void setMeta('lichess_username', value);
+  }, []);
+
+  const handleBatchWorkerChoiceChange = useCallback((value: BatchWorkerChoice) => {
+    setBatchWorkerChoice(value);
+    void setMeta('batch_worker_choice', value);
   }, []);
 
   const saveKnownCloudCache = useCallback(async (uid: string, syncedAt?: number) => {
@@ -1331,6 +1356,9 @@ export default function App() {
   const handleStop = useCallback(() => {
     abortControllerRef.current?.abort();
     void engineRef.current?.stop();
+    // Aborting the shared signal rejects every in-flight batch game;
+    // terminating the pool as well guarantees no worker keeps searching.
+    batchPoolRef.current?.terminateAll();
   }, []);
 
   // Main analysis pipeline (fetches games, runs Stockfish depth 12, caches in IndexedDB, saves snapshot)
@@ -1785,6 +1813,18 @@ export default function App() {
   // saving, the UI (every 5) and cloud (every 15) flushes, abort handling
   // and the done/cancelled/error progress. There is deliberately only one
   // engine path — both flows read identically apart from the labels.
+  //
+  // Parallelism: N independent StockfishEngineWorker instances (one per
+  // Web Worker) in a StockfishEnginePool, each analysing a different game
+  // concurrently. Analysis itself is unchanged — analyzeParsedGame still
+  // runs at depth 12 with the same before/after evals and classification.
+  // The supply is serialised (one next() at a time) so the archived and
+  // Supabase chunked suppliers — neither of which is re-entrant — hand
+  // out each game exactly once. Finished games are saved through a single
+  // serialised finish chain, so analyzedCount, the UI merge, and the
+  // 15-game cloud flush can never double-count or interleave. A crash
+  // recycles only the failed slot; stopping aborts the shared signal,
+  // which rejects every in-flight game, then terminates the whole pool.
   const runBatchAnalysis = useCallback(
     async (opts: {
       kind: 'archived' | 'supabase';
@@ -1800,11 +1840,12 @@ export default function App() {
       const batchWord = kind === 'archived' ? 'Archived' : 'Supabase';
       const errorTitle =
         kind === 'archived' ? 'Archived analysis failed' : 'Supabase analysis failed';
+      const poolSize = resolveBatchPoolSize(batchWorkerChoice);
 
       setProgress({
         ...IDLE_PROGRESS,
         phase: 'initializing_engine',
-        message: `Loading Stockfish for ${totalGames.toLocaleString()} ${gamesWord} games...`,
+        message: `Loading Stockfish (${poolSize} worker${poolSize === 1 ? '' : 's'}) for ${totalGames.toLocaleString()} ${gamesWord} games...`,
         totalGames,
         percent: 2,
       });
@@ -1816,9 +1857,46 @@ export default function App() {
       let mergedMap: Map<string, GameAnalysisResult> | null = null;
       let analyzedCount = 0;
       let skippedCount = 0;
-      let completedMoves = 0;
+      let finishedMoves = 0;
+      let dispatchCounter = 0;
       let lastEmit = 0;
       let dirtyUi = false;
+      let fatalError: unknown = null;
+      let superseded = false;
+
+      const pool = new StockfishEnginePool(poolSize);
+      batchPoolRef.current = pool;
+
+      // Serialised supply: concurrent workers must never call supply.next()
+      // at the same time (the Supabase supplier fetches 100-game chunks
+      // into a shared queue; the archived supplier advances a shared
+      // index). Chaining guarantees each game is handed out exactly once.
+      let supplyChain: Promise<void> = Promise.resolve();
+      const nextGame = (): Promise<{ done: boolean; record: StoredGameRecord | null }> => {
+        const p = supplyChain.then(() => supply.next());
+        supplyChain = p.then(
+          () => undefined,
+          () => undefined,
+        );
+        return p;
+      };
+
+      // Serialised finish: saving a result, merging it into the UI map,
+      // counting it, and flushing the cloud buffer must happen one game at
+      // a time, in completion order. A failed save is fatal: it is
+      // recorded, the batch is aborted, and the error is rethrown after
+      // every worker has settled.
+      let finishChain: Promise<void> = Promise.resolve();
+      const finishGame = (task: () => Promise<void>): Promise<void> => {
+        const p = finishChain.then(task);
+        finishChain = p.then(
+          () => undefined,
+          (err) => {
+            if (fatalError === null) fatalError = err;
+          },
+        );
+        return p;
+      };
 
       const flushCloudBuffer = () => {
         if (!coachUser || cloudBuffer.length === 0) return;
@@ -1852,127 +1930,211 @@ export default function App() {
         setGameResults(Array.from(mergedMap.values()).sort((a, b) => b.endTime - a.endTime));
       };
 
-      try {
-        if (!engineRef.current) {
-          engineRef.current = new StockfishEngineWorker();
+      // In-flight games, keyed by dispatch index, for aggregate progress.
+      const inFlight = new Map<
+        number,
+        { moveIndex: number; totalMoves: number; san: string; opponent: string }
+      >();
+
+      const reportProgress = () => {
+        const now = Date.now();
+        if (now - lastEmit < 150) return;
+        lastEmit = now;
+        let fracSum = 0;
+        let inFlightMoves = 0;
+        let latest: { moveIndex: number; totalMoves: number; san: string; opponent: string } | null =
+          null;
+        for (const entry of inFlight.values()) {
+          fracSum += entry.totalMoves > 0 ? (entry.moveIndex - 1) / entry.totalMoves : 0;
+          inFlightMoves += entry.totalMoves;
+          latest = entry;
         }
-        await engineRef.current.init();
+        const doneFrac = (analyzedCount + fracSum) / Math.max(1, totalGames);
+        setProgress({
+          phase: 'analyzing',
+          message:
+            latest && latest.moveIndex > 0
+              ? `${gameWord} ${analyzedCount + inFlight.size}/${totalGames} in progress (${pool.liveSize()} workers): move ${latest.moveIndex}/${latest.totalMoves} (${latest.san})`
+              : `${gameWord} ${analyzedCount + inFlight.size}/${totalGames} in progress (${pool.liveSize()} workers)`,
+          currentGameIndex: Math.min(totalGames, analyzedCount + inFlight.size),
+          totalGames,
+          currentGameOpponent: latest?.opponent ?? '',
+          currentMoveIndex: latest?.moveIndex ?? 0,
+          totalMovesInGame: latest?.totalMoves ?? 0,
+          completedSteps: finishedMoves,
+          totalSteps: finishedMoves + inFlightMoves,
+          percent: Math.min(99, 2 + doneFrac * 98),
+          cachedCount: 0,
+        });
+      };
 
-        mergedMap = new Map<string, GameAnalysisResult>(
-          gameResults.map((g) => [g.gameId, g]),
-        );
+      const parseRecord = (rec: StoredGameRecord) => {
+        const playerSide = {
+          username: rec.username,
+          rating: rec.playerRating,
+          result: rec.result === 'win' ? 'win' : rec.result === 'draw' ? 'agreed' : 'resigned',
+        };
+        const oppSide = {
+          username: rec.opponent,
+          rating: rec.opponentRating,
+          result: rec.result === 'win' ? 'resigned' : rec.result === 'draw' ? 'agreed' : 'win',
+        };
+        const synthRaw: ChessComRawGame = {
+          url: rec.url,
+          pgn: rec.pgn,
+          end_time: rec.endTime,
+          time_class: rec.timeClass,
+          rules: 'chess',
+          eco: rec.ecoCode,
+          white: rec.playerColor === 'white' ? playerSide : oppSide,
+          black: rec.playerColor === 'black' ? playerSide : oppSide,
+        };
+        const parsed = parseGameForAnalysis(synthRaw, rec.username);
+        if (!parsed) return null;
+        parsed.gameId = rec.gameId;
+        return parsed;
+      };
 
-        for (let gIdx = 0; ; gIdx++) {
-          if (controller.signal.aborted) throw new DOMException('Analysis aborted', 'AbortError');
-          const { done, record: rec } = await supply.next();
-          if (done) break;
+      // One worker loop per pool slot. Each loop owns its slot for the
+      // whole batch, so the 15-game recycle and crash recovery are
+      // per-slot and never disturb the other workers.
+      const runWorker = async (slot: number): Promise<void> => {
+        for (;;) {
+          if (controller.signal.aborted || fatalError !== null || superseded) return;
+          let next: { done: boolean; record: StoredGameRecord | null };
+          try {
+            next = await nextGame();
+          } catch (supplyErr) {
+            if (supplyErr instanceof DOMException && supplyErr.name === 'AbortError') {
+              throw supplyErr;
+            }
+            if (fatalError === null) fatalError = supplyErr;
+            controller.abort();
+            return;
+          }
+          if (next.done) return;
+          const rec = next.record;
           if (!rec || !rec.pgn) {
             skippedCount += 1;
             continue;
           }
-          const playerSide = {
-            username: rec.username,
-            rating: rec.playerRating,
-            result: rec.result === 'win' ? 'win' : rec.result === 'draw' ? 'agreed' : 'resigned',
-          };
-          const oppSide = {
-            username: rec.opponent,
-            rating: rec.opponentRating,
-            result: rec.result === 'win' ? 'resigned' : rec.result === 'draw' ? 'agreed' : 'win',
-          };
-          const synthRaw: ChessComRawGame = {
-            url: rec.url,
-            pgn: rec.pgn,
-            end_time: rec.endTime,
-            time_class: rec.timeClass,
-            rules: 'chess',
-            eco: rec.ecoCode,
-            white: rec.playerColor === 'white' ? playerSide : oppSide,
-            black: rec.playerColor === 'black' ? playerSide : oppSide,
-          };
-          const parsed = parseGameForAnalysis(synthRaw, rec.username);
+          const parsed = parseRecord(rec);
           if (!parsed) {
             skippedCount += 1;
             continue;
           }
-          parsed.gameId = rec.gameId;
+          const dispatchIdx = ++dispatchCounter;
 
-          if (analyzedCount > 0 && analyzedCount % ENGINE_RECYCLE_INTERVAL === 0) {
-            engineRef.current?.terminate();
-            engineRef.current = new StockfishEngineWorker();
-            await engineRef.current.init();
+          // Per-worker recycle every 15 games on this slot only.
+          if (
+            pool.gamesDone(slot) > 0 &&
+            pool.gamesDone(slot) % ENGINE_RECYCLE_INTERVAL === 0
+          ) {
+            try {
+              await pool.recycleSlot(slot);
+            } catch {
+              // Fresh engine would not start: this slot is dead; the
+              // batch continues on the remaining workers.
+              skippedCount += 1;
+              return;
+            }
           }
+          if (!pool.isAlive(slot)) return;
+          const engine = pool.engineFor(slot);
 
-          const engine = engineRef.current;
-          if (!engine) throw new Error('Stockfish worker missing.');
+          inFlight.set(dispatchIdx, {
+            moveIndex: 0,
+            totalMoves: parsed.playerMoves.length,
+            san: '',
+            opponent: parsed.opponent,
+          });
           let pendingFullEval: GameFullEvalRecord | null = null;
-          const baseMoves = completedMoves;
-
           let result: GameAnalysisResult;
           try {
             result = await analyzeParsedGame(parsed, engine, controller.signal, {
               onMoveProgress: (moveIndex, totalMovesInGame, san) => {
-                const now = Date.now();
-                if (moveIndex !== 1 && moveIndex !== totalMovesInGame && now - lastEmit < 150) return;
-                lastEmit = now;
-                const frac = totalMovesInGame > 0 ? (moveIndex - 1) / totalMovesInGame : 0;
-                setProgress({
-                  phase: 'analyzing',
-                  message: `${gameWord} ${gIdx + 1}/${totalGames}: move ${moveIndex}/${totalMovesInGame} (${san})`,
-                  currentGameIndex: gIdx + 1,
-                  totalGames,
-                  currentGameOpponent: parsed.opponent,
-                  currentMoveIndex: moveIndex,
-                  totalMovesInGame,
-                  completedSteps: baseMoves + moveIndex - 1,
-                  totalSteps: baseMoves + totalMovesInGame,
-                  percent: Math.min(99, 2 + ((gIdx + frac) / totalGames) * 98),
-                  cachedCount: 0,
-                });
+                const entry = inFlight.get(dispatchIdx);
+                if (entry) {
+                  entry.moveIndex = moveIndex;
+                  entry.totalMoves = totalMovesInGame;
+                  entry.san = san;
+                }
+                reportProgress();
               },
               onFullEvalReady: (fe) => {
                 pendingFullEval = fe;
               },
             });
           } catch (gameErr) {
+            inFlight.delete(dispatchIdx);
             if (gameErr instanceof DOMException && gameErr.name === 'AbortError') {
               throw gameErr;
             }
-            // Recover WASM worker if one game stalled/crashed so the batch keeps moving
-            engineRef.current?.terminate();
-            engineRef.current = new StockfishEngineWorker();
-            await engineRef.current.init();
+            // Recover the WASM worker if one game stalled/crashed so the
+            // batch keeps moving — recycle only the failed slot.
+            try {
+              await pool.recycleSlot(slot);
+            } catch {
+              return;
+            }
             skippedCount += 1;
             continue;
           }
+          inFlight.delete(dispatchIdx);
 
-          completedMoves += parsed.playerMoves.length;
-          analyzedCount += 1;
-          if (abortControllerRef.current !== controller) return;
-
-          await saveAnalysisResult(result);
-          if (pendingFullEval) {
-            try {
-              await saveGameFullEval(pendingFullEval);
-              setFullEvalVersion((v) => v + 1);
-            } catch {
-              // ignore
-            }
+          try {
+            await finishGame(async () => {
+              await saveAnalysisResult(result);
+              if (pendingFullEval) {
+                try {
+                  await saveGameFullEval(pendingFullEval);
+                  setFullEvalVersion((v) => v + 1);
+                } catch {
+                  // ignore
+                }
+              }
+              if (!mergedMap) return;
+              mergedMap.set(result.gameId, result);
+              dirtyUi = true;
+              analyzedCount += 1;
+              finishedMoves += parsed.playerMoves.length;
+              if (analyzedCount % UI_FLUSH_INTERVAL === 0) {
+                flushUiResults();
+              }
+              cloudBuffer.push(result);
+              if (cloudBuffer.length >= CLOUD_BATCH_FLUSH) {
+                flushCloudBuffer();
+              }
+            });
+          } catch (finishErr) {
+            if (fatalError === null) fatalError = finishErr;
+            controller.abort();
+            return;
           }
-
-          mergedMap.set(result.gameId, result);
-          dirtyUi = true;
-          if (analyzedCount % UI_FLUSH_INTERVAL === 0 || gIdx === totalGames - 1) {
-            flushUiResults();
-          }
-
-          cloudBuffer.push(result);
-          if (cloudBuffer.length >= CLOUD_BATCH_FLUSH) {
-            flushCloudBuffer();
+          pool.noteGameDone(slot);
+          if (abortControllerRef.current !== controller) {
+            superseded = true;
+            return;
           }
 
           await new Promise<void>((r) => window.setTimeout(r, 0));
         }
+      };
+
+      try {
+        await pool.init();
+
+        mergedMap = new Map<string, GameAnalysisResult>(
+          gameResults.map((g) => [g.gameId, g]),
+        );
+
+        const workers = Array.from({ length: pool.liveSize() }, (_, i) => runWorker(i));
+        await Promise.allSettled(workers);
+        if (fatalError !== null) throw fatalError;
+        if (controller.signal.aborted) {
+          throw new DOMException('Analysis aborted', 'AbortError');
+        }
+        if (superseded) return;
 
         flushUiResults();
         flushCloudBuffer();
@@ -2008,12 +2170,14 @@ export default function App() {
         });
         setProgress(IDLE_PROGRESS);
       } finally {
+        pool.terminateAll();
+        batchPoolRef.current = null;
         if (abortControllerRef.current === controller) {
           abortControllerRef.current = null;
         }
       }
     },
-    [coachUser, gameResults, markActivity, pushOrQueue],
+    [batchWorkerChoice, coachUser, gameResults, markActivity, pushOrQueue],
   );
 
   // Analyze a configurable batch (100..1000 or all) of unanalyzed archived games from local IndexedDB
@@ -4077,6 +4241,8 @@ export default function App() {
             onStartArchiveSync={handleStartArchiveSync}
             onPauseArchiveSync={handlePauseArchiveSync}
             onResetArchiveCursor={handleResetArchiveCursor}
+            batchWorkerChoice={batchWorkerChoice}
+            onBatchWorkerChoiceChange={handleBatchWorkerChoiceChange}
             onAnalyzeArchivedBatch={handleAnalyzeArchivedBatch}
             onAnalyzeSupabaseBatch={handleAnalyzeSupabaseBatch}
             onExportData={handleExportData}

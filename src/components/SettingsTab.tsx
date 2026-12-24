@@ -20,6 +20,10 @@ import {
   getCloudPullCapWarning,
   type CloudPullCapWarning,
 } from '../services/cloudSync.ts';
+import {
+  resolveBatchPoolSize,
+  type BatchWorkerChoice,
+} from '../services/enginePool.ts';
 
 export type AnalysisScope = 'last_3_months' | 'last_1_month' | 'last_20' | 'last_50' | 'last_100';
 
@@ -77,6 +81,8 @@ interface SettingsTabProps {
   onStartArchiveSync: () => Promise<void>;
   onPauseArchiveSync: () => void;
   onResetArchiveCursor: () => Promise<void>;
+  batchWorkerChoice: BatchWorkerChoice;
+  onBatchWorkerChoiceChange: (value: BatchWorkerChoice) => void;
   onAnalyzeArchivedBatch: (batchLimit: number | null) => Promise<void>;
   onAnalyzeSupabaseBatch: (batchLimit: number | null) => Promise<void>;
   onExportData: () => Promise<void>;
@@ -136,6 +142,8 @@ export function SettingsTab({
   onStartArchiveSync,
   onPauseArchiveSync,
   onResetArchiveCursor,
+  batchWorkerChoice,
+  onBatchWorkerChoiceChange,
   onAnalyzeArchivedBatch,
   onAnalyzeSupabaseBatch,
   onExportData,
@@ -461,6 +469,36 @@ export function SettingsTab({
                 </button>
               )}
             </div>
+          </div>
+
+          {/* Parallel batch workers: one Stockfish engine per worker, one
+              game per worker, same depth-12 analysis. Applies to both the
+              archived and the Supabase batch buttons below. */}
+          <div className="rounded-lg bg-[#FAF9F7] border border-[#E5E5E0] px-3 py-2.5 space-y-1.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-[#14171A]">Batch analysis workers</span>
+              <select
+                aria-label="Batch analysis workers"
+                value={batchWorkerChoice}
+                disabled={isAnalyzing}
+                onChange={(e) =>
+                  onBatchWorkerChoiceChange(e.target.value as BatchWorkerChoice)
+                }
+                className="h-7 px-2 rounded-md bg-white border border-[#D1D5DB] text-xs text-[#14171A] disabled:opacity-50"
+              >
+                <option value="auto">
+                  Auto ({resolveBatchPoolSize('auto')} workers)
+                </option>
+                <option value="1">1 worker</option>
+                <option value="2">2 workers</option>
+                <option value="4">4 workers</option>
+              </select>
+            </div>
+            <p className="text-[11px] text-[#6B7280]">
+              Auto uses {resolveBatchPoolSize('auto')} workers on this device (one core left
+              free for the UI, max 6). Lower it to 1–2 if the laptop gets hot or feels
+              slow — it only changes how many games run at once, never the analysis itself.
+            </p>
           </div>
 
           {unanalyzedArchivedCount > 0 && (
