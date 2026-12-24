@@ -24,7 +24,6 @@ import {
   evaluateTechnique,
   type TechniquePlayerMove,
 } from '../services/endgameTechnique.ts';
-import { CctChecklist, type CctState } from './CctChecklist.tsx';
 import { usePromotionPicker } from './PromotionPicker.tsx';
 import {
   PROMOTION_PIECE_NAMES,
@@ -55,10 +54,9 @@ function saveMastered(map: Record<string, boolean>): void {
 
 interface EndgameDrillsPanelProps {
   getEngine: () => StockfishEngineWorker;
-  showCct: boolean;
 }
 
-export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelProps) {
+export function EndgameDrillsPanel({ getEngine }: EndgameDrillsPanelProps) {
   const [categoryFilter, setCategoryFilter] = useState<'all' | EndgameCategory>('all');
   const [mastered, setMastered] = useState<Record<string, boolean>>(() => loadMastered());
   const [selectedId, setSelectedId] = useState<string>(ENDGAME_DRILLS[0].id);
@@ -92,7 +90,6 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
   const [hintArrow, setHintArrow] = useState<{ from: string; to: string; san: string } | null>(
     null,
   );
-  const [cct, setCct] = useState<CctState>({ checks: false, captures: false, threats: false });
   const [playerMoves, setPlayerMoves] = useState<TechniquePlayerMove[]>([]);
   // True only when the finished drill's technique was demonstrated (see
   // finishDrill). A win without the technique leaves this false.
@@ -167,7 +164,6 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
     setBusy(false);
     setError(null);
     setHintArrow(null);
-    setCct({ checks: false, captures: false, threats: false });
   }, []);
 
   useEffect(() => {
@@ -265,8 +261,7 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
       setPlayerMoves(nextTechniqueMoves);
       setHintArrow(null);
       setError(null);
-      setCct({ checks: false, captures: false, threats: false });
-
+  
       // Immediate terminal check after player move.
       if (chess.isCheckmate()) {
         finishDrill(
@@ -609,10 +604,6 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
                 another way finishes the drill but doesn’t master it.
               </p>
             </div>
-          )}
-
-          {showCct && status === 'playing' && (
-            <CctChecklist value={cct} onChange={setCct} />
           )}
 
           {hintArrow && status === 'playing' && (

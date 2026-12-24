@@ -24,6 +24,69 @@ interface ScoutReport {
   topWhiteOpenings: OpeningBucket[];
   topBlackOpenings: OpeningBucket[];
   weakOpenings: Array<OpeningBucket & { color: 'White' | 'Black' }>;
+  /** Openings where the opponent scores worst (3+ games). Results only — NOT engine-checked. */
+  blunderProneLines: Array<OpeningBucket & { color: 'White' | 'Black' }>;
+  /** Lost games that ended fastest, by full moves played. */
+  fastestLosses: Array<{ opening: string; color: 'White' | 'Black'; moves: number; timeClass: string }>;
+  timeClassStats: Array<{ timeClass: string; games: number; winRate: number }>;
+  /** 30-second brief: what to play against them. Empty when there is nothing solid to say. */
+  brief: string[];
+  /** Fewer than 10 games in the sample — the brief is a rough sketch, not a read. */
+  thinData: boolean;
+}
+
+/** Count full moves in a PGN movetext (number of "1." tokens), ignoring header tags. */
+function countFullMoves(pgn: string): number {
+  const movetext = pgn.replace(/^\[.*\]$/gm, '');
+  const matches = movetext.match(/\b\d+\./g);
+  return matches ? matches.length : 0;
+}
+
+function buildBrief(args: {
+  weakWhite: OpeningBucket[];
+  weakBlack: OpeningBucket[];
+  bestWhite: OpeningBucket | null;
+  bestBlack: OpeningBucket | null;
+  weakestTimeClass: { timeClass: string; games: number; winRate: number } | null;
+  thinData: boolean;
+  totalGames: number;
+}): string[] {
+  const lines: string[] = [];
+  if (args.thinData) {
+    lines.push(
+      `Only ${args.totalGames} games in this sample — treat this as a rough sketch, not a read.`,
+    );
+  }
+  // Their weak lines as Black are lines you can steer toward as White, and vice versa.
+  const steerWhite = args.weakBlack[0];
+  if (steerWhite) {
+    lines.push(
+      `As White, steer toward the ${steerWhite.name} — they score ${steerWhite.winRate}% as Black there (${steerWhite.games} games).`,
+    );
+  }
+  const steerBlack = args.weakWhite[0];
+  if (steerBlack) {
+    lines.push(
+      `As Black, steer toward the ${steerBlack.name} — they score ${steerBlack.winRate}% as White there (${steerBlack.games} games).`,
+    );
+  }
+  const avoid = [args.bestWhite, args.bestBlack]
+    .filter((b): b is OpeningBucket => b !== null)
+    .sort((a, b) => b.winRate - a.winRate)[0];
+  if (avoid && avoid.winRate >= 60) {
+    lines.push(
+      `Avoid letting them into the ${avoid.name} — they score ${avoid.winRate}% there (${avoid.games} games).`,
+    );
+  }
+  if (args.weakestTimeClass && args.weakestTimeClass.winRate <= 45) {
+    lines.push(
+      `They are weakest at ${args.weakestTimeClass.timeClass} (${args.weakestTimeClass.winRate}% over ${args.weakestTimeClass.games} games) — prefer that time control if you get the choice.`,
+    );
+  }
+  if (lines.length === 0 || (args.thinData && lines.length === 1)) {
+    lines.push('No clear weak line in this sample — play your main lines and watch the clock.');
+  }
+  return lines;
 }
 
 function parseOpeningFromPgn(game: ChessComRawGame): string {
@@ -68,6 +131,8 @@ function buildReport(
   const blackAcc = { games: 0, wins: 0, draws: 0, losses: 0 };
   const whiteMap = new Map<string, { games: number; wins: number; draws: number; losses: number }>();
   const blackMap = new Map<string, { games: number; wins: number; draws: number; losses: number }>();
+  const timeClassMap = new Map<string, { games: number; wins: number }>();
+  const losses: Array<{ opening: string; color: 'White' | 'Black'; moves: number; timeClass: string }> = [];
 
   for (const g of games) {
     const isWhite = g.white.username.toLowerCase() === lower;
@@ -86,6 +151,21 @@ function buildReport(
     else if (outcome === 'draw') entry.draws += 1;
     else entry.losses += 1;
     map.set(opName, entry);
+
+    const tc = g.time_class ?? 'unknown';
+    const tcEntry = timeClassMap.get(tc) ?? { games: 0, wins: 0 };
+    tcEntry.games += 1;
+    if (outcome === 'win') tcEntry.wins += 1;
+    timeClassMap.set(tc, tcEntry);
+
+    if (outcome === 'loss') {
+      losses.push({
+        opening: opName,
+        color: isWhite ? 'White' : 'Black',
+        moves: countFullMoves(g.pgn ?? ''),
+        timeClass: tc,
+      });
+    }
   }
 
   const finalizeMap = (map: Map<string, { games: number; wins: number; draws: number; losses: number }>): OpeningBucket[] =>
@@ -108,6 +188,46 @@ function buildReport(
     .sort((a, b) => a.winRate - b.winRate || b.games - a.games)
     .slice(0, 6);
 
+  // Blunder-prone lines: needs a bigger sample than the weak-openings list,
+  // and is labelled as results-only in the UI — Chess.com's API gives no
+  // engine verdicts, so a bad score here means "loses a lot", not "blunders".
+  const blunderProneLines = [
+    ...whiteBuckets.map((b) => ({ ...b, color: 'White' as const })),
+    ...blackBuckets.map((b) => ({ ...b, color: 'Black' as const })),
+  ]
+    .filter((b) => b.games >= 3)
+    .sort((a, b) => a.winRate - b.winRate || b.games - a.games)
+    .slice(0, 4);
+
+  const fastestLosses = losses
+    .filter((l) => l.moves > 0)
+    .sort((a, b) => a.moves - b.moves)
+    .slice(0, 3);
+
+  const timeClassStats = Array.from(timeClassMap.entries())
+    .map(([timeClass, s]) => ({
+      timeClass,
+      games: s.games,
+      winRate: s.games > 0 ? Math.round((s.wins / s.games) * 100) : 0,
+    }))
+    .sort((a, b) => b.games - a.games);
+
+  const weakestTimeClass =
+    timeClassStats
+      .filter((s) => s.games >= 3)
+      .sort((a, b) => a.winRate - b.winRate)[0] ?? null;
+
+  const thinData = games.length < 10;
+  const brief = buildBrief({
+    weakWhite: whiteBuckets.filter((b) => b.games >= 2 && b.winRate <= 45),
+    weakBlack: blackBuckets.filter((b) => b.games >= 2 && b.winRate <= 45),
+    bestWhite: whiteBuckets.filter((b) => b.games >= 3)[0] ?? null,
+    bestBlack: blackBuckets.filter((b) => b.games >= 3)[0] ?? null,
+    weakestTimeClass,
+    thinData,
+    totalGames: games.length,
+  });
+
   return {
     username: username.trim(),
     totalGames: games.length,
@@ -123,18 +243,27 @@ function buildReport(
     topWhiteOpenings: whiteBuckets.slice(0, 5),
     topBlackOpenings: blackBuckets.slice(0, 5),
     weakOpenings,
+    blunderProneLines,
+    fastestLosses,
+    timeClassStats,
+    brief,
+    thinData,
   };
 }
 
-export function OpponentScoutPanel() {
+interface OpponentScoutPanelProps {
+  /** Username of the most recent opponent in the user's own games, if any. */
+  lastOpponent?: string | null;
+}
+
+export function OpponentScoutPanel({ lastOpponent }: OpponentScoutPanelProps) {
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<ScoutReport | null>(null);
 
-  const handleScout = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const clean = query.trim();
+  const runScout = async (name: string) => {
+    const clean = name.trim();
     if (!clean) {
       setError('Enter a Chess.com username to scout.');
       return;
@@ -153,6 +282,11 @@ export function OpponentScoutPanel() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleScout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runScout(query);
   };
 
   return (
@@ -183,6 +317,20 @@ export function OpponentScoutPanel() {
           </button>
         </form>
 
+        {lastOpponent && (
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => {
+              setQuery(lastOpponent);
+              void runScout(lastOpponent);
+            }}
+            className="text-xs font-medium text-[#14171A] underline underline-offset-2 hover:text-[#2A2F36] disabled:opacity-50 cursor-pointer"
+          >
+            Scout my last opponent ({lastOpponent})
+          </button>
+        )}
+
         {error && (
           <div role="alert" className="text-xs text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-lg px-3 py-2 flex items-center gap-2">
             <AlertCircle size={13} className="shrink-0" />
@@ -193,6 +341,24 @@ export function OpponentScoutPanel() {
 
       {report && (
         <div className="space-y-5">
+          {/* 30-second brief */}
+          <section className="bg-[#14171A] text-white rounded-xl p-5 space-y-2">
+            <h3 className="text-sm font-semibold">30-second brief — what to play against {report.username}</h3>
+            <ul className="space-y-1.5">
+              {report.brief.map((line) => (
+                <li key={line} className="text-xs text-white/85 leading-relaxed flex gap-2">
+                  <span aria-hidden className="text-[#F5C518]">▸</span>
+                  <span>{line}</span>
+                </li>
+              ))}
+            </ul>
+            {report.thinData && (
+              <p className="text-[11px] text-white/60">
+                Based on only {report.totalGames} recent games — a bigger sample would make this sharper.
+              </p>
+            )}
+          </section>
+
           {/* Overview */}
           <section className="grid grid-cols-2 sm:grid-cols-5 gap-3">
             <div className="bg-white border border-[#E5E5E0] rounded-xl p-4 col-span-2 sm:col-span-1">
@@ -291,6 +457,87 @@ export function OpponentScoutPanel() {
               </ul>
             </section>
           )}
+
+          {/* Blunder-prone lines + fastest losses + time-class weakness */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+            <section className="bg-white border border-[#E5E5E0] rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#E5E5E0] bg-[#FAF9F7] text-xs font-semibold text-[#14171A]">
+                Lines where they collapse
+              </div>
+              {report.blunderProneLines.length === 0 ? (
+                <p className="px-4 py-3 text-xs text-[#6B7280] leading-relaxed">
+                  No opening with 3+ games stands out as a collapse line.
+                </p>
+              ) : (
+                <>
+                  <ul className="divide-y divide-[#EFEFEA]">
+                    {report.blunderProneLines.map((row) => (
+                      <li key={`${row.color}_${row.name}`} className="px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
+                        <span className="text-[#14171A]">
+                          <strong className="font-semibold">{row.name}</strong>{' '}
+                          <span className="text-[#6B7280]">({row.color})</span>
+                        </span>
+                        <span className="font-mono text-[11px] font-semibold text-[#C81E1E] tabular-nums shrink-0">
+                          {row.winRate}% W
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="px-4 py-2 text-[11px] text-[#6B7280] leading-relaxed border-t border-[#EFEFEA]">
+                    Results only — Chess.com&apos;s API gives no engine verdicts, so this means
+                    &ldquo;loses a lot here&rdquo;, not &ldquo;blunders here&rdquo;.
+                  </p>
+                </>
+              )}
+            </section>
+
+            <section className="bg-white border border-[#E5E5E0] rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#E5E5E0] bg-[#FAF9F7] text-xs font-semibold text-[#14171A]">
+                Fastest losses
+              </div>
+              {report.fastestLosses.length === 0 ? (
+                <p className="px-4 py-3 text-xs text-[#6B7280] leading-relaxed">
+                  No lost games with a readable PGN in this sample.
+                </p>
+              ) : (
+                <ul className="divide-y divide-[#EFEFEA]">
+                  {report.fastestLosses.map((row, idx) => (
+                    <li key={`${row.opening}_${idx}`} className="px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
+                      <span className="text-[#14171A]">
+                        <strong className="font-semibold">{row.opening}</strong>{' '}
+                        <span className="text-[#6B7280]">({row.color} · {row.timeClass})</span>
+                      </span>
+                      <span className="font-mono text-[11px] text-[#4B5563] tabular-nums shrink-0">
+                        lost in {row.moves} moves
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            <section className="bg-white border border-[#E5E5E0] rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#E5E5E0] bg-[#FAF9F7] text-xs font-semibold text-[#14171A]">
+                Weakest time control
+              </div>
+              {report.timeClassStats.length === 0 ? (
+                <p className="px-4 py-3 text-xs text-[#6B7280] leading-relaxed">
+                  No time-control data in this sample.
+                </p>
+              ) : (
+                <ul className="divide-y divide-[#EFEFEA]">
+                  {report.timeClassStats.map((row) => (
+                    <li key={row.timeClass} className="px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-[#14171A] capitalize">{row.timeClass}</span>
+                      <span className="font-mono text-[11px] text-[#4B5563] tabular-nums shrink-0">
+                        {row.games}g · {row.winRate}% W
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
         </div>
       )}
     </div>

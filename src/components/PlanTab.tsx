@@ -1,9 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertCircle, ArrowRight, CheckSquare, Loader2, Minus, Square, Target, TrendingDown, TrendingUp } from 'lucide-react';
-import type { LeakDecaySummary, PlanTask, PlanTaskType, WeeklyPlan } from '../types/chess.ts';
+import type { GameAnalysisResult, LeakDecaySummary, PlanTask, PlanTaskType, ProgressSnapshot, PuzzleProgress, StoredGameHeader, WeeklyPlan } from '../types/chess.ts';
 import { THEME_LABELS } from '../services/coachExplanation.ts';
 import { AIM_MIN_GAMES_FOR_ESTIMATE, type AimEstimate } from '../services/aimEstimator.ts';
 import { findUncarriedTasks, validateWeeklyPlan } from '../services/coachLoop.ts';
+import {
+  computeStreak,
+  computeWeeklyCheckIn,
+  dateKeyOfMs,
+  getTrainingLog,
+  type TrainingLog,
+} from '../services/weeklyCheckIn.ts';
+import { WeeklyCheckInPanel } from './WeeklyCheckInPanel.tsx';
 import { getAllPlans } from '../services/db.ts';
 
 interface PlanTabProps {
@@ -16,6 +24,12 @@ interface PlanTabProps {
   isGeneratingReview: boolean;
   planError: string | null;
   showInactivityReminder: boolean;
+  /** Analysed games — blunder / win-rate math for the check-in. */
+  games: GameAnalysisResult[];
+  /** All archived game headers — preferred source for games played. */
+  archivedGames: StoredGameHeader[];
+  puzzleProgress: Record<string, PuzzleProgress>;
+  snapshots: ProgressSnapshot[];
   onGeneratePlan: () => void;
   onGenerateReview: () => void;
   onToggleTask: (dayIndex: number, taskId: string) => void;
@@ -39,6 +53,10 @@ export function PlanTab({
   isGeneratingReview,
   planError,
   showInactivityReminder,
+  games,
+  archivedGames,
+  puzzleProgress,
+  snapshots,
   onGeneratePlan,
   onGenerateReview,
   onToggleTask,
@@ -83,8 +101,57 @@ export function PlanTab({
     [currentPlan, prevPlan],
   );
 
+  // Tranche 1 — weekly coach check-in. The training log loads on mount (the
+  // tab remounts on every visit, so the log is fresh each time). The
+  // check-in and the streak are computed from real data only: games played
+  // and analysed, puzzle attempts, plan tasks, and the training log.
+  const [trainingLog, setTrainingLog] = useState<TrainingLog>({});
+  useEffect(() => {
+    let cancelled = false;
+    void getTrainingLog()
+      .then((log) => {
+        if (!cancelled) setTrainingLog(log);
+      })
+      .catch(() => {
+        if (!cancelled) setTrainingLog({});
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const checkIn = useMemo(
+    () =>
+      computeWeeklyCheckIn({
+        archivedGames,
+        analyses: games,
+        snapshots,
+        currentPlan,
+        prevPlan,
+        trainingLog,
+        puzzleProgress,
+        leakDecay,
+      }),
+    [archivedGames, games, snapshots, currentPlan, prevPlan, trainingLog, puzzleProgress, leakDecay],
+  );
+
+  const streak = useMemo(() => {
+    const active = new Set<string>(Object.keys(trainingLog));
+    for (const g of archivedGames) active.add(dateKeyOfMs(g.endTime * 1000));
+    for (const p of Object.values(puzzleProgress)) active.add(dateKeyOfMs(p.lastAttemptAt));
+    return computeStreak([...active]);
+  }, [trainingLog, archivedGames, puzzleProgress]);
+
   return (
     <div className="space-y-6">
+      <WeeklyCheckInPanel
+        checkIn={checkIn}
+        streak={streak}
+        isGeneratingPlan={isGeneratingPlan}
+        onGeneratePlan={onGeneratePlan}
+        onGoToTrain={onGoToTrain}
+      />
+
       {showInactivityReminder && (
         <div className="bg-[#FFFBEB] border border-[#FDE68A] rounded-xl p-4 text-xs text-[#92400E] flex flex-wrap items-center justify-between gap-2">
           <span>

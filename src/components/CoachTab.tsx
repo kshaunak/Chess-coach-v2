@@ -5,6 +5,7 @@ import { POSITION_QUESTION_DEPTH, POSITION_QUESTION_MULTIPV } from '../config.ts
 import type { ChatMessage, GameAnalysisResult, MultiPvLine, ThoughtNoteRecord } from '../types/chess.ts';
 import type { PlayerCoachContext } from '../services/coachExplanation.ts';
 import { WeeklyPrescriptionPanel } from './WeeklyPrescriptionPanel.tsx';
+import { TiltCoachPanel } from './TiltCoachPanel.tsx';
 
 interface CoachTabProps {
   messages: ChatMessage[];
@@ -105,6 +106,9 @@ export function CoachTab({
         thoughtNotes={thoughtNotes}
         onNavigateTab={onNavigateTab}
       />
+
+      {/* Tranche 2: time & tilt coaching, grounded in analysed games. */}
+      <TiltCoachPanel games={games} />
 
       <div className="bg-white border border-[#E5E5E0] rounded-xl overflow-hidden flex flex-col min-h-[560px]">
       {/* Header */}

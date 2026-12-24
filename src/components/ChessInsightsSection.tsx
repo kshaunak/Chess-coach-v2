@@ -1,13 +1,4 @@
 import { useMemo } from 'react';
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import type { GameAnalysisResult } from '../types/chess.ts';
 
 interface ChessInsightsSectionProps {
@@ -202,133 +193,16 @@ export function ChessInsightsSection({ games }: ChessInsightsSectionProps) {
     };
   }, [games]);
 
-  if (!insights) return null;
+  if (!insights || insights.takeaways.length === 0) return null;
 
   return (
-    <section className="space-y-4">
-      <div className="bg-white border border-[#E5E5E0] rounded-xl p-5 space-y-4">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <div>
-            <h3 className="text-sm font-semibold text-[#14171A]">Chess insights</h3>
-            <p className="text-xs text-[#6B7280] mt-0.5">
-              Auto-calculated from your {insights.totalGames} analyzed games — zero extra steps needed.
-            </p>
-          </div>
-          <div className="text-xs font-mono tabular-nums text-[#5C6470]">
-            {insights.totalWins}W · {insights.totalDraws}D · {insights.totalLosses}L ({insights.overallWinRate}% win)
-          </div>
-        </div>
-
-        {/* Summary strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-[#EFEFEA]">
-          <div>
-            <div className="text-[11px] text-[#6B7280]">Active days</div>
-            <div className="font-mono text-xl font-bold text-[#14171A] tabular-nums">
-              {insights.activeDays}
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-[#6B7280]">Longest play streak</div>
-            <div className="font-mono text-xl font-bold text-[#14171A] tabular-nums">
-              {insights.longestStreak}d
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-[#6B7280]">As White</div>
-            <div className="font-mono text-xl font-bold text-[#14171A] tabular-nums">
-              {insights.whiteStats.winRate}% W
-            </div>
-            <div className="text-[10px] font-mono text-[#6B7280] tabular-nums">
-              {insights.whiteStats.games}g · {insights.whiteStats.blundersPerGame} bl/g
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-[#6B7280]">As Black</div>
-            <div className="font-mono text-xl font-bold text-[#14171A] tabular-nums">
-              {insights.blackStats.winRate}% W
-            </div>
-            <div className="text-[10px] font-mono text-[#6B7280] tabular-nums">
-              {insights.blackStats.games}g · {insights.blackStats.blundersPerGame} bl/g
-            </div>
-          </div>
-        </div>
-
-        {insights.takeaways.length > 0 && (
-          <div className="pt-3 border-t border-[#EFEFEA] space-y-1 text-xs text-[#374151]">
-            {insights.takeaways.map((line, i) => (
-              <p key={i}>{line}</p>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Charts grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="bg-white border border-[#E5E5E0] rounded-xl p-5">
-          <h4 className="text-sm font-semibold text-[#14171A] mb-3">
-            Win rate by time of day
-          </h4>
-          {insights.todStats.length === 0 ? (
-            <p className="text-xs text-[#6B7280]">Not enough games yet.</p>
-          ) : (
-            <div className="h-[220px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={insights.todStats} margin={{ left: -12, right: 12 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#EFEFEA" />
-                  <XAxis dataKey="label" tick={{ fontSize: 11 }} />
-                  <YAxis domain={[0, 100]} unit="%" tick={{ fontSize: 11 }} />
-                  <Tooltip />
-                  <Bar dataKey="winRate" name="Win %" fill="#81B64C" radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </div>
-
-        <div className="bg-white border border-[#E5E5E0] rounded-xl p-5">
-          <h4 className="text-sm font-semibold text-[#14171A] mb-3">
-            Win rate by day of week
-          </h4>
-          <div className="h-[220px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={insights.dowStats} margin={{ left: -12, right: 12 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#EFEFEA" />
-                <XAxis dataKey="label" tick={{ fontSize: 11 }} />
-                <YAxis domain={[0, 100]} unit="%" tick={{ fontSize: 11 }} />
-                <Tooltip />
-                <Bar dataKey="winRate" name="Win %" fill="#14171A" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-      </div>
-
-      {/* Opponent rating brackets */}
-      {insights.oppStats.length > 0 && (
-        <div className="bg-white border border-[#E5E5E0] rounded-xl p-5">
-          <h4 className="text-sm font-semibold text-[#14171A] mb-3">
-            Results by opponent rating
-          </h4>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-            {insights.oppStats.map((b) => (
-              <div
-                key={b.label}
-                className="rounded-lg bg-[#FAF9F7] border border-[#EFEFEA] px-3.5 py-2.5 flex items-center justify-between gap-2"
-              >
-                <div>
-                  <div className="font-semibold text-[#14171A]">{b.label}</div>
-                  <div className="text-[11px] text-[#6B7280] font-mono tabular-nums">
-                    {b.games} games · {b.blundersPerGame} bl/g
-                  </div>
-                </div>
-                <div className="font-mono text-base font-bold text-[#14171A] tabular-nums">
-                  {b.winRate}% W
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+    <section className="bg-white border border-[#E5E5E0] rounded-xl p-5 space-y-1">
+      <h3 className="text-sm font-semibold text-[#14171A]">What to fix next</h3>
+      {insights.takeaways.map((line, idx) => (
+        <p key={idx} className="text-xs leading-relaxed text-[#374151]">
+          {line}
+        </p>
+      ))}
     </section>
   );
 }

@@ -34,19 +34,11 @@ const LEGACY_LOCALSTORAGE_KEY = 'chess_coach_analysis_cache_v1';
  * separate and intentionally broader.)
  */
 export const APP_LOCALSTORAGE_KEYS = [
-  'chess_coach_analysis_cache_v1', // legacy analysis cache (also cacheService)
-  'chess_coach_daily_streak_v1', // DailyAndVisionPanel daily streak
-  'chess_coach_coords_best_v1', // DailyAndVisionPanel coords best
   'chess_coach_endgame_mastered_v1', // EndgameDrillsPanel
-  'chess_coach_lessons_done_v1', // InteractiveLessonsPanel
   'chess_coach_repertoire_mastery_v1', // OpeningRepertoireTrainer
-  'chess_coach_bot_records_v1', // PlayBotsTab
-  'chess_coach_rush_best_3min', // PuzzleRushPanel
-  'chess_coach_rush_best_survival', // PuzzleRushPanel
   'chess_coach_puzzle_elo_v1', // puzzleRating
   'chess_coach_board_theme_v1', // boardTheme
   'chess_coach_sound_enabled', // soundEffects
-  'chess_coach_kind_mode_v1', // ShareSafeCard kind mode
 ] as const;
 
 interface StoredExplanation extends MoveExplanation {

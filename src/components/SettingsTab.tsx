@@ -14,7 +14,6 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
-import { BOARD_THEMES, useBoardTheme } from '../utils/boardTheme.ts';
 import { getCounts, type LibraryCounts } from '../services/db.ts';
 import { getOutboxSummary } from '../services/offlineOutbox.ts';
 import {
@@ -93,14 +92,6 @@ function formatTimeAgo(ts: number | null): string {
   return new Date(ts).toLocaleDateString();
 }
 
-function formatBytes(bytes: number | undefined): string {
-  if (typeof bytes !== 'number' || !Number.isFinite(bytes)) return 'unknown';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
 interface StorageHealthState {
   estimateSupported: boolean;
   usage: number | undefined;
@@ -152,7 +143,6 @@ export function SettingsTab({
   const [importingLichess, setImportingLichess] = useState(false);
   const [lichessStatus, setLichessStatus] = useState<string | null>(null);
   const [archivedBatchChoice, setArchivedBatchChoice] = useState<'100' | '250' | '500' | '1000' | 'all'>('250');
-  const [boardTheme, setBoardTheme] = useBoardTheme();
 
   // Slice E — storage health: IndexedDB usage estimate, store counts, sync
   // status, outbox depth, cap warning. Refreshed on mount and when the tab
@@ -622,38 +612,6 @@ export function SettingsTab({
           </div>
           {lichessStatus && <p className="text-xs text-[#4B5563]">{lichessStatus}</p>}
         </div>
-
-        <div className="pt-2 space-y-2 border-t border-[#EFEFEA]">
-          <span className="block text-xs font-medium text-[#4B5563]">Board theme</span>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            {BOARD_THEMES.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setBoardTheme(t.id)}
-                className={`p-2 rounded-lg border text-left flex items-center gap-2 cursor-pointer transition-colors ${
-                  boardTheme.id === t.id
-                    ? 'border-[#14171A] bg-[#F8F8F6] font-semibold'
-                    : 'border-[#E5E5E0] bg-white hover:bg-[#FAF9F7]'
-                }`}
-              >
-                <span className="grid grid-cols-2 w-6 h-6 rounded overflow-hidden border border-[#D1D5DB] shrink-0">
-                  <span style={{ backgroundColor: t.light }} />
-                  <span style={{ backgroundColor: t.dark }} />
-                  <span style={{ backgroundColor: t.dark }} />
-                  <span style={{ backgroundColor: t.light }} />
-                </span>
-                <span className="text-[11px] text-[#14171A] truncate">{t.label}</span>
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="pt-2 text-xs text-[#6B7280] tabular-nums flex flex-wrap gap-x-4 gap-y-1">
-          <span>Analyzed games: {cachedGamesCount}</span>
-          <span>Archived PGNs: {archivedGamesCount}</span>
-          <span>Gemini calls today: {callsToday}</span>
-        </div>
       </section>
 
       <section className="bg-white border border-[#E5E5E0] rounded-xl p-5 space-y-4">
@@ -725,44 +683,6 @@ export function SettingsTab({
           <p className="text-xs text-[#6B7280]">Loading storage info…</p>
         ) : (
           <>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-              <div className="rounded-lg bg-[#FAF9F7] border border-[#EFEFEA] px-3 py-2.5">
-                <div className="text-[#6B7280]">IndexedDB used</div>
-                <div className="mt-0.5 font-mono font-semibold text-[#14171A] tabular-nums">
-                  {formatBytes(storageHealth.usage)}
-                  {typeof storageHealth.quota === 'number' ? ` / ${formatBytes(storageHealth.quota)}` : ''}
-                </div>
-                {storageUsageRatio !== null && (
-                  <div className="mt-1.5 h-1.5 rounded-full bg-[#EFEFEA] overflow-hidden">
-                    <div
-                      className={`h-full ${storageNearLimit ? 'bg-[#DC2626]' : 'bg-[#15803D]'}`}
-                      style={{ width: `${Math.min(100, Math.round(storageUsageRatio * 100))}%` }}
-                    />
-                  </div>
-                )}
-              </div>
-              <div className="rounded-lg bg-[#FAF9F7] border border-[#EFEFEA] px-3 py-2.5">
-                <div className="text-[#6B7280]">Games / analyses</div>
-                <div className="mt-0.5 font-mono font-semibold text-[#14171A] tabular-nums">
-                  {(storageHealth.counts?.games ?? 0).toLocaleString()} /{' '}
-                  {(storageHealth.counts?.analyses ?? 0).toLocaleString()}
-                </div>
-              </div>
-              <div className="rounded-lg bg-[#FAF9F7] border border-[#EFEFEA] px-3 py-2.5">
-                <div className="text-[#6B7280]">Last sync</div>
-                <div className="mt-0.5 font-semibold text-[#14171A]">
-                  {cloud.syncing ? 'Syncing…' : formatTimeAgo(cloud.lastSyncAt)}
-                </div>
-                {cloud.error && <div className="text-[#991B1B]">Sync error — see above</div>}
-              </div>
-              <div className="rounded-lg bg-[#FAF9F7] border border-[#EFEFEA] px-3 py-2.5">
-                <div className="text-[#6B7280]">Offline outbox</div>
-                <div className="mt-0.5 font-mono font-semibold text-[#14171A] tabular-nums">
-                  {storageHealth.outboxPending} queued · {storageHealth.outboxFailed} failed
-                </div>
-              </div>
-            </div>
-
             {storageHealth.capWarning && (
               <p className="text-xs text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg px-3 py-2 flex items-start gap-2">
                 <AlertTriangle size={13} className="shrink-0 mt-0.5" />
@@ -807,20 +727,10 @@ export function SettingsTab({
           </div>
           <PWAInstallButton />
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 text-xs">
-          <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-3 py-2.5 space-y-1">
-            <div className="font-semibold text-[#15803D]">Works offline</div>
-            <p className="text-[#14532D] leading-relaxed">
-              Saved games, full Stockfish scoring (d10–d18), threat checks, Your blunders drills, all 12 endgame drills, opening drills, Profile, Plan, and backups.
-            </p>
-          </div>
-          <div className="rounded-lg bg-[#FAF9F7] border border-[#E5E5E0] px-3 py-2.5 space-y-1">
-            <div className="font-semibold text-[#374151]">Needs internet</div>
-            <p className="text-[#6B7280] leading-relaxed">
-              Fetching new Chess.com games, cloud sync, loading new Lichess puzzles, and generating new AI explanations or Coach replies.
-            </p>
-          </div>
-        </div>
+        <p className="text-xs text-[#4B5563] leading-relaxed">
+          Works offline: saved games, Stockfish analysis, drills, Profile and Plan. Needs internet:
+          fetching new games, cloud sync, new Lichess puzzles, and AI explanations.
+        </p>
       </section>
     </div>
   );

@@ -31,11 +31,8 @@ import {
   schedulePuzzleRetest,
   type RetestItem,
 } from '../services/retestLoop.ts';
-import { CctChecklist, type CctState } from './CctChecklist.tsx';
 import { EndgameDrillsPanel } from './EndgameDrillsPanel.tsx';
-import { PuzzleRushPanel } from './PuzzleRushPanel.tsx';
-import { DailyAndVisionPanel } from './DailyAndVisionPanel.tsx';
-import { InteractiveLessonsPanel } from './InteractiveLessonsPanel.tsx';
+import { PersonalLessonsPanel } from './PersonalLessonsPanel.tsx';
 import { usePromotionPicker } from './PromotionPicker.tsx';
 import { hasDifferentPromotion, type PromotionPiece } from '../utils/promotion.ts';
 import { recordPuzzleRatingResult, usePuzzleRating } from '../utils/puzzleRating.ts';
@@ -53,6 +50,9 @@ interface TrainTabProps {
   puzzleProgress: Record<string, PuzzleProgress>;
   lichessStats: LichessThemeStat[];
   weakThemes: string[];
+  /** Tranche 3 — a flagged move handed over from the post-game debrief. */
+  requestedDrillMove?: EvaluatedMove | null;
+  onConsumeRequestedDrill?: () => void;
   onUpdatePuzzleProgress: (progress: PuzzleProgress) => void;
   onRecordLichessAttempt: (theme: string, angle: string | null, correct: boolean) => void;
 }
@@ -76,15 +76,15 @@ export function TrainTab({
   puzzleProgress,
   lichessStats,
   weakThemes,
+  requestedDrillMove,
+  onConsumeRequestedDrill,
   onUpdatePuzzleProgress,
   onRecordLichessAttempt,
 }: TrainTabProps) {
-  const [mode, setMode] = useState<'own' | 'rush' | 'daily' | 'lessons' | 'lichess' | 'endgames' | 'blindspots'>('own');
+  const [mode, setMode] = useState<'own' | 'personal' | 'lichess' | 'endgames' | 'blindspots'>('own');
   const puzzleRating = usePuzzleRating();
   const [boardTheme] = useBoardTheme();
   const [multiMoveEnabled, setMultiMoveEnabled] = useState(true);
-  const [showCct, setShowCct] = useState(true);
-
   // Slice C: re-test loop — failed blunders/puzzles due again (+1/+3/+7d).
   const [retests, setRetests] = useState<RetestItem[]>([]);
   const refreshRetests = useCallback(() => {
@@ -116,8 +116,6 @@ export function TrainTab({
     message: string;
   } | null>(null);
   const [blindSpotChecking, setBlindSpotChecking] = useState(false);
-  const [ownCct, setOwnCct] = useState<CctState>({ checks: false, captures: false, threats: false });
-  const [lichessCct, setLichessCct] = useState<CctState>({ checks: false, captures: false, threats: false });
 
   // Reuse ONE single-threaded Stockfish worker across all checks in Train (terminated on unmount).
   const engineRef = useRef<StockfishEngineWorker | null>(null);
@@ -240,7 +238,6 @@ export function TrainTab({
     setOwnTimedOut(false);
     setTimeLeft(null);
     setDrillLineSan([]);
-    setOwnCct({ checks: false, captures: false, threats: false });
     if (move) {
       setOwnFen(move.fenBefore);
       setStepTarget({
@@ -261,6 +258,21 @@ export function TrainTab({
   useEffect(() => {
     resetCurrentOwnPuzzle(currentOwnMove);
   }, [currentOwnMove?.id, resetCurrentOwnPuzzle]);
+
+  // Tranche 3 — a drill handed over from the post-game debrief opens the
+  // own-blunder drill on exactly that move. Guarded by a ref so the same
+  // request is only consumed once even if the parent re-renders.
+  const consumedDrillKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!requestedDrillMove) return;
+    const key = `${requestedDrillMove.gameId}:${requestedDrillMove.ply}`;
+    if (consumedDrillKeyRef.current === key) return;
+    consumedDrillKeyRef.current = key;
+    setMode('own');
+    setActiveOwnMove(requestedDrillMove);
+    resetCurrentOwnPuzzle(requestedDrillMove);
+    onConsumeRequestedDrill?.();
+  }, [requestedDrillMove, onConsumeRequestedDrill, resetCurrentOwnPuzzle]);
 
   // --- Lichess puzzles ---
   const defaultTheme = weakThemes[0] ?? 'hanging_piece';
@@ -755,7 +767,6 @@ export function TrainTab({
       setLichessFen(puzzle.startFen);
       setLichessStep(0);
       setLichessStatus('playing');
-      setLichessCct({ checks: false, captures: false, threats: false });
       setLichessMessage(
         `Your turn (${puzzle.playerColor === 'white' ? 'White' : 'Black'} to move). Rating ${puzzle.rating} (your puzzle Elo ${puzzleRating.rating}).`,
       );
@@ -894,7 +905,6 @@ export function TrainTab({
     setLichessFen(lichessPuzzle.startFen);
     setLichessStep(0);
     setLichessStatus('playing');
-    setLichessCct({ checks: false, captures: false, threats: false });
     setLichessMessage(
       `Retry — your turn (${lichessPuzzle.playerColor === 'white' ? 'White' : 'Black'} to move). Rating ${lichessPuzzle.rating}.`,
     );
@@ -1204,41 +1214,15 @@ export function TrainTab({
           <button
             type="button"
             role="tab"
-            aria-selected={mode === 'rush'}
-            onClick={() => setMode('rush')}
+            aria-selected={mode === 'personal'}
+            onClick={() => setMode('personal')}
             className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-              mode === 'rush'
+              mode === 'personal'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-[#5C6470] hover:text-[#14171A]'
             }`}
           >
-            Puzzle Rush
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'daily'}
-            onClick={() => setMode('daily')}
-            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-              mode === 'daily'
-                ? 'bg-white text-[#14171A] shadow-xs'
-                : 'text-[#5C6470] hover:text-[#14171A]'
-            }`}
-          >
-            Daily &amp; Vision
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'lessons'}
-            onClick={() => setMode('lessons')}
-            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-              mode === 'lessons'
-                ? 'bg-white text-[#14171A] shadow-xs'
-                : 'text-[#5C6470] hover:text-[#14171A]'
-            }`}
-          >
-            Lessons
+            My lessons
           </button>
           <button
             type="button"
@@ -1295,20 +1279,6 @@ export function TrainTab({
             )}
             <span className="ml-1.5 text-[11px] text-[#6B7280]">(peak {puzzleRating.peak})</span>
           </div>
-          {mode !== 'rush' && mode !== 'daily' && mode !== 'lessons' && mode !== 'blindspots' && (
-            <button
-              type="button"
-              onClick={() => setShowCct((v) => !v)}
-              className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap ${
-                showCct
-                  ? 'bg-[#14171A] text-white border-[#14171A]'
-                  : 'bg-[#F8F8F6] text-[#4B5563] border-[#E5E5E0] hover:bg-[#EFEFEA]'
-              }`}
-              title="Show Checks -> Captures -> Threats pre-move checklist"
-            >
-              {showCct ? 'CCT checklist: ON' : 'CCT checklist: OFF'}
-            </button>
-          )}
           {mode === 'own' && (
             <>
               <button
@@ -1353,14 +1323,10 @@ export function TrainTab({
         </div>
       </div>
 
-      {mode === 'rush' ? (
-        <PuzzleRushPanel allMoves={allMoves} />
-      ) : mode === 'daily' ? (
-        <DailyAndVisionPanel allMoves={allMoves} />
-      ) : mode === 'lessons' ? (
-        <InteractiveLessonsPanel />
+      {mode === 'personal' ? (
+        <PersonalLessonsPanel moves={allMoves} />
       ) : mode === 'endgames' ? (
-        <EndgameDrillsPanel getEngine={getEngine} showCct={showCct} />
+        <EndgameDrillsPanel getEngine={getEngine} />
       ) : mode === 'own' ? (
         <>
           {/* Slice C: worst-opening drill — wired from openings stats via flagged moves. */}
@@ -1545,10 +1511,6 @@ export function TrainTab({
                   <div className="rounded-lg bg-[#FEF2F2] border border-[#FECACA] px-3 py-2 text-xs text-[#991B1B] font-medium">
                     Out of time — the clock ran out before you found the move. Graded as a wrong answer.
                   </div>
-                )}
-
-                {showCct && !ownFeedback && (
-                  <CctChecklist value={ownCct} onChange={setOwnCct} />
                 )}
 
                 {ownChecking && (
@@ -1903,10 +1865,6 @@ export function TrainTab({
                 <AlertCircle size={14} className="shrink-0 mt-0.5 text-[#C81E1E]" />
                 <span>{lichessError}</span>
               </div>
-            )}
-
-            {showCct && lichessStatus === 'playing' && (
-              <CctChecklist value={lichessCct} onChange={setLichessCct} />
             )}
 
             {lichessMessage && (

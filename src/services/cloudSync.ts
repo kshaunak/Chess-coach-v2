@@ -53,7 +53,7 @@ export interface CloudUserSettings {
   lastAutoSyncAt?: number;
 }
 
-export type TrainingProgressKind = 'puzzle_elo' | 'lessons' | 'bot_records' | 'lichess_stats';
+export type TrainingProgressKind = 'puzzle_elo' | 'lichess_stats' | 'training_log';
 
 export interface PulledCloudData {
   settings: CloudUserSettings | null;

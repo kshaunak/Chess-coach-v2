@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Target, CheckCircle2, BookOpen, Swords, Sparkles, AlertCircle, Trophy, RefreshCw } from 'lucide-react';
 import type { GameAnalysisResult, ThoughtNoteRecord } from '../types/chess.ts';
 import { getWeeklyFocusLeakFromGames } from '../services/profileService.ts';
+import { worstOpeningFromFlaggedMoves } from '../services/coachLoop.ts';
 
 interface WeeklyPrescriptionPanelProps {
   games: GameAnalysisResult[];
@@ -44,60 +45,28 @@ export function WeeklyPrescriptionPanel({
         actionLabel: 'Train Blunders & Puzzles',
         targetTab: 'train',
       });
-    } else {
-      list.push({
-        id: 'tactics-workout',
-        title: 'Complete 15 Blunder & Lichess Puzzles',
-        category: 'Tactics',
-        priority: 'Medium',
-        description: 'Regular puzzle rush and blunder reviews sharpen calculation speed.',
-        actionLabel: 'Train Blunders & Puzzles',
-        targetTab: 'train',
-      });
     }
-    // Analyze weak openings (maintenance — the focus leak above is the priority).
-    const openingFailures = new Map<string, { games: number; losses: number }>();
-    for (const g of games) {
-      if (!g.opening) continue;
-      const cur = openingFailures.get(g.opening) ?? { games: 0, losses: 0 };
-      cur.games += 1;
-      if (g.result === 'loss') cur.losses += 1;
-      openingFailures.set(g.opening, cur);
-    }
-
-    let worstOpening = '';
-    let worstLossRate = 0;
-    for (const [op, stat] of openingFailures.entries()) {
-      if (stat.games >= 2) {
-        const rate = stat.losses / stat.games;
-        if (rate > worstLossRate) {
-          worstLossRate = rate;
-          worstOpening = op;
-        }
-      }
-    }
+    // No focus leak yet: no generic tactics card — the panel stays empty
+    // until the analysed games show a real leak.
+    // Worst opening from flagged moves only — same definition as Train's
+    // worst-opening drill (coachLoop), not a second loss-rate loop.
+    const worstOpening = worstOpeningFromFlaggedMoves(
+      games.flatMap((g) => g.flaggedMoves),
+    );
+    const worstLossRate = worstOpening?.lossRate ?? 0;
 
     if (worstOpening && worstLossRate >= 0.5) {
       list.push({
         id: 'opening-fix',
-        title: `Fix your ${worstOpening} opening line`,
+        title: `Fix your ${worstOpening.opening} opening line`,
         category: 'Openings',
         priority: 'High',
         description: `You are struggling here with a ${Math.round(worstLossRate * 100)}% loss rate across recent games. Review move 1-6 theory in the Opening Trainer.`,
         actionLabel: 'Drill opening repertoire',
         targetTab: 'openings',
       });
-    } else {
-      list.push({
-        id: 'opening-fix-default',
-        title: 'Solidify first 6 moves',
-        category: 'Openings',
-        priority: 'Medium',
-        description: 'Maintain a stable opening advantage by drilling your main repertoire lines daily.',
-        actionLabel: 'Open Repertoire Trainer',
-        targetTab: 'openings',
-      });
     }
+    // No opening with a >=50% loss rate: no generic opening card.
 
     // Check thought notes for psychological / time trouble patterns
     const notesArray = Object.values(thoughtNotes);
@@ -112,20 +81,11 @@ export function WeeklyPrescriptionPanel({
         category: 'Psychology',
         priority: 'High',
         description: `Your post-game thought notes indicate time trouble. Allocate at least 30 seconds for complex middlegame decisions.`,
-        actionLabel: 'Play Bot Sparring (Rapid/Classical)',
-        targetTab: 'bots',
-      });
-    } else {
-      list.push({
-        id: 'endgame-drill',
-        title: 'Master King & Pawn / Rook Endgames',
-        category: 'Endgames',
-        priority: 'Medium',
-        description: 'Converting equal or slightly better endgames is the hallmark of intermediate-to-advanced players.',
-        actionLabel: 'Practice Endgame Drills',
+        actionLabel: 'Train time-pressure drills',
         targetTab: 'train',
       });
     }
+    // No time-trouble signal in the notes: no generic endgame card.
 
     return list;
   }, [focusLeak, games, thoughtNotes]);
@@ -135,7 +95,8 @@ export function WeeklyPrescriptionPanel({
   };
 
   const completedCount = prescriptions.filter((p) => completedTasks[p.id]).length;
-  const progressPct = Math.round((completedCount / prescriptions.length) * 100);
+  const progressPct =
+    prescriptions.length === 0 ? 0 : Math.round((completedCount / prescriptions.length) * 100);
 
   return (
     <section className="bg-white border border-[#E5E5E0] rounded-xl p-5 space-y-4">
@@ -150,15 +111,6 @@ export function WeeklyPrescriptionPanel({
           <p className="mt-0.5 text-xs text-[#6B7280]">
             Your tailored 3-point training regimen for this week, built around one focus leak, from your {games.length} analyzed games and past thought notes.
           </p>
-          {focusLeak && (
-            <p className="mt-2 text-xs leading-relaxed text-[#1D4ED8] bg-[#EFF6FF] border border-[#DBEAFE] rounded-lg px-3 py-2">
-              <span className="font-semibold">One focus this week: {focusLeak.label}.</span>{' '}
-              {focusLeak.evidence}
-              {focusLeak.example
-                ? ` Example: ${focusLeak.example.move} vs ${focusLeak.example.opponent} — best was ${focusLeak.example.bestMove}.`
-                : ''}
-            </p>
-          )}
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
@@ -176,8 +128,13 @@ export function WeeklyPrescriptionPanel({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-        {prescriptions.map((item) => {
+      {prescriptions.length === 0 ? (
+        <p className="text-xs text-[#6B7280] leading-relaxed">
+          No prescription yet — analyse a few more games and the coach will pick one real leak to fix.
+        </p>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {prescriptions.map((item) => {
           const isDone = Boolean(completedTasks[item.id]);
           return (
             <div
@@ -247,7 +204,8 @@ export function WeeklyPrescriptionPanel({
             </div>
           );
         })}
-      </div>
+        </div>
+      )}
     </section>
   );
 }

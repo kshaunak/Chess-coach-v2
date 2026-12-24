@@ -29,7 +29,6 @@ import {
   RotateCw,
   Search,
   Settings,
-  Share2,
   Sparkles,
   Square,
   Star,
@@ -96,13 +95,10 @@ import {
   playMoveSoundForSan,
   setSoundEnabled,
 } from '../utils/soundEffects.ts';
-import { shareOrDownloadReportCard } from '../utils/gameReportCard.ts';
 import { useBoardTheme } from '../utils/boardTheme.ts';
 import { usePromotionPicker } from './PromotionPicker.tsx';
 import { hasDifferentPromotion, type PromotionPiece } from '../utils/promotion.ts';
 import { MoveBadge } from './MoveBadge.tsx';
-import { MoveTimeChart, type MoveTimeDatum } from './MoveTimeChart.tsx';
-import { PracticeVsEngineModal } from './PracticeVsEngineModal.tsx';
 
 interface GameReviewPanelProps {
   gameResults: GameAnalysisResult[];
@@ -448,7 +444,6 @@ export function GameReviewPanel({
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [soundEnabled, setSoundEnabledState] = useState<boolean>(() => getSoundEnabled());
   const [boardTheme] = useBoardTheme();
-  const [shareStatus, setShareStatus] = useState<'idle' | 'busy' | 'done' | 'error'>('idle');
   const prevPlyRef = useRef<{ gameId: string | null; ply: number }>({
     gameId: null,
     ply: 0,
@@ -471,9 +466,6 @@ export function GameReviewPanel({
   const [isRetryingMistake, setIsRetryingMistake] = useState(false);
   const [retryFeedback, setRetryFeedback] = useState<RetryFeedback | null>(null);
   const [isGradingRetry, setIsGradingRetry] = useState(false);
-
-  // "Practice vs Engine" modal state
-  const [practiceModalOpen, setPracticeModalOpen] = useState(false);
 
   // Dedicated Stockfish worker for this panel (terminated on unmount)
   const engineRef = useRef<StockfishEngineWorker | null>(null);
@@ -664,7 +656,6 @@ export function GameReviewPanel({
   // Keyboard navigation
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (practiceModalOpen) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -696,7 +687,7 @@ export function GameReviewPanel({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [plies.length, practiceModalOpen]);
+  }, [plies.length]);
 
   // Scroll horizontal move strip ONLY horizontally so page never jumps vertically
   useEffect(() => {
@@ -1654,6 +1645,16 @@ export function GameReviewPanel({
     [evalsByPly, plies, scoredCount, selectedGame],
   );
 
+  // Per-ply clock data (kept for rushed-move detection; the time chart is gone).
+  interface MoveTimeDatum {
+    ply: number;
+    label: string;
+    color: 'white' | 'black';
+    timeSpentSec: number;
+    clockRemainingSec: number;
+    classification?: ChessComMoveClass;
+  }
+
   const moveTimeData = useMemo<MoveTimeDatum[]>(() => {
     if (!storedPgn || plies.length === 0) return [];
     const clocks = extractPlyClocksFromPgn(storedPgn);
@@ -1786,54 +1787,6 @@ export function GameReviewPanel({
       setRushedChecking(false);
     }
   }, [rushedCandidates, rushedChecking]);
-
-  const handleShareReportCard = async () => {
-    if (!selectedGame || shareStatus === 'busy') return;
-    setShareStatus('busy');
-    try {
-      const playerSideKey = playerIsWhite ? 'white' : 'black';
-      const playerCounts: Partial<Record<ChessComMoveClass, number>> = {};
-      for (const cls of BREAKDOWN_ORDER) {
-        playerCounts[cls] = moveBreakdown[cls][playerSideKey];
-      }
-      const slug = `${selectedGame.date}-${selectedGame.opponent}`
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '')
-        .slice(0, 48);
-      await shareOrDownloadReportCard(
-        {
-          date: selectedGame.date,
-          timeClass: selectedGame.timeClass,
-          opening: selectedGame.opening,
-          result: selectedGame.result,
-          playerName: selectedGame.username,
-          playerRating: selectedGame.playerRating,
-          playerIsWhite,
-          opponentName: selectedGame.opponent,
-          opponentRating: selectedGame.opponentRating,
-          playerAccuracy,
-          opponentAccuracy,
-          playerGameRating,
-          opponentGameRating,
-          depth: cachedMinDepth,
-          phaseSummary: playerPhaseSummary.map((p) => ({
-            label: p.label,
-            verdict: p.verdict,
-            accuracy: p.accuracy,
-          })),
-          playerCounts,
-          evalPoints: chartData.map((d) => Math.round(d.pawns * 100)),
-        },
-        slug || 'game',
-      );
-      setShareStatus('done');
-      window.setTimeout(() => setShareStatus('idle'), 2200);
-    } catch {
-      setShareStatus('error');
-      window.setTimeout(() => setShareStatus('idle'), 2500);
-    }
-  };
 
   const speechEvalLabel = isExploringVariation
     ? variationEval
@@ -1989,17 +1942,6 @@ export function GameReviewPanel({
                 >
                   {soundEnabled ? <Volume2 size={18} /> : <VolumeX size={18} />}
                 </button>
-                {selectedGame && (
-                  <button
-                    type="button"
-                    onClick={() => setPracticeModalOpen(true)}
-                    title="Play vs engine from here"
-                    aria-label="Play vs engine"
-                    className="h-10 w-10 inline-flex items-center justify-center rounded-lg text-[#C7C4BE] hover:bg-[#363430] cursor-pointer"
-                  >
-                    <Swords size={18} />
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => setSettingsOpen((v) => !v)}
@@ -2522,28 +2464,6 @@ export function GameReviewPanel({
                         {keyMomentsOnly ? 'Key moments on' : `Key moments (${keyMomentPlies.length})`}
                       </button>
                     )}
-                    {playerAccuracy !== undefined && (
-                      <button
-                        type="button"
-                        onClick={() => void handleShareReportCard()}
-                        disabled={shareStatus === 'busy'}
-                        title="Share or download PNG report card"
-                        className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#363430] text-[#D6D3CD] hover:bg-[#45423D] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                      >
-                        {shareStatus === 'busy' ? (
-                          <Loader2 size={10} className="animate-spin" />
-                        ) : shareStatus === 'done' ? (
-                          <CheckCircle2 size={10} className="text-[#81B64C]" />
-                        ) : (
-                          <Share2 size={10} />
-                        )}
-                        {shareStatus === 'done'
-                          ? 'Saved'
-                          : shareStatus === 'error'
-                            ? 'Failed'
-                            : 'Share'}
-                      </button>
-                    )}
                     {cachedMinDepth !== null && (
                       <span className="font-mono text-[11px] text-[#8F8C86] tabular-nums">
                         d{cachedMinDepth}
@@ -2873,19 +2793,6 @@ export function GameReviewPanel({
               </div>
             )}
 
-            {/* Move-by-Move Time Management Graph */}
-            {selectedGame && moveTimeData.length >= 2 && (
-              <MoveTimeChart
-                data={moveTimeData}
-                playerColor={selectedGame.playerColor}
-                currentPly={currentPly}
-                onSelectPly={(ply) => {
-                  setIsPlaying(false);
-                  setCurrentPly(ply);
-                }}
-              />
-            )}
-
             {/* Quick Playback & Coach Actions */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="inline-flex items-center gap-1">
@@ -3009,14 +2916,6 @@ export function GameReviewPanel({
         </div>
       </div>
 
-      {practiceModalOpen && selectedGame && (
-        <PracticeVsEngineModal
-          initialFen={boardPosition}
-          playerColor={selectedGame.playerColor}
-          title={`Practice vs Engine — vs ${selectedGame.opponent}`}
-          onClose={() => setPracticeModalOpen(false)}
-        />
-      )}
     </>
   );
 }

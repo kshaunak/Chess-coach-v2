@@ -156,7 +156,4 @@ export function rushedMoveNote(m: RushedCriticalMove): string {
   );
 }
 
-/** Convenience: how many of the player's flagged moves were impulse (<5s) moves. */
-export function countImpulseFlagged(moves: EvaluatedMove[]): number {
-  return moves.filter((m) => m.isImpulseMove).length;
-}
+/** One-line coach note for a rushed critical move, for the debrief. */

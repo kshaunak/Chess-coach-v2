@@ -4,7 +4,6 @@ export type MoveClassification = 'mistake' | 'blunder';
 
 export type AppTab =
   | 'review'
-  | 'play'
   | 'profile'
   | 'train'
   | 'plan'

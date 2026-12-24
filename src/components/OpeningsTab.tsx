@@ -8,7 +8,6 @@ import {
   buildOpeningTree,
   computeOpeningStats,
   type OpeningStatRow,
-  type OpeningTreeNode,
 } from '../services/openingsService.ts';
 import { pickDominantTimeClass } from '../services/aimEstimator.ts';
 import {
@@ -41,27 +40,6 @@ interface DrillFeedback {
   bestTo: string;
   pvSan: string[];
   message: string;
-}
-
-function TreeNodeList({ nodes, depth = 0 }: { nodes: OpeningTreeNode[]; depth?: number }) {
-  if (nodes.length === 0) return null;
-  return (
-    <ul className={depth > 0 ? 'pl-4 mt-1 border-l border-[#E5E5E0] space-y-1' : 'space-y-1.5'}>
-      {nodes.map((node) => (
-        <li key={`${node.ply}_${node.san}`} className="text-xs">
-          <div className="flex items-center justify-between gap-2 py-0.5">
-            <span className="font-mono font-medium text-[#14171A]">
-              {node.ply % 2 === 1 ? `${node.moveNumber}. ${node.san}` : `${node.moveNumber}... ${node.san}`}
-            </span>
-            <span className="font-mono text-[11px] text-[#6B7280] tabular-nums whitespace-nowrap">
-              {node.games}g · {node.winRate}% W ({node.wins}/{node.draws}/{node.losses})
-            </span>
-          </div>
-          {node.children.length > 0 && <TreeNodeList nodes={node.children} depth={depth + 1} />}
-        </li>
-      ))}
-    </ul>
-  );
 }
 
 export function OpeningsTab({ games, archivedGames }: OpeningsTabProps) {
@@ -155,15 +133,6 @@ export function OpeningsTab({ games, archivedGames }: OpeningsTabProps) {
     const dominantTimeClass = pickDominantTimeClass(games);
     return dominantTimeClass ? { dominantTimeClass } : {};
   }, [games]);
-
-  const whiteTree = useMemo(
-    () => buildOpeningTree(games, 'white', 6, archivedGames),
-    [archivedGames, games],
-  );
-  const blackTree = useMemo(
-    () => buildOpeningTree(games, 'black', 6, archivedGames),
-    [archivedGames, games],
-  );
 
   const handleCheckBook = async (row: OpeningStatRow) => {
     setCheckingKey(row.key);
@@ -460,7 +429,7 @@ export function OpeningsTab({ games, archivedGames }: OpeningsTabProps) {
       {openingsView === 'trainer' ? (
         <OpeningRepertoireTrainer games={games} archivedGames={archivedGames} getEngine={getEngine} />
       ) : openingsView === 'scout' ? (
-        <OpponentScoutPanel />
+        <OpponentScoutPanel lastOpponent={games[0]?.opponent ?? null} />
       ) : (
         <>
           {/* Repertoire advisor — what to play, from the stats above. */}
@@ -785,30 +754,6 @@ export function OpeningsTab({ games, archivedGames }: OpeningsTabProps) {
         </div>
       </section>
 
-      {/* First 6 moves repertoire trees */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <section className="bg-white border border-[#E5E5E0] rounded-xl p-5">
-          <h3 className="text-sm font-semibold text-[#14171A] mb-3">
-            White move tree (first 6 plies)
-          </h3>
-          {whiteTree.length === 0 ? (
-            <p className="text-xs text-[#6B7280]">No White games stored with opening moves yet.</p>
-          ) : (
-            <TreeNodeList nodes={whiteTree} />
-          )}
-        </section>
-
-        <section className="bg-white border border-[#E5E5E0] rounded-xl p-5">
-          <h3 className="text-sm font-semibold text-[#14171A] mb-3">
-            Black move tree (first 6 plies)
-          </h3>
-          {blackTree.length === 0 ? (
-            <p className="text-xs text-[#6B7280]">No Black games stored with opening moves yet.</p>
-          ) : (
-            <TreeNodeList nodes={blackTree} />
-          )}
-        </section>
-      </div>
         </>
       )}
     </div>

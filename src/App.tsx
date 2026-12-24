@@ -123,6 +123,11 @@ import {
   touchLastActivity,
 } from './services/db.ts';
 import { geminiQueue, type GeminiQueueState } from './services/geminiQueue.ts';
+import { carryOverIncompleteTasks } from './services/coachLoop.ts';
+import {
+  recordTrainingActivity,
+  type TrainingKind,
+} from './services/weeklyCheckIn.ts';
 import {
   derivePlayerCoachContext,
   determineGamePhase,
@@ -150,6 +155,7 @@ import { SummaryMetrics } from './components/SummaryMetrics.tsx';
 import { BlunderList } from './components/BlunderList.tsx';
 import { BoardInspector } from './components/BoardInspector.tsx';
 import { GameReviewPanel } from './components/GameReviewPanel.tsx';
+import { PostGameDebriefPanel } from './components/PostGameDebriefPanel.tsx';
 import { AnalysisProgressBar } from './components/AnalysisProgressBar.tsx';
 // Heavy tabs are lazy-loaded so the first paint (Review) does not pay for
 // Profile charts, Train drills, Plan, Openings, Coach or PlayBots up front.
@@ -169,11 +175,10 @@ const OpeningsTab = lazy(() =>
 const CoachTab = lazy(() =>
   import('./components/CoachTab.tsx').then((m) => ({ default: m.CoachTab })),
 );
-// NOTE: PlayBotsTab's helpers (loadBotRecords etc.) are still imported
-// statically below, so this module stays in the main chunk for now; the lazy
-// wrapper still defers rendering. A full split needs those helpers moved out.
-const PlayBotsTab = lazy(() =>
-  import('./components/PlayBotsTab.tsx').then((m) => ({ default: m.PlayBotsTab })),
+const AnalysisAndLocalBoard = lazy(() =>
+  import('./components/AnalysisAndLocalBoard.tsx').then((m) => ({
+    default: m.AnalysisAndLocalBoard,
+  })),
 );
 import { WeeklyPrescriptionPanel } from './components/WeeklyPrescriptionPanel.tsx';
 import {
@@ -182,16 +187,6 @@ import {
   type ArchiveSyncState,
   type CloudStatusState,
 } from './components/SettingsTab.tsx';
-import {
-  LESSONS_CHANGE_EVENT,
-  loadCompletedLessons,
-  mergeCloudCompletedLessons,
-} from './components/InteractiveLessonsPanel.tsx';
-import {
-  BOT_RECORDS_CHANGE_EVENT,
-  loadBotRecords,
-  mergeCloudBotRecords,
-} from './components/PlayBotsTab.tsx';
 import {
   applyCloudPuzzleRating,
   loadPuzzleRating,
@@ -257,7 +252,6 @@ function resolveScopeParams(scope: AnalysisScope): { maxDaysAgo: number | null; 
 
 const TABS: Array<{ id: AppTab; label: string }> = [
   { id: 'review', label: 'Review' },
-  { id: 'play', label: 'Play' },
   { id: 'profile', label: 'Profile' },
   { id: 'train', label: 'Train' },
   { id: 'plan', label: 'Plan' },
@@ -318,6 +312,8 @@ export default function App() {
   const [selectedMoveId, setSelectedMoveId] = useState<string | null>(null);
   const [explainingKey, setExplainingKey] = useState<string | null>(null);
   const [explainErrors, setExplainErrors] = useState<Record<string, string>>({});
+  // Tranche 3 — post-game debrief drill handed from Review to Train.
+  const [debriefDrillMove, setDebriefDrillMove] = useState<EvaluatedMove | null>(null);
 
   // Profile tab state
   const [profileTimeClass, setProfileTimeClass] = useState<string>('all');
@@ -981,16 +977,10 @@ export default function App() {
             }
           }
 
-          // Merge training progress maps (puzzle Elo, lessons, bots)
+          // Merge training progress maps (puzzle Elo)
           const mergedElo = pulled.progress.puzzle_elo
             ? applyCloudPuzzleRating(pulled.progress.puzzle_elo)
             : loadPuzzleRating();
-          const mergedLessons = pulled.progress.lessons
-            ? mergeCloudCompletedLessons(pulled.progress.lessons)
-            : loadCompletedLessons();
-          const mergedBots = pulled.progress.bot_records
-            ? mergeCloudBotRecords(pulled.progress.bot_records)
-            : loadBotRecords();
 
           // Push any local-only games, analyses & progress up to cloud so nothing is lost
           const [localLichess, { games: localGames, analyses: localAnalyses }] =
@@ -1014,23 +1004,6 @@ export default function App() {
                 queueTrainingProgressForSync(
                   'puzzle_elo',
                   mergedElo as unknown as Record<string, unknown>,
-                ),
-            ),
-            pushOrQueue(
-              () => pushTrainingProgressToCloud(user.uid, 'lessons', mergedLessons),
-              () => queueTrainingProgressForSync('lessons', mergedLessons),
-            ),
-            pushOrQueue(
-              () =>
-                pushTrainingProgressToCloud(
-                  user.uid,
-                  'bot_records',
-                  mergedBots as unknown as Record<string, unknown>,
-                ),
-              () =>
-                queueTrainingProgressForSync(
-                  'bot_records',
-                  mergedBots as unknown as Record<string, unknown>,
                 ),
             ),
           ]);
@@ -1080,26 +1053,6 @@ export default function App() {
         );
       }
     };
-    const onLessons = (e: Event) => {
-      if (suppressCloudEchoRef.current || !coachUser) return;
-      const detail = (e as CustomEvent<Record<string, unknown>>).detail;
-      if (detail) {
-        void pushOrQueue(
-          () => pushTrainingProgressToCloud(coachUser.uid, 'lessons', detail),
-          () => queueTrainingProgressForSync('lessons', detail),
-        );
-      }
-    };
-    const onBots = (e: Event) => {
-      if (suppressCloudEchoRef.current || !coachUser) return;
-      const detail = (e as CustomEvent<Record<string, unknown>>).detail;
-      if (detail) {
-        void pushOrQueue(
-          () => pushTrainingProgressToCloud(coachUser.uid, 'bot_records', detail),
-          () => queueTrainingProgressForSync('bot_records', detail),
-        );
-      }
-    };
     const onTheme = () => {
       if (suppressCloudEchoRef.current) return;
       persistCloudSettings();
@@ -1109,14 +1062,10 @@ export default function App() {
       persistCloudSettings();
     };
     window.addEventListener(PUZZLE_ELO_CHANGE_EVENT, onPuzzleElo);
-    window.addEventListener(LESSONS_CHANGE_EVENT, onLessons);
-    window.addEventListener(BOT_RECORDS_CHANGE_EVENT, onBots);
     window.addEventListener(BOARD_THEME_CHANGE_EVENT, onTheme);
     window.addEventListener(SOUND_CHANGE_EVENT, onSound);
     return () => {
       window.removeEventListener(PUZZLE_ELO_CHANGE_EVENT, onPuzzleElo);
-      window.removeEventListener(LESSONS_CHANGE_EVENT, onLessons);
-      window.removeEventListener(BOT_RECORDS_CHANGE_EVENT, onBots);
       window.removeEventListener(BOARD_THEME_CHANGE_EVENT, onTheme);
       window.removeEventListener(SOUND_CHANGE_EVENT, onSound);
     };
@@ -1167,6 +1116,23 @@ export default function App() {
     setLastActivityAt(now);
     void touchLastActivity();
   }, []);
+
+  // Tranche 1 — record a substantive training event in the local training
+  // log and back it up as a small Firestore progress record (kind
+  // 'training_log'). The log is what the weekly check-in and the streak
+  // are computed from; opening the app alone never records anything.
+  const recordAndSyncTraining = useCallback(
+    (kind: TrainingKind, minutes = 0) => {
+      void recordTrainingActivity(kind, minutes).then((log) => {
+        if (!coachUser) return;
+        pushOrQueue(
+          () => pushTrainingProgressToCloud(coachUser.uid, 'training_log', { days: log }),
+          () => queueTrainingProgressForSync('training_log', { days: log }),
+        );
+      });
+    },
+    [coachUser, pushOrQueue],
+  );
 
   const showInactivityReminder = useMemo(() => {
     if (!lastActivityAt) return false;
@@ -2917,9 +2883,11 @@ export default function App() {
           () => queuePuzzleProgressForSync(progressRec),
         );
       }
+      // Tranche 1 — a puzzle attempt is a training event for today.
+      recordAndSyncTraining('puzzles');
       markActivity();
     },
-    [coachUser, markActivity, pushOrQueue],
+    [coachUser, markActivity, pushOrQueue, recordAndSyncTraining],
   );
 
   const handleRecordLichessAttempt = useCallback(
@@ -2947,9 +2915,11 @@ export default function App() {
           () => queueTrainingProgressForSync('lichess_stats', map),
         );
       }
+      // Tranche 1 — a Lichess puzzle attempt is a training event for today.
+      recordAndSyncTraining('puzzles');
       markActivity();
     },
-    [coachUser, lichessStats, markActivity, pushOrQueue],
+    [coachUser, lichessStats, markActivity, pushOrQueue, recordAndSyncTraining],
   );
 
   // Phase 5: Weekly plan & review
@@ -2994,14 +2964,20 @@ export default function App() {
         })),
       };
 
-      await savePlan(newPlan);
+      // Tranche 1 — the revised plan really does carry over unfinished
+      // items: incomplete tasks from the previous plan are merged into the
+      // new one (emptiest fitting day, 15–45 min band kept) instead of
+      // relying on the generator to remember them.
+      const { plan: mergedPlan } = carryOverIncompleteTasks(currentPlan, newPlan);
+
+      await savePlan(mergedPlan);
       if (coachUser) {
         pushOrQueue(
-          () => pushPlanToCloud(coachUser.uid, newPlan),
-          () => queuePlanForSync(newPlan),
+          () => pushPlanToCloud(coachUser.uid, mergedPlan),
+          () => queuePlanForSync(mergedPlan),
         );
       }
-      setPlans((prev) => [newPlan, ...prev]);
+      setPlans((prev) => [mergedPlan, ...prev]);
       markActivity();
     } catch (err) {
       setPlanError(err instanceof Error ? err.message : 'Could not generate weekly plan.');
@@ -3013,6 +2989,7 @@ export default function App() {
   const handleTogglePlanTask = useCallback(
     (dayIndex: number, taskId: string) => {
       if (!currentPlan) return;
+      const toggledTask = currentPlan.days[dayIndex]?.tasks.find((t) => t.id === taskId);
       const updatedPlan: WeeklyPlan = {
         ...currentPlan,
         days: currentPlan.days.map((d, idx) =>
@@ -3034,9 +3011,21 @@ export default function App() {
           () => queuePlanForSync(updatedPlan),
         );
       }
+      // Tranche 1 — completing a plan task counts as training for today.
+      if (toggledTask && !toggledTask.completed) {
+        const kind: TrainingKind =
+          toggledTask.type === 'own_blunders' || toggledTask.type === 'lichess_puzzles'
+            ? 'puzzles'
+            : toggledTask.type === 'study'
+              ? 'lessons'
+              : toggledTask.type === 'review_game'
+                ? 'review'
+                : 'games';
+        recordAndSyncTraining(kind, toggledTask.minutes || 0);
+      }
       markActivity();
     },
-    [coachUser, currentPlan, markActivity, pushOrQueue],
+    [coachUser, currentPlan, markActivity, pushOrQueue, recordAndSyncTraining],
   );
 
   const handleGenerateReview = useCallback(async () => {
@@ -3569,6 +3558,20 @@ export default function App() {
 
             <AnalysisProgressBar progress={progress} onStop={handleStop} />
 
+            {/* Tranche 3 — post-game debrief for the most recently analysed
+                game: the one that just finished. gameResults is newest-first.
+                Shown in both review modes, above the toggle. */}
+            {gameResults.length > 0 && (
+              <PostGameDebriefPanel
+                game={gameResults[0]}
+                onDrillMove={(move) => {
+                  setDebriefDrillMove(move);
+                  setActiveTab('train');
+                }}
+                onGoToTrain={() => setActiveTab('train')}
+              />
+            )}
+
             {/* Review view toggle */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div
@@ -3696,10 +3699,17 @@ export default function App() {
           </>
         )}
 
-        {/* PLAY VS BOTS TAB */}
-        {activeTab === 'play' && (
+        {/* ANALYSE A POSITION (free engine board, kept from the old Play tab) */}
+        {activeTab === 'review' && (
           <Suspense fallback={tabFallback}>
-            <PlayBotsTab />
+            <details className="mt-6 bg-white border border-[#E5E5E0] rounded-xl px-4 py-3">
+              <summary className="text-sm font-semibold text-[#14171A] cursor-pointer">
+                Analyse a position
+              </summary>
+              <div className="pt-3">
+                <AnalysisAndLocalBoard />
+              </div>
+            </details>
           </Suspense>
         )}
 
@@ -3740,6 +3750,8 @@ export default function App() {
             puzzleProgress={puzzleProgress}
             lichessStats={lichessStats}
             weakThemes={weakThemes}
+            requestedDrillMove={debriefDrillMove}
+            onConsumeRequestedDrill={() => setDebriefDrillMove(null)}
             onUpdatePuzzleProgress={handleUpdatePuzzleProgress}
             onRecordLichessAttempt={handleRecordLichessAttempt}
             />
@@ -3758,6 +3770,10 @@ export default function App() {
             isGeneratingReview={isGeneratingReview}
             planError={planError}
             showInactivityReminder={showInactivityReminder}
+            games={gameResults}
+            archivedGames={archivedGamesList}
+            puzzleProgress={puzzleProgress}
+            snapshots={snapshots}
             onGeneratePlan={() => void handleGeneratePlan()}
             onGenerateReview={() => void handleGenerateReview()}
             onToggleTask={handleTogglePlanTask}

@@ -22,10 +22,6 @@ import { usePromotionPicker } from './PromotionPicker.tsx';
 import type { PromotionPiece } from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
-interface AnalysisAndLocalBoardProps {
-  mode: 'analysis' | 'local';
-}
-
 const STARTING_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 const ARROW_COLORS = ['#16A34A', '#2563EB', '#D97706'];
 
@@ -34,12 +30,7 @@ function evalWinBarPct(scoreCp: number): number {
   return Math.max(4, Math.min(96, 50 + (clamped / 900) * 46));
 }
 
-function formatClock(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-}
-
-export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
+export function AnalysisAndLocalBoard() {
   const [boardTheme] = useBoardTheme();
   const [positions, setPositions] = useState<string[]>([STARTING_FEN]);
   const [movesSan, setMovesSan] = useState<string[]>([]);
@@ -54,10 +45,6 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
   const [importError, setImportError] = useState<string | null>(null);
   const [copiedLabel, setCopiedLabel] = useState<'fen' | 'pgn' | null>(null);
 
-  const [autoFlip, setAutoFlip] = useState(true);
-  const [clockBaseSec, setClockBaseSec] = useState(300);
-  const [whiteClock, setWhiteClock] = useState(300);
-  const [blackClock, setBlackClock] = useState(300);
 
   const engineRef = useRef<StockfishEngineWorker | null>(null);
   const evalAbortRef = useRef<AbortController | null>(null);
@@ -74,7 +61,7 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
   }, []);
 
   useEffect(() => {
-    if (mode !== 'analysis' || !engineOn) {
+    if (!engineOn) {
       evalAbortRef.current?.abort();
       setLines([]);
       setEvaluating(false);
@@ -118,7 +105,7 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [currentFen, depth, engineOn, mode]);
+  }, [currentFen, depth, engineOn]);
 
   const gameOverState = useMemo(() => {
     const chess = new Chess(currentFen);
@@ -132,18 +119,6 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
     return null;
   }, [currentFen]);
 
-  useEffect(() => {
-    if (mode !== 'local' || clockBaseSec <= 0 || movesSan.length === 0 || gameOverState) return;
-    const timer = window.setInterval(() => {
-      if (turn === 'white') {
-        setWhiteClock((c) => Math.max(0, c - 1));
-      } else {
-        setBlackClock((c) => Math.max(0, c - 1));
-      }
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [clockBaseSec, gameOverState, mode, movesSan.length, turn]);
-
   const handleReset = useCallback(() => {
     evalAbortRef.current?.abort();
     setPositions([STARTING_FEN]);
@@ -151,10 +126,8 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
     setPlyIndex(0);
     setImportError(null);
     setLines([]);
-    setWhiteClock(clockBaseSec);
-    setBlackClock(clockBaseSec);
     setFlipped(false);
-  }, [clockBaseSec]);
+  }, []);
 
   const executePieceDrop = useCallback(
     (sourceSquare: string, targetSquare: string, promotion: PromotionPiece): boolean => {
@@ -176,12 +149,9 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
       if (chess.isCheckmate()) {
         playChessSound('brilliant');
       }
-      if (mode === 'local' && autoFlip) {
-        setFlipped(chess.turn() === 'b');
-      }
       return true;
     },
-    [autoFlip, currentFen, mode, plyIndex],
+    [currentFen, plyIndex],
   );
 
   const { requestPromotion, promotionPicker } = usePromotionPicker(
@@ -270,7 +240,7 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
   };
 
   const arrows = useMemo(() => {
-    if (mode !== 'analysis' || !engineOn) return [];
+    if (!engineOn) return [];
     return lines
       .slice(0, 3)
       .map((line, i) => {
@@ -283,7 +253,7 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
         };
       })
       .filter((a): a is { startSquare: string; endSquare: string; color: string } => a !== null);
-  }, [engineOn, lines, mode]);
+  }, [engineOn, lines]);
 
   const topScoreCp = useMemo(() => {
     if (lines.length === 0) return 0;
@@ -316,7 +286,7 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       {promotionPicker}
       <section className="lg:col-span-6 bg-white border border-[#E5E5E0] rounded-xl p-4 sm:p-5 space-y-3">
-        {mode === 'analysis' && engineOn && (
+        {engineOn && (
           <div className="flex items-center gap-2">
             <div className="flex-1 h-4 rounded-sm overflow-hidden bg-[#262522] border border-[#D6CFC2] relative">
               <div
@@ -330,25 +300,11 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
           </div>
         )}
 
-        {mode === 'local' && clockBaseSec > 0 && (
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-semibold text-[#374151]">{flipped ? 'White' : 'Black'}</span>
-            <span
-              className={`px-2.5 py-0.5 rounded font-mono text-sm font-bold tabular-nums ${
-                (flipped ? turn === 'white' : turn === 'black')
-                  ? 'bg-[#14171A] text-white'
-                  : 'bg-[#F1F1ED] text-[#374151]'
-              }`}
-            >
-              {formatClock(flipped ? whiteClock : blackClock)}
-            </span>
-          </div>
-        )}
 
         <div className="w-full max-w-[480px] mx-auto aspect-square rounded-md overflow-hidden border border-[#D6CFC2]">
           <Chessboard
             options={{
-              id: mode === 'analysis' ? 'live-analysis-board' : 'local-pass-play-board',
+              id: 'live-analysis-board',
               position: currentFen,
               boardOrientation: flipped ? 'black' : 'white',
               allowDragging: !gameOverState,
@@ -364,20 +320,6 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
           />
         </div>
 
-        {mode === 'local' && clockBaseSec > 0 && (
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-semibold text-[#374151]">{flipped ? 'Black' : 'White'}</span>
-            <span
-              className={`px-2.5 py-0.5 rounded font-mono text-sm font-bold tabular-nums ${
-                (flipped ? turn === 'black' : turn === 'white')
-                  ? 'bg-[#14171A] text-white'
-                  : 'bg-[#F1F1ED] text-[#374151]'
-              }`}
-            >
-              {formatClock(flipped ? blackClock : whiteClock)}
-            </span>
-          </div>
-        )}
 
         <div className="max-w-[480px] mx-auto flex flex-wrap items-center justify-between gap-2">
           <div className="inline-flex items-center gap-1">
@@ -440,7 +382,6 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
       </section>
 
       <aside className="lg:col-span-6 space-y-4">
-        {mode === 'analysis' ? (
           <>
             <div className="bg-white border border-[#E5E5E0] rounded-xl p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -553,51 +494,6 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
               </button>
             </div>
           </>
-        ) : (
-          <div className="bg-white border border-[#E5E5E0] rounded-xl p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold text-[#14171A]">Pass &amp; Play</h3>
-                <p className="text-xs text-[#5C6470]">
-                  {gameOverState ?? `${turn === 'white' ? 'White' : 'Black'} to move`}
-                </p>
-              </div>
-              <label className="inline-flex items-center gap-1.5 text-xs text-[#374151] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={autoFlip}
-                  onChange={(e) => setAutoFlip(e.target.checked)}
-                />
-                Auto-flip board
-              </label>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {[
-                { label: 'Untimed', sec: 0 },
-                { label: '3 min', sec: 180 },
-                { label: '5 min', sec: 300 },
-                { label: '10 min', sec: 600 },
-              ].map((opt) => (
-                <button
-                  key={opt.sec}
-                  type="button"
-                  onClick={() => {
-                    setClockBaseSec(opt.sec);
-                    setWhiteClock(opt.sec);
-                    setBlackClock(opt.sec);
-                  }}
-                  className={`h-7 px-2.5 rounded-md text-xs font-medium border cursor-pointer ${
-                    clockBaseSec === opt.sec
-                      ? 'bg-[#14171A] text-white border-[#14171A]'
-                      : 'bg-[#FAF9F7] text-[#374151] border-[#E5E5E0]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
 
         <div className="bg-white border border-[#E5E5E0] rounded-xl overflow-hidden">
           <div className="px-4 py-2.5 border-b border-[#E5E5E0] bg-[#FAF9F7] flex items-center justify-between">
