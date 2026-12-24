@@ -111,6 +111,19 @@ const DRILL_CONTEXT_PLIES = 5;
     jump in DRILL_CONTEXT_PLIES before the slip. */
 const DRILL_FULL_START_MAX_PLY = 10;
 
+/**
+ * Move number for a 1-based game ply — the single source of truth for
+ * numbering everywhere in this file. Ply 1–2 are move 1, ply 3–4 move 2,
+ * and so on: moveNumber = ceil(ply / 2). (The 0-based form
+ * `Math.floor(i / 2) + 1` is only correct for a 0-based index; applied
+ * to a 1-based ply it numbers every Black move one too high — ply 14,
+ * Black's 7th move, came out as 8, so the panel, the drill and the
+ * continuations disagreed about the same move.)
+ */
+export function moveNumberForPly(ply: number): number {
+  return Math.floor((ply + 1) / 2);
+}
+
 function loadMastery(): MasteryMap {
   try {
     const raw = window.localStorage.getItem(MASTERY_STORAGE_KEY);
@@ -240,7 +253,10 @@ function leakFromAnalysis(
     if (!worst || dropCp > worst.evalDropCp) {
       worst = {
         ply: m.ply,
-        moveNumber: m.moveNumber,
+        // Derived from the ply, never trusted from the stored move:
+        // a stored moveNumber computed as floor(ply/2)+1 numbers
+        // every Black move one too high.
+        moveNumber: moveNumberForPly(m.ply),
         san: m.playedMoveSan,
         evalDropCp: dropCp,
       };
@@ -261,7 +277,8 @@ function worstLeakFromDrops(
       if (!worst || dropCp > worst.evalDropCp) {
         worst = {
           ply: drop.ply,
-          moveNumber: drop.moveNumber,
+          // Derived from the ply — see leakFromAnalysis.
+          moveNumber: moveNumberForPly(drop.ply),
           san: drop.san,
           evalDropCp: dropCp,
         };
@@ -735,7 +752,7 @@ export function buildDrillMoves(
       fen,
       correction.replySan,
       nextPly,
-      Math.floor(nextPly / 2) + 1,
+      moveNumberForPly(nextPly),
       replyColor,
     );
     if (reply) {
@@ -822,14 +839,14 @@ export async function computeLeakCorrection(
   if (bestSan === leak.san) {
     return {
       status: 'none',
-      note: `Stockfish agrees with ${moveLabel(leak.moveNumber, leakMove.color, leak.san)} here — no better move at depth ${CORRECTION_DEPTH}.`,
+      note: `Stockfish agrees with ${moveLabel(moveNumberForPly(leak.ply), leakMove.color, leak.san)} here — no better move at depth ${CORRECTION_DEPTH}.`,
     };
   }
   const fix = moveFromFen(
     leakMove.fenBefore,
     bestSan,
     leak.ply,
-    leak.moveNumber,
+    moveNumberForPly(leak.ply),
     leakMove.color,
   );
   if (!fix) {
@@ -865,7 +882,7 @@ export async function computeLeakCorrection(
     leakMove.fenBefore,
     leak.san,
     leak.ply,
-    leak.moveNumber,
+    moveNumberForPly(leak.ply),
     leakMove.color,
   );
   if (oldMove) {
@@ -1262,7 +1279,7 @@ export function OpeningRepertoireTrainer({
     activeLine?.color === 'white' ? 'black' : 'white';
   const opponentNameForWhy = opponentColorForWhy === 'white' ? 'White' : 'Black';
   const replyMoveNumberForWhy = leakForWhy
-    ? Math.floor((leakForWhy.ply + 1) / 2) + 1
+    ? moveNumberForPly(leakForWhy.ply + 1)
     : 1;
 
   // Auto-play opponent's move cleanly
@@ -1400,7 +1417,7 @@ export function OpeningRepertoireTrainer({
           title: `That's your old move — ${moveLabel(leak.moveNumber, currentMove.color, leak.san)} cost ${(leak.evalDropCp / 100).toFixed(2)} pawns`,
           detail:
             refutation
-              ? `After it ${opponentName} plays ${moveLabel(Math.floor((leak.ply + 1) / 2) + 1, opponentColor, refutation.replySan)} and you're at ${formatPlayerEval(refutation.scoreCp, refutation.mate, opponentName)}${refutation.note ? ` — ${refutation.note}` : ''} Play ${moveLabel(currentMove.moveNumber, currentMove.color, fix.bestSan)} instead.`
+              ? `After it ${opponentName} plays ${moveLabel(moveNumberForPly(leak.ply + 1), opponentColor, refutation.replySan)} and you're at ${formatPlayerEval(refutation.scoreCp, refutation.mate, opponentName)}${refutation.note ? ` — ${refutation.note}` : ''} Play ${moveLabel(currentMove.moveNumber, currentMove.color, fix.bestSan)} instead.`
               : `Play ${moveLabel(currentMove.moveNumber, currentMove.color, fix.bestSan)} instead — Stockfish keeps you at ${formatEngineScore(fix.scoreCp, fix.mate)} after it.`,
           arrow: fixCoords
             ? { startSquare: fixCoords.from, endSquare: fixCoords.to, color: '#16A34A' }
@@ -1775,7 +1792,7 @@ export function OpeningRepertoireTrainer({
 
                 {drillSlice.startedMidLine && drillLine && (
                   <p className="text-[11px] text-[#5C6470]">
-                    Jumped in at move {Math.floor((drillSlice.startPly + 1) / 2)} — the
+                    Jumped in at move {moveNumberForPly(drillSlice.startPly)} — the
                     opening before that is context, not part of the quiz; the drill starts a
                     few moves before the slip.
                   </p>

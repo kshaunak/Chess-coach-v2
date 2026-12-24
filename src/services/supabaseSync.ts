@@ -533,10 +533,13 @@ function asFlaggedMoves(
           : `${gameId}_ply_${ply}`,
       gameId,
       ply,
-      moveNumber:
-        typeof item.moveNumber === 'number'
-          ? item.moveNumber
-          : Math.floor(ply / 2) + 1,
+      // Derived from the 1-based ply — the single source of truth.
+      // Never trust a stored moveNumber: the server used to compute
+      // it as floor(ply/2)+1, which numbers every Black move one too
+      // high (ply 14, Black's 7th move, came out as 8). Local
+      // analyses compute it correctly from a 0-based index, so
+      // deriving it from ply changes nothing for them.
+      moveNumber: Math.floor((ply + 1) / 2),
       playedMoveSan:
         typeof item.playedMoveSan === 'string' ? item.playedMoveSan : '',
       evalBeforeCp,

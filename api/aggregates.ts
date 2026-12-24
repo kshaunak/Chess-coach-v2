@@ -372,7 +372,9 @@ function analysisRowToSummary(
       playerColor: game.playerColor,
       result: game.result,
       opening: game.opening,
-      moveNumber: Math.floor(ply / 2) + 1,
+      // ply is 1-based: move number is ceil(ply/2) — see
+      // analysisRowToClient in api/supabase.ts.
+      moveNumber: Math.floor((ply + 1) / 2),
       ply,
       fenBefore: '',
       fenAfter: '',

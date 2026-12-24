@@ -245,7 +245,11 @@ function analysisRowToClient(
       id: `${gameId}_ply_${ply}`,
       gameId,
       ply,
-      moveNumber: Math.floor(ply / 2) + 1,
+      // ply is 1-based: move number is ceil(ply/2). The 0-based form
+      // floor(ply/2)+1 numbers every Black move one too high (ply 14,
+      // Black's 7th move, came out as 8), so the trainer panel, drill
+      // and continuations disagreed about the same move.
+      moveNumber: Math.floor((ply + 1) / 2),
       playedMoveSan: typeof km.san === 'string' ? km.san : '',
       evalBeforeCp,
       evalAfterCp,
