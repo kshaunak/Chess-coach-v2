@@ -13,6 +13,8 @@ import {
 import { INTERACTIVE_LESSONS } from '../data/lessons.ts';
 import { useBoardTheme } from '../utils/boardTheme.ts';
 import { playChessSound, playMoveSoundForSan } from '../utils/soundEffects.ts';
+import { usePromotionPicker } from './PromotionPicker.tsx';
+import type { PromotionPiece } from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
 const LESSONS_STORAGE_KEY = 'chess_coach_lessons_done_v1';
@@ -106,18 +108,20 @@ export function InteractiveLessonsPanel() {
     });
   }, []);
 
-  const handleDrop = useCallback(
-    (sourceSquare: string, targetSquare: string | null): boolean => {
-      if (!targetSquare || feedback?.ok) return false;
+  const executeDrop = useCallback(
+    (sourceSquare: string, targetSquare: string, promotion: PromotionPiece): boolean => {
+      if (feedback?.ok) return false;
       const chess = new Chess(step.fen);
       let moved;
       try {
-        moved = chess.move({ from: sourceSquare, to: targetSquare, promotion: 'q' });
+        moved = chess.move({ from: sourceSquare, to: targetSquare, promotion });
       } catch {
         return false;
       }
       if (!moved) return false;
 
+      // SAN carries the promotion piece, so a wrong under-promotion can
+      // never match the lesson's solution SAN.
       if (moved.san === step.solutionSan) {
         playMoveSoundForSan(moved.san, 'brilliant');
         setShowHint(false);
@@ -144,6 +148,24 @@ export function InteractiveLessonsPanel() {
       return false;
     },
     [feedback?.ok, lesson.id, lesson.steps.length, markLessonDone, step, stepIdx],
+  );
+
+  const { requestPromotion, promotionPicker } = usePromotionPicker(
+    useCallback(
+      (from: string, to: string, piece: PromotionPiece) => {
+        void executeDrop(from, to, piece);
+      },
+      [executeDrop],
+    ),
+  );
+
+  const handleDrop = useCallback(
+    (sourceSquare: string, targetSquare: string | null): boolean => {
+      if (!targetSquare || feedback?.ok) return false;
+      if (requestPromotion(step.fen, sourceSquare, targetSquare)) return false;
+      return executeDrop(sourceSquare, targetSquare, 'q');
+    },
+    [executeDrop, feedback?.ok, requestPromotion, step],
   );
 
   const handleNext = () => {
@@ -181,6 +203,7 @@ export function InteractiveLessonsPanel() {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {promotionPicker}
       {/* Left: Lesson List */}
       <aside className="lg:col-span-4 bg-white border border-[#E5E5E0] rounded-xl overflow-hidden">
         <div className="px-4 py-3 border-b border-[#E5E5E0] bg-[#FAF9F7] flex items-center justify-between">

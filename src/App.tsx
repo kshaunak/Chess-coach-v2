@@ -21,6 +21,7 @@ import {
 import { fetchRecentLichessGames } from './services/lichessApi.ts';
 import { auth, signInWithGoogle, signOutUser } from './firebase.ts';
 import {
+  isCloudWritesPaused,
   pullAllCloudData,
   pushAnalysisToCloud,
   pushGameToCloud,
@@ -34,7 +35,21 @@ import {
   pushTrainingProgressToCloud,
   safeDocId,
   saveCloudSettings,
+  type CloudUserSettings,
 } from './services/cloudSync.ts';
+import {
+  processOutbox,
+  queueAnalysisForSync,
+  queueGameForSync,
+  queueNoteForSync,
+  queuePlanForSync,
+  queuePuzzleProgressForSync,
+  queueSettingsForSync,
+  queueSnapshotForSync,
+  queueTagForSync,
+  queueThoughtForSync,
+  queueTrainingProgressForSync,
+} from './services/offlineOutbox.ts';
 import { StockfishEngineWorker } from './services/engineWorker.ts';
 import {
   ANALYSIS_DEPTH,
@@ -108,6 +123,11 @@ import {
   computeProfileAnalytics,
   computeWeeklyComparison,
 } from './services/profileService.ts';
+import {
+  estimateRatingAim,
+  pickDominantTimeClass,
+  type AimEstimate,
+} from './services/aimEstimator.ts';
 import { SummaryMetrics } from './components/SummaryMetrics.tsx';
 import { BlunderList } from './components/BlunderList.tsx';
 import { BoardInspector } from './components/BoardInspector.tsx';
@@ -598,6 +618,46 @@ export default function App() {
     };
   }, [hydrateFromDb]);
 
+  // Slice E — push-or-queue: every cloud push in this file goes through
+  // here so a record is never silently dropped. Offline → enqueue straight
+  // away. Online push failure → enqueue for retry. A push that resolves
+  // while Firestore writes are quota-paused resolves WITHOUT writing, so
+  // that is treated as a failure too (see isCloudWritesPaused). Queued
+  // items are flushed by runCloudSync and by OfflineIndicator (on
+  // reconnect / mount / manual Retry); every outbox push is an upsert on
+  // the same Firestore doc id, so a retry can never duplicate a record.
+  // Returns the underlying promise so callers that need to await (e.g.
+  // runCloudSync) can; fire-and-forget callers just `void` it.
+  const pushOrQueue = useCallback(
+    (
+      push: () => Promise<unknown>,
+      enqueue: () => Promise<unknown>,
+      onSuccess?: () => void,
+    ): Promise<void> => {
+      if (!coachUser) return Promise.resolve();
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return enqueue()
+          .then(() => {})
+          .catch(() => {});
+      }
+      return push()
+        .then(() => {
+          if (isCloudWritesPaused()) {
+            return enqueue()
+              .then(() => {})
+              .catch(() => {});
+          }
+          onSuccess?.();
+        })
+        .catch(() => {
+          return enqueue()
+            .then(() => {})
+            .catch(() => {});
+        });
+    },
+    [coachUser],
+  );
+
   const persistCloudSettings = useCallback(
     (overrides?: {
       username?: string;
@@ -609,7 +669,7 @@ export default function App() {
       lastAutoSyncAt?: number;
     }) => {
       if (!coachUser) return;
-      void saveCloudSettings(coachUser.uid, {
+      const settings: CloudUserSettings = {
         username: overrides?.username ?? username,
         analysisScope: overrides?.analysisScope ?? analysisScope,
         autoSyncEnabled: overrides?.autoSyncEnabled ?? autoSyncEnabled,
@@ -619,9 +679,11 @@ export default function App() {
         lastAutoSyncAt: overrides?.lastAutoSyncAt ?? lastAutoSyncAt ?? undefined,
         boardTheme: getBoardThemeId(),
         soundEnabled: getSoundEnabled(),
-      }).catch(() => {
-        // Non-fatal while offline
-      });
+      };
+      void pushOrQueue(
+        () => saveCloudSettings(coachUser.uid, settings),
+        () => queueSettingsForSync(settings),
+      );
     },
     [
       analysisScope,
@@ -631,6 +693,7 @@ export default function App() {
       autoSyncEnabled,
       coachUser,
       lastAutoSyncAt,
+      pushOrQueue,
       username,
     ],
   );
@@ -705,9 +768,24 @@ export default function App() {
   }, []);
 
   const runCloudSync = useCallback(
-    async (user: User, opts?: { forceFullPull?: boolean }) => {
+    async (user: User) => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       setCloudStatus((prev) => ({ ...prev, syncing: true, error: null }));
+      // Flush anything queued while offline (or by a failed push) before
+      // reconciling: a flushed game/analysis is marked known below, so the
+      // bulk upload right after does not re-push it.
+      try {
+        const flushed = await processOutbox(user.uid);
+        for (const item of flushed.succeededItems) {
+          if (item.kind === 'game') knownCloudGameIdsRef.current.add(safeDocId(item.recordKey));
+          else if (item.kind === 'analysis') {
+            knownCloudAnalysisIdsRef.current.add(safeDocId(item.recordKey));
+          }
+        }
+      } catch {
+        // Outbox flush is best-effort; the sync below still runs and the
+        // queued items stay queued for the next reconnect / Retry.
+      }
       // Local-only records not yet in the cloud, found by paging through
       // headers and fetching only the missing records — never loads the
       // whole 8500+ game library or every analysis into memory.
@@ -748,7 +826,6 @@ export default function App() {
         ]);
 
         const canUseIncrementalFastPath =
-          !opts?.forceFullPull &&
           syncedUid === user.uid &&
           Array.isArray(cachedGameIds) &&
           Array.isArray(cachedAnalysisIds);
@@ -870,16 +947,35 @@ export default function App() {
             lichessStats: localLichess,
           });
           await Promise.all([
-            pushTrainingProgressToCloud(
-              user.uid,
-              'puzzle_elo',
-              mergedElo as unknown as Record<string, unknown>,
+            pushOrQueue(
+              () =>
+                pushTrainingProgressToCloud(
+                  user.uid,
+                  'puzzle_elo',
+                  mergedElo as unknown as Record<string, unknown>,
+                ),
+              () =>
+                queueTrainingProgressForSync(
+                  'puzzle_elo',
+                  mergedElo as unknown as Record<string, unknown>,
+                ),
             ),
-            pushTrainingProgressToCloud(user.uid, 'lessons', mergedLessons),
-            pushTrainingProgressToCloud(
-              user.uid,
-              'bot_records',
-              mergedBots as unknown as Record<string, unknown>,
+            pushOrQueue(
+              () => pushTrainingProgressToCloud(user.uid, 'lessons', mergedLessons),
+              () => queueTrainingProgressForSync('lessons', mergedLessons),
+            ),
+            pushOrQueue(
+              () =>
+                pushTrainingProgressToCloud(
+                  user.uid,
+                  'bot_records',
+                  mergedBots as unknown as Record<string, unknown>,
+                ),
+              () =>
+                queueTrainingProgressForSync(
+                  'bot_records',
+                  mergedBots as unknown as Record<string, unknown>,
+                ),
             ),
           ]);
         } finally {
@@ -906,7 +1002,7 @@ export default function App() {
         }));
       }
     },
-    [formatCloudError, hydrateFromDb, saveKnownCloudCache],
+    [formatCloudError, hydrateFromDb, pushOrQueue, saveKnownCloudCache],
   );
 
   // Pull & merge once when user signs in (cached locally after first pull to save Firestore reads)
@@ -919,32 +1015,41 @@ export default function App() {
   useEffect(() => {
     if (!coachUser) return;
     const onPuzzleElo = (e: Event) => {
-      if (suppressCloudEchoRef.current || !navigator.onLine) return;
+      if (suppressCloudEchoRef.current || !coachUser) return;
       const detail = (e as CustomEvent<Record<string, unknown>>).detail;
       if (detail) {
-        void pushTrainingProgressToCloud(coachUser.uid, 'puzzle_elo', detail).catch(() => {});
+        void pushOrQueue(
+          () => pushTrainingProgressToCloud(coachUser.uid, 'puzzle_elo', detail),
+          () => queueTrainingProgressForSync('puzzle_elo', detail),
+        );
       }
     };
     const onLessons = (e: Event) => {
-      if (suppressCloudEchoRef.current || !navigator.onLine) return;
+      if (suppressCloudEchoRef.current || !coachUser) return;
       const detail = (e as CustomEvent<Record<string, unknown>>).detail;
       if (detail) {
-        void pushTrainingProgressToCloud(coachUser.uid, 'lessons', detail).catch(() => {});
+        void pushOrQueue(
+          () => pushTrainingProgressToCloud(coachUser.uid, 'lessons', detail),
+          () => queueTrainingProgressForSync('lessons', detail),
+        );
       }
     };
     const onBots = (e: Event) => {
-      if (suppressCloudEchoRef.current || !navigator.onLine) return;
+      if (suppressCloudEchoRef.current || !coachUser) return;
       const detail = (e as CustomEvent<Record<string, unknown>>).detail;
       if (detail) {
-        void pushTrainingProgressToCloud(coachUser.uid, 'bot_records', detail).catch(() => {});
+        void pushOrQueue(
+          () => pushTrainingProgressToCloud(coachUser.uid, 'bot_records', detail),
+          () => queueTrainingProgressForSync('bot_records', detail),
+        );
       }
     };
     const onTheme = () => {
-      if (suppressCloudEchoRef.current || !navigator.onLine) return;
+      if (suppressCloudEchoRef.current) return;
       persistCloudSettings();
     };
     const onSound = () => {
-      if (suppressCloudEchoRef.current || !navigator.onLine) return;
+      if (suppressCloudEchoRef.current) return;
       persistCloudSettings();
     };
     window.addEventListener(PUZZLE_ELO_CHANGE_EVENT, onPuzzleElo);
@@ -959,7 +1064,7 @@ export default function App() {
       window.removeEventListener(BOARD_THEME_CHANGE_EVENT, onTheme);
       window.removeEventListener(SOUND_CHANGE_EVENT, onSound);
     };
-  }, [coachUser, persistCloudSettings]);
+  }, [coachUser, persistCloudSettings, pushOrQueue]);
 
   const handleSignInGoogle = useCallback(async () => {
     setCloudStatus((prev) => ({ ...prev, error: null }));
@@ -995,7 +1100,10 @@ export default function App() {
 
   const handleSyncCloudNow = useCallback(async () => {
     if (!coachUser) return;
-    await runCloudSync(coachUser, { forceFullPull: true });
+    // Incremental path: the fast path when this device has synced before,
+    // otherwise the count-gated pull in pullAllCloudData (count + updatedAt
+    // watermark — no forced full re-read).
+    await runCloudSync(coachUser);
   }, [coachUser, runCloudSync]);
 
   const markActivity = useCallback(() => {
@@ -1038,6 +1146,24 @@ export default function App() {
         ? gameResults
         : gameResults.filter((g) => g.timeClass === profileTimeClass),
     [gameResults, profileTimeClass],
+  );
+
+  // Rating aim (aim-in-PlanTab slice): the exact computation ProfileTab
+  // uses — snapshots + analysed games + aggregated profile — computed once
+  // here and shared with both tabs, so the estimator logic is not
+  // duplicated. App holds no separate explicit-ratings state, so no
+  // `ratings` input is passed: the estimator falls back to the latest
+  // snapshot rating, exactly as in ProfileTab.
+  const ratingAim = useMemo<AimEstimate>(
+    () =>
+      estimateRatingAim({
+        snapshots,
+        games: displayedGames,
+        profile: displayedProfile,
+        timeClass: pickDominantTimeClass(displayedGames),
+        horizonWeeks: 10,
+      }),
+    [displayedGames, displayedProfile, snapshots],
   );
 
   // Slice B: one coach context for every Gemini-backed coach call, derived
@@ -1423,21 +1549,25 @@ export default function App() {
 
         await saveGameRecord(gameRecord);
         await saveAnalysisResult(result);
-        if (coachUser && typeof navigator !== 'undefined' && navigator.onLine) {
-          void pushGameToCloud(coachUser.uid, gameRecord)
-            .then(() => {
+        if (coachUser) {
+          pushOrQueue(
+            () => pushGameToCloud(coachUser.uid, gameRecord),
+            () => queueGameForSync(gameRecord),
+            () => {
               knownCloudGameIdsRef.current.add(safeDocId(gameRecord.gameId));
               setCloudStatus((prev) => ({ ...prev, cloudGamesCount: knownCloudGameIdsRef.current.size }));
               void saveKnownCloudCache(coachUser.uid);
-            })
-            .catch(() => {});
-          void pushAnalysisToCloud(coachUser.uid, result)
-            .then(() => {
+            },
+          );
+          pushOrQueue(
+            () => pushAnalysisToCloud(coachUser.uid, result),
+            () => queueAnalysisForSync(result),
+            () => {
               knownCloudAnalysisIdsRef.current.add(safeDocId(result.gameId));
               setCloudStatus((prev) => ({ ...prev, cloudAnalysesCount: knownCloudAnalysisIdsRef.current.size }));
               void saveKnownCloudCache(coachUser.uid);
-            })
-            .catch(() => {});
+            },
+          );
         }
         if (pendingFullEval) {
           try {
@@ -1505,8 +1635,11 @@ export default function App() {
         ratings,
       };
       await saveSnapshot(snapshot);
-      if (coachUser && typeof navigator !== 'undefined' && navigator.onLine) {
-        void pushSnapshotToCloud(coachUser.uid, snapshot).catch(() => {});
+      if (coachUser) {
+        pushOrQueue(
+          () => pushSnapshotToCloud(coachUser.uid, snapshot),
+          () => queueSnapshotForSync(snapshot),
+        );
       }
       setSnapshots(await getAllSnapshots());
       setPendingAutoGamesCount(0);
@@ -1583,6 +1716,7 @@ export default function App() {
     gameResults,
     isAnalyzing,
     markActivity,
+    pushOrQueue,
     tags,
     thoughts,
     username,
@@ -1633,24 +1767,27 @@ export default function App() {
 
       const flushCloudBuffer = () => {
         if (!coachUser || cloudBuffer.length === 0) return;
-        if (typeof navigator !== 'undefined' && !navigator.onLine) return;
         const toPush = cloudBuffer.splice(0, cloudBuffer.length);
-        // Fire-and-forget so Firestore quota/backoff never blocks Stockfish analysis
-        void pushNewAnalysesBatchToCloud(
-          coachUser.uid,
-          toPush,
-          knownCloudAnalysisIdsRef.current,
-        )
-          .then(() => {
+        // Fire-and-forget so Firestore quota/backoff never blocks Stockfish analysis.
+        // A failed batch is queued per-analysis: the next runCloudSync would
+        // re-push them anyway via collectUnsyncedLocal, but the outbox also
+        // retries them on reconnect without waiting for a sync.
+        pushOrQueue(
+          () =>
+            pushNewAnalysesBatchToCloud(
+              coachUser.uid,
+              toPush,
+              knownCloudAnalysisIdsRef.current,
+            ),
+          () => Promise.all(toPush.map((r) => queueAnalysisForSync(r))),
+          () => {
             setCloudStatus((prev) => ({
               ...prev,
               cloudAnalysesCount: knownCloudAnalysisIdsRef.current.size,
             }));
             void saveKnownCloudCache(coachUser.uid);
-          })
-          .catch(() => {
-            // Non-fatal; will sync on next runCloudSync
-          });
+          },
+        );
       };
 
       const flushUiResults = () => {
@@ -1820,7 +1957,7 @@ export default function App() {
         }
       }
     },
-    [coachUser, gameResults, isAnalyzing, markActivity],
+    [coachUser, gameResults, isAnalyzing, markActivity, pushOrQueue],
   );
 
   // Instant post-game flow: jump straight to the latest newly synced game in Game Review
@@ -1930,17 +2067,19 @@ export default function App() {
           // ignore
         }
       }
-      if (coachUser && typeof navigator !== 'undefined' && navigator.onLine) {
-        void pushAnalysisToCloud(coachUser.uid, result)
-          .then(() => {
+      if (coachUser) {
+        pushOrQueue(
+          () => pushAnalysisToCloud(coachUser.uid, result),
+          () => queueAnalysisForSync(result),
+          () => {
             knownCloudAnalysisIdsRef.current.add(safeDocId(result.gameId));
             setCloudStatus((prev) => ({
               ...prev,
               cloudAnalysesCount: knownCloudAnalysisIdsRef.current.size,
             }));
             void saveKnownCloudCache(coachUser.uid);
-          })
-          .catch(() => {});
+          },
+        );
       }
 
       const map = new Map<string, GameAnalysisResult>(gameResults.map((g) => [g.gameId, g]));
@@ -1986,6 +2125,7 @@ export default function App() {
     isAnalyzing,
     latestAutoGameId,
     markActivity,
+    pushOrQueue,
     saveKnownCloudCache,
     storedGames,
   ]);
@@ -2044,15 +2184,17 @@ export default function App() {
           setTotalGamesCount(counts.games);
           setTotalAnalysesCount(counts.analyses);
           if (coachUser) {
-            void pushNewGamesBatchToCloud(coachUser.uid, newRecords, knownCloudGameIdsRef.current)
-              .then(() => {
+            pushOrQueue(
+              () => pushNewGamesBatchToCloud(coachUser.uid, newRecords, knownCloudGameIdsRef.current),
+              () => Promise.all(newRecords.map((r) => queueGameForSync(r))),
+              () => {
                 setCloudStatus((prev) => ({
                   ...prev,
                   cloudGamesCount: knownCloudGameIdsRef.current.size,
                 }));
                 void saveKnownCloudCache(coachUser.uid);
-              })
-              .catch(() => {});
+              },
+            );
           }
         }
 
@@ -2079,7 +2221,7 @@ export default function App() {
         autoSyncBusyRef.current = false;
       }
     },
-    [autoOpenLastGame, autoSyncAnalyze, coachUser, handleAnalyze, isAnalyzing, saveKnownCloudCache, username],
+    [autoOpenLastGame, autoSyncAnalyze, coachUser, handleAnalyze, isAnalyzing, pushOrQueue, saveKnownCloudCache, username],
   );
 
   // Run auto-sync on app open, tab focus, and every 5 minutes when enabled
@@ -2269,13 +2411,22 @@ export default function App() {
                 batchRecords,
                 knownCloudGameIdsRef.current,
               );
-              setCloudStatus((prev) => ({
-                ...prev,
-                cloudGamesCount: knownCloudGameIdsRef.current.size,
-              }));
-              void saveKnownCloudCache(coachUser.uid);
+              if (isCloudWritesPaused()) {
+                // Quota-paused batch resolves without writing: queue the
+                // records so they retry instead of looking synced.
+                await Promise.all(batchRecords.map((r) => queueGameForSync(r))).catch(() => {});
+              } else {
+                setCloudStatus((prev) => ({
+                  ...prev,
+                  cloudGamesCount: knownCloudGameIdsRef.current.size,
+                }));
+                void saveKnownCloudCache(coachUser.uid);
+              }
             } catch {
-              // Non-fatal if Firestore quota is temporarily exceeded; local archive continues
+              // Non-fatal if Firestore quota is temporarily exceeded; local archive continues.
+              // Queue the batch so the games retry on reconnect instead of
+              // waiting for the next full sync reconciliation.
+              await Promise.all(batchRecords.map((r) => queueGameForSync(r))).catch(() => {});
             }
           }
         }
@@ -2448,20 +2599,22 @@ export default function App() {
       const counts = await getCounts();
       setTotalGamesCount(counts.games);
       setTotalAnalysesCount(counts.analyses);
-      if (coachUser && typeof navigator !== 'undefined' && navigator.onLine) {
-        void pushNewGamesBatchToCloud(coachUser.uid, newRecords, knownCloudGameIdsRef.current)
-          .then(() => {
+      if (coachUser) {
+        pushOrQueue(
+          () => pushNewGamesBatchToCloud(coachUser.uid, newRecords, knownCloudGameIdsRef.current),
+          () => Promise.all(newRecords.map((r) => queueGameForSync(r))),
+          () => {
             setCloudStatus((prev) => ({
               ...prev,
               cloudGamesCount: knownCloudGameIdsRef.current.size,
             }));
             void saveKnownCloudCache(coachUser.uid);
-          })
-          .catch(() => {});
+          },
+        );
       }
     }
     return newRecords.length;
-  }, [coachUser, lichessUsername, saveKnownCloudCache]);
+  }, [coachUser, lichessUsername, pushOrQueue, saveKnownCloudCache]);
 
   // Phase 2: Save thought note
   const handleSaveThought = useCallback(
@@ -2477,15 +2630,19 @@ export default function App() {
       };
       setThoughts((prev) => ({ ...prev, [key]: record }));
       void saveThoughtNote(record);
-      if (coachUser && typeof navigator !== 'undefined' && navigator.onLine) {
-        void pushNoteToCloud(coachUser.uid, key, move.gameId, move.ply, {
-          note,
-          skipped,
-        }).catch(() => {});
+      if (coachUser) {
+        pushOrQueue(
+          () =>
+            pushNoteToCloud(coachUser.uid, key, move.gameId, move.ply, {
+              note,
+              skipped,
+            }),
+          () => queueThoughtForSync(record),
+        );
       }
       markActivity();
     },
-    [coachUser, markActivity],
+    [coachUser, markActivity, pushOrQueue],
   );
 
   // Phase 1 & 2: Explain single move via shared Gemini queue
@@ -2521,12 +2678,21 @@ export default function App() {
         };
         setExplanations((prev) => ({ ...prev, [key]: result }));
         setTags((prev) => ({ ...prev, [key]: tagRecord }));
-        if (coachUser && typeof navigator !== 'undefined' && navigator.onLine) {
-          void pushNoteToCloud(coachUser.uid, key, move.gameId, move.ply, {
-            theme: result.theme,
-            source: 'explain',
-            explanation: result,
-          }).catch(() => {});
+        if (coachUser) {
+          pushOrQueue(
+            () =>
+              pushNoteToCloud(coachUser.uid, key, move.gameId, move.ply, {
+                theme: result.theme,
+                source: 'explain',
+                explanation: result,
+              }),
+            () =>
+              queueNoteForSync(key, move.gameId, move.ply, {
+                theme: result.theme,
+                source: 'explain',
+                explanation: result,
+              }),
+          );
         }
         markActivity();
       } catch (err) {
@@ -2536,7 +2702,7 @@ export default function App() {
         setExplainingKey(null);
       }
     },
-    [coachUser, explainingKey, explanations, markActivity, playerContext, thoughts],
+    [coachUser, explainingKey, explanations, markActivity, playerContext, pushOrQueue, thoughts],
   );
 
   // Phase 3: Batch tag all untagged mistakes (8 at a time)
@@ -2588,12 +2754,16 @@ export default function App() {
 
         if (newRecords.length > 0) {
           await saveTagRecords(newRecords);
-          if (coachUser && typeof navigator !== 'undefined' && navigator.onLine) {
+          if (coachUser) {
             for (const rec of newRecords) {
-              void pushNoteToCloud(coachUser.uid, rec.key, rec.gameId, rec.ply, {
-                theme: rec.theme,
-                source: rec.source,
-              }).catch(() => {});
+              pushOrQueue(
+                () =>
+                  pushNoteToCloud(coachUser.uid, rec.key, rec.gameId, rec.ply, {
+                    theme: rec.theme,
+                    source: rec.source,
+                  }),
+                () => queueTagForSync(rec),
+              );
             }
           }
           setTags((prev) => {
@@ -2615,7 +2785,7 @@ export default function App() {
     } finally {
       setIsTagging(false);
     }
-  }, [allFlaggedMoves, coachUser, explanations, isTagging, markActivity, tags]);
+  }, [allFlaggedMoves, coachUser, explanations, isTagging, markActivity, pushOrQueue, tags]);
 
   // Phase 3: Coach summary
   const handleGenerateSummary = useCallback(async () => {
@@ -2683,12 +2853,15 @@ export default function App() {
     (progressRec: PuzzleProgress) => {
       setPuzzleProgress((prev) => ({ ...prev, [progressRec.key]: progressRec }));
       void savePuzzleProgress(progressRec);
-      if (coachUser && typeof navigator !== 'undefined' && navigator.onLine) {
-        void pushPuzzleProgressToCloud(coachUser.uid, progressRec).catch(() => {});
+      if (coachUser) {
+        pushOrQueue(
+          () => pushPuzzleProgressToCloud(coachUser.uid, progressRec),
+          () => queuePuzzleProgressForSync(progressRec),
+        );
       }
       markActivity();
     },
-    [coachUser, markActivity],
+    [coachUser, markActivity, pushOrQueue],
   );
 
   const handleRecordLichessAttempt = useCallback(
@@ -2708,14 +2881,17 @@ export default function App() {
       const nextList = [...lichessStats.filter((s) => s.theme !== theme), updated];
       setLichessStats(nextList);
       void saveLichessThemeStat(updated);
-      if (coachUser && typeof navigator !== 'undefined' && navigator.onLine) {
+      if (coachUser) {
         const map: Record<string, unknown> = {};
         for (const s of nextList) map[safeDocId(s.theme)] = s;
-        void pushTrainingProgressToCloud(coachUser.uid, 'lichess_stats', map).catch(() => {});
+        pushOrQueue(
+          () => pushTrainingProgressToCloud(coachUser.uid, 'lichess_stats', map),
+          () => queueTrainingProgressForSync('lichess_stats', map),
+        );
       }
       markActivity();
     },
-    [coachUser, lichessStats, markActivity],
+    [coachUser, lichessStats, markActivity, pushOrQueue],
   );
 
   // Phase 5: Weekly plan & review
@@ -2761,8 +2937,11 @@ export default function App() {
       };
 
       await savePlan(newPlan);
-      if (coachUser && typeof navigator !== 'undefined' && navigator.onLine) {
-        void pushPlanToCloud(coachUser.uid, newPlan).catch(() => {});
+      if (coachUser) {
+        pushOrQueue(
+          () => pushPlanToCloud(coachUser.uid, newPlan),
+          () => queuePlanForSync(newPlan),
+        );
       }
       setPlans((prev) => [newPlan, ...prev]);
       markActivity();
@@ -2771,7 +2950,7 @@ export default function App() {
     } finally {
       setIsGeneratingPlan(false);
     }
-  }, [coachUser, currentPlan, isGeneratingPlan, markActivity, playerContext, profile, snapshots]);
+  }, [coachUser, currentPlan, isGeneratingPlan, markActivity, playerContext, profile, pushOrQueue, snapshots]);
 
   const handleTogglePlanTask = useCallback(
     (dayIndex: number, taskId: string) => {
@@ -2791,12 +2970,15 @@ export default function App() {
       };
       setPlans((prev) => [updatedPlan, ...prev.slice(1)]);
       void savePlan(updatedPlan);
-      if (coachUser && typeof navigator !== 'undefined' && navigator.onLine) {
-        void pushPlanToCloud(coachUser.uid, updatedPlan).catch(() => {});
+      if (coachUser) {
+        pushOrQueue(
+          () => pushPlanToCloud(coachUser.uid, updatedPlan),
+          () => queuePlanForSync(updatedPlan),
+        );
       }
       markActivity();
     },
-    [coachUser, currentPlan, markActivity],
+    [coachUser, currentPlan, markActivity, pushOrQueue],
   );
 
   const handleGenerateReview = useCallback(async () => {
@@ -2824,8 +3006,11 @@ export default function App() {
         },
       };
       await savePlan(updatedPlan);
-      if (coachUser && typeof navigator !== 'undefined' && navigator.onLine) {
-        void pushPlanToCloud(coachUser.uid, updatedPlan).catch(() => {});
+      if (coachUser) {
+        pushOrQueue(
+          () => pushPlanToCloud(coachUser.uid, updatedPlan),
+          () => queuePlanForSync(updatedPlan),
+        );
       }
       setPlans((prev) => [updatedPlan, ...prev.slice(1)]);
       markActivity();
@@ -2834,7 +3019,7 @@ export default function App() {
     } finally {
       setIsGeneratingReview(false);
     }
-  }, [coachUser, currentPlan, isGeneratingReview, markActivity, playerContext, profile, snapshots]);
+  }, [coachUser, currentPlan, isGeneratingReview, markActivity, playerContext, profile, pushOrQueue, snapshots]);
 
   // Phase 7: Coach chat & position questions
   const handleCancelChat = useCallback(() => {
@@ -3509,6 +3694,7 @@ export default function App() {
             <PlanTab
             currentPlan={currentPlan}
             leakDecay={leakDecay}
+            ratingAim={ratingAim}
             gamesCount={totalAnalysesCount}
             isGeneratingPlan={isGeneratingPlan}
             isGeneratingReview={isGeneratingReview}

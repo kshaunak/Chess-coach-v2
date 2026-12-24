@@ -41,6 +41,40 @@ export function clampScoreCp(cp: number, mate: number | null): number {
   return Math.round(cp);
 }
 
+/**
+ * Returns the UCI string when it names a legal move in the given position,
+ * otherwise null. Engine output must never be trusted blindly: a stale or
+ * glitched bestmove (wrong position, truncated PV, '0000') applied with
+ * chess.move() throws, and a bot turn that throws without moving leaves the
+ * game stuck on the engine's turn forever — no state changes, so the bot
+ * effect never re-runs. Every consumer must validate through here first.
+ */
+export function legalMoveUci(fen: string, uci: string | null | undefined): string | null {
+  if (!uci || uci.length < 4) return null;
+  try {
+    const chess = new Chess(fen);
+    const legal = chess.moves({ verbose: true });
+    return legal.some((m) => `${m.from}${m.to}${m.promotion ?? ''}` === uci)
+      ? uci
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** UCI of an arbitrary legal move in the position (deterministic first), or null when none exist. */
+export function firstLegalMoveUci(fen: string): string | null {
+  try {
+    const chess = new Chess(fen);
+    const legal = chess.moves({ verbose: true });
+    if (legal.length === 0) return null;
+    const m = legal[0];
+    return `${m.from}${m.to}${m.promotion ?? ''}`;
+  } catch {
+    return null;
+  }
+}
+
 interface ParsedInfoLine {
   depth: number;
   scoreCp: number;

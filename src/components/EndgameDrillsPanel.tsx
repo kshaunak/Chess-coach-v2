@@ -4,9 +4,11 @@ import { Chessboard } from 'react-chessboard';
 import {
   AlertCircle,
   CheckCircle2,
+  Circle,
   Lightbulb,
   Loader2,
   RotateCcw,
+  Target,
   Undo2,
   XCircle,
 } from 'lucide-react';
@@ -18,6 +20,10 @@ import {
 } from '../data/endgameDrills.ts';
 import type { StockfishEngineWorker } from '../services/engineWorker.ts';
 import { formatEvalCp } from '../services/analysisService.ts';
+import {
+  evaluateTechnique,
+  type TechniquePlayerMove,
+} from '../services/endgameTechnique.ts';
 import { CctChecklist, type CctState } from './CctChecklist.tsx';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
@@ -82,8 +88,17 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
     null,
   );
   const [cct, setCct] = useState<CctState>({ checks: false, captures: false, threats: false });
+  const [playerMoves, setPlayerMoves] = useState<TechniquePlayerMove[]>([]);
+  // True only when the finished drill's technique was demonstrated (see
+  // finishDrill). A win without the technique leaves this false.
+  const [techniquePassed, setTechniquePassed] = useState(false);
 
   const runIdRef = useRef(0);
+
+  const technique = useMemo(
+    () => evaluateTechnique(activeDrill.id, playerMoves, movesSan, activeDrill.fen),
+    [activeDrill, movesSan, playerMoves],
+  );
 
   const markMastered = useCallback((drillId: string) => {
     setMastered((prev) => {
@@ -94,12 +109,53 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
     });
   }, []);
 
+  /**
+   * Finishes a drill that reached its goal. The drill is only marked
+   * mastered when the technique was demonstrated — winning the position
+   * by any other means counts as a finish, not a mastery, and the
+   * message names the steps still to show.
+   */
+  const finishDrill = useCallback(
+    (
+      drill: EndgameDrill,
+      attemptPlayerMoves: TechniquePlayerMove[],
+      attemptAllMovesSan: string[],
+      outcomeMsg: string,
+    ) => {
+      const result = evaluateTechnique(
+        drill.id,
+        attemptPlayerMoves,
+        attemptAllMovesSan,
+        drill.fen,
+      );
+      if (result.allDemonstrated) {
+        setTechniquePassed(true);
+        setStatus('won');
+        setStatusMsg(
+          result.hasTechnique
+            ? `${outcomeMsg} Technique demonstrated (${result.demonstratedCount}/${result.totalCount} key steps).`
+            : outcomeMsg,
+        );
+        markMastered(drill.id);
+      } else {
+        setTechniquePassed(false);
+        setStatus('won');
+        setStatusMsg(
+          `${outcomeMsg} But the technique wasn’t fully shown — still to demonstrate: ${result.missingLabels.join('; ')}. Replay the drill to master it.`,
+        );
+      }
+    },
+    [markMastered],
+  );
+
   const resetDrill = useCallback((drill: EndgameDrill) => {
     runIdRef.current += 1;
     setFen(drill.fen);
     setFenHistory([]);
     setMovesSan([]);
     setPlayerMoveCount(0);
+    setPlayerMoves([]);
+    setTechniquePassed(false);
     setStatus('playing');
     setStatusMsg('');
     setEvalCp(null);
@@ -158,11 +214,13 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
     setFenHistory((h) => h.slice(0, targetIdx));
     setMovesSan((m) => m.slice(0, targetIdx));
     setPlayerMoveCount((c) => Math.max(0, c - 1));
+    setPlayerMoves((m) => m.slice(0, Math.max(0, playerMoveCount - 1)));
+    setTechniquePassed(false);
     setStatus('playing');
     setStatusMsg('');
     setHintArrow(null);
     setError(null);
-  }, [busy, fenHistory, status]);
+  }, [busy, fenHistory, playerMoveCount, status]);
 
   const handleDrop = useCallback(
     (sourceSquare: string, targetSquare: string | null): boolean => {
@@ -185,26 +243,43 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
 
       const fenAfterUser = chess.fen();
       const nextPlayerMoves = playerMoveCount + 1;
+      const techniqueMove: TechniquePlayerMove = {
+        san: played.san,
+        from: played.from,
+        to: played.to,
+        piece: played.piece,
+        fenBefore: fen,
+        fenAfter: fenAfterUser,
+      };
+      const nextTechniqueMoves = [...playerMoves, techniqueMove];
+      const nextAllMovesSan = [...movesSan, played.san];
       setFenHistory((h) => [...h, fen]);
       setMovesSan((m) => [...m, played.san]);
       setFen(fenAfterUser);
       setPlayerMoveCount(nextPlayerMoves);
+      setPlayerMoves(nextTechniqueMoves);
       setHintArrow(null);
       setError(null);
       setCct({ checks: false, captures: false, threats: false });
 
       // Immediate terminal check after player move.
       if (chess.isCheckmate()) {
-        setStatus('won');
-        setStatusMsg(`Checkmate! You mastered "${activeDrill.title}".`);
-        markMastered(activeDrill.id);
+        finishDrill(
+          activeDrill,
+          nextTechniqueMoves,
+          nextAllMovesSan,
+          `Checkmate! You finished "${activeDrill.title}".`,
+        );
         return true;
       }
       if (chess.isDraw() || chess.isStalemate()) {
         if (activeDrill.goal === 'draw') {
-          setStatus('won');
-          setStatusMsg(`Draw held! You mastered "${activeDrill.title}".`);
-          markMastered(activeDrill.id);
+          finishDrill(
+            activeDrill,
+            nextTechniqueMoves,
+            nextAllMovesSan,
+            `Draw held! You finished "${activeDrill.title}".`,
+          );
         } else {
           setStatus('failed');
           setStatusMsg('Draw/stalemate! Reset or Undo to try finding the win.');
@@ -235,20 +310,22 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
             }
             const target = activeDrill.targetMoves ?? 8;
             if (nextPlayerMoves >= target) {
-              setStatus('won');
-              setStatusMsg(
-                `Held the draw for ${nextPlayerMoves} moves (eval ${formatEvalCp(myScoreCp)})! Drill mastered.`,
+              finishDrill(
+                activeDrill,
+                nextTechniqueMoves,
+                nextAllMovesSan,
+                `Held the draw for ${nextPlayerMoves} moves (eval ${formatEvalCp(myScoreCp)})!`,
               );
-              markMastered(activeDrill.id);
               return;
             }
           } else if (activeDrill.goal === 'win') {
             if (played.promotion === 'q' && myScoreCp >= 500) {
-              setStatus('won');
-              setStatusMsg(
-                `Promoted to a queen (${formatEvalCp(myScoreCp)})! Drill mastered.`,
+              finishDrill(
+                activeDrill,
+                nextTechniqueMoves,
+                nextAllMovesSan,
+                `Promoted to a queen (${formatEvalCp(myScoreCp)})!`,
               );
-              markMastered(activeDrill.id);
               return;
             }
             if (myScoreCp <= 80) {
@@ -282,9 +359,12 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
             setStatusMsg('Stockfish checkmated you. Reset or undo to retry.');
           } else if (replyChess.isDraw() || replyChess.isStalemate()) {
             if (activeDrill.goal === 'draw') {
-              setStatus('won');
-              setStatusMsg(`Draw held! You mastered "${activeDrill.title}".`);
-              markMastered(activeDrill.id);
+              finishDrill(
+                activeDrill,
+                nextTechniqueMoves,
+                [...nextAllMovesSan, replyMove.san],
+                `Draw held! You finished "${activeDrill.title}".`,
+              );
             } else {
               setStatus('failed');
               setStatusMsg('Draw/stalemate! Reset or undo to finish the win.');
@@ -300,7 +380,7 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
 
       return true;
     },
-    [activeDrill, busy, fen, getEngine, markMastered, playerMoveCount, status],
+    [activeDrill, busy, fen, finishDrill, getEngine, movesSan, playerMoveCount, playerMoves, status],
   );
 
   const handleNextDrill = useCallback(() => {
@@ -442,6 +522,69 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
             {activeDrill.keyConcept}
           </div>
 
+          {technique.hasTechnique && (
+            <div className="rounded-lg border border-[#E5E5E0] px-3 py-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#14171A]">
+                  <Target size={13} />
+                  Technique check
+                </span>
+                <span className="text-[11px] font-mono text-[#5C6470] tabular-nums">
+                  {technique.demonstratedCount}/{technique.totalCount} steps
+                </span>
+              </div>
+              <ul className="space-y-1.5">
+                {technique.steps.map((step) => (
+                  <li key={step.def.id} className="flex items-start gap-1.5 text-xs">
+                    {step.status === 'done' ? (
+                      <CheckCircle2 size={14} className="shrink-0 mt-0.5 text-[#16A34A]" />
+                    ) : (
+                      <Circle size={14} className="shrink-0 mt-0.5 text-[#9CA3AF]" />
+                    )}
+                    <span className="text-[#374151]">
+                      <span className="font-medium text-[#14171A]">{step.def.label}</span>
+                      {step.status === 'waived' && (
+                        <span className="text-[#6B7280]"> — not needed this game</span>
+                      )}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {technique.nextStep && status === 'playing' && (
+                <p className="text-[11px] text-[#4B5563] leading-relaxed">
+                  Next:{' '}
+                  <span className="font-medium text-[#14171A]">{technique.nextStep.label}</span>
+                  {' — '}
+                  {technique.nextStep.hint}
+                </p>
+              )}
+              {technique.feedback.length > 0 && (
+                <div className="pt-1 border-t border-[#EFEFEA]">
+                  {technique.feedback.slice(-3).map((fb) => (
+                    <p
+                      key={`${fb.moveNumber}-${fb.san}`}
+                      className="text-[11px] leading-relaxed text-[#4B5563] mt-1"
+                    >
+                      <span className="font-mono font-medium text-[#14171A]">
+                        {fb.moveNumber}. {fb.san}
+                      </span>
+                      {' — '}
+                      {fb.verdict === 'technique' ? (
+                        <span className="text-[#15803D] font-medium">{fb.note}</span>
+                      ) : (
+                        <span>{fb.note}</span>
+                      )}
+                    </p>
+                  ))}
+                </div>
+              )}
+              <p className="text-[11px] text-[#6B7280] leading-relaxed">
+                Mastered only counts when the technique is shown — winning the position
+                another way finishes the drill but doesn’t master it.
+              </p>
+            </div>
+          )}
+
           {showCct && status === 'playing' && (
             <CctChecklist value={cct} onChange={setCct} />
           )}
@@ -476,12 +619,18 @@ export function EndgameDrillsPanel({ getEngine, showCct }: EndgameDrillsPanelPro
             <div
               className={`rounded-lg p-3.5 border text-xs flex items-start gap-2 font-medium ${
                 status === 'won'
-                  ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#14532D]'
+                  ? techniquePassed
+                    ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#14532D]'
+                    : 'bg-[#FFFBEB] border-[#FDE68A] text-[#92400E]'
                   : 'bg-[#FEF2F2] border-[#FECACA] text-[#7F1D1D]'
               }`}
             >
               {status === 'won' ? (
-                <CheckCircle2 size={15} className="shrink-0 mt-0.5 text-[#16A34A]" />
+                techniquePassed ? (
+                  <CheckCircle2 size={15} className="shrink-0 mt-0.5 text-[#16A34A]" />
+                ) : (
+                  <AlertCircle size={15} className="shrink-0 mt-0.5 text-[#D97706]" />
+                )
               ) : (
                 <XCircle size={15} className="shrink-0 mt-0.5 text-[#DC2626]" />
               )}

@@ -26,9 +26,9 @@ import {
   describePlayer,
   formatFocusLeak,
   parsePlayerContext,
+  serverSystemInstruction,
   validateFocusLeak,
   validateSystemInstruction,
-  withCoachInstruction,
 } from './playerContext.ts';
 
 interface HttpRequestLike extends AuthRequestLike, RateLimitRequestLike {
@@ -80,9 +80,11 @@ export default async function handler(
   // Personalisation (Slice A): playerContext is optional for every action —
   // 400 only when supplied and invalid. A client-supplied systemInstruction
   // is validated but never trusted verbatim; the server rebuilds its own
-  // instruction from the validated context and prepends it to every prompt
-  // as a delimited coach-instruction block (generateWithFallback has no
-  // system-instruction parameter — see api/playerContext.ts).
+  // instruction from the validated context via serverSystemInstruction()
+  // and passes it as the `systemInstruction` option to
+  // generateWithFallback, which replaces the generic default
+  // SYSTEM_INSTRUCTION entirely for that call. When no playerContext was
+  // supplied, the option is left undefined and the default applies.
   const ctxResult = parsePlayerContext(body.playerContext);
   if (ctxResult === undefined) {
     res.status(400).json({
@@ -93,6 +95,13 @@ export default async function handler(
   }
   const ctx = ctxResult;
   validateSystemInstruction(body.systemInstruction, ctx);
+
+  // Personalised system instruction for every action below: replaces the
+  // generic default entirely when a player context was supplied; undefined
+  // (→ default) otherwise. Prompts no longer carry a prepended
+  // coach-instruction block — the model sees the personalised instruction
+  // only as `system_instruction`, never alongside the generic ~1100 one.
+  const systemInstruction = ctx ? serverSystemInstruction(ctx) : undefined;
 
   // Focus leak (weekly_plan / coach_summary / coach_chat): used when valid.
   // An invalid one is ignored rather than failing the action, so a plan or
@@ -121,7 +130,8 @@ export default async function handler(
       // the chain length). The fallback attempt doubles as the JSON-repair
       // retry.
       const { parsed, modelUsed } = await generateWithFallback(ai, {
-        input: withCoachInstruction(prompt, ctx),
+        input: prompt,
+        systemInstruction,
         thinkingLevel: thinkingLevelFor('tag_batch'),
         schema: TAG_BATCH_JSON_SCHEMA as unknown as Record<string, unknown>,
         validate: (raw) => validateTagBatchJson(raw),
@@ -154,7 +164,8 @@ export default async function handler(
       const prompt = promptParts.join('\n\n');
 
       const { text, modelUsed } = await generateWithFallback(ai, {
-        input: withCoachInstruction(prompt, ctx),
+        input: prompt,
+        systemInstruction,
         thinkingLevel: thinkingLevelFor('coach_summary'),
       });
       if (!text) {
@@ -202,7 +213,8 @@ export default async function handler(
       };
 
       const { parsed, modelUsed } = await generateWithFallback(ai, {
-        input: withCoachInstruction(prompt, ctx),
+        input: prompt,
+        systemInstruction,
         thinkingLevel: thinkingLevelFor('weekly_plan'),
         schema: WEEKLY_PLAN_JSON_SCHEMA as unknown as Record<string, unknown>,
         validate: validatePlan,
@@ -244,7 +256,8 @@ export default async function handler(
 
       // Cost: templated narration from supplied numbers — `low` thinking.
       const { parsed, modelUsed } = await generateWithFallback(ai, {
-        input: withCoachInstruction(prompt, ctx),
+        input: prompt,
+        systemInstruction,
         thinkingLevel: thinkingLevelFor('weekly_review'),
         schema: WEEKLY_REVIEW_JSON_SCHEMA as unknown as Record<string, unknown>,
         validate: validateReview,
@@ -283,7 +296,8 @@ export default async function handler(
       ].join('\n\n');
 
       const { text, modelUsed } = await generateWithFallback(ai, {
-        input: withCoachInstruction(prompt, ctx),
+        input: prompt,
+        systemInstruction,
         thinkingLevel: thinkingLevelFor('coach_chat'),
       });
       if (!text) {
@@ -314,7 +328,8 @@ export default async function handler(
       ].join('\n\n');
 
       const { text, modelUsed } = await generateWithFallback(ai, {
-        input: withCoachInstruction(prompt, ctx),
+        input: prompt,
+        systemInstruction,
         thinkingLevel: thinkingLevelFor('position_question'),
       });
       if (!text) {
@@ -365,7 +380,8 @@ export default async function handler(
       };
 
       const { parsed, modelUsed } = await generateWithFallback(ai, {
-        input: withCoachInstruction(prompt, ctx),
+        input: prompt,
+        systemInstruction,
         thinkingLevel: thinkingLevelFor('thought_patterns'),
         schema: THOUGHT_PATTERNS_JSON_SCHEMA as unknown as Record<string, unknown>,
         validate: validateResult,

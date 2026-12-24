@@ -13,9 +13,11 @@
  *   key. Re-enqueueing the same record overwrites the queued item, and every
  *   push below is an upsert keyed by the same Firestore doc id, so processing
  *   an item twice writes the same document twice — no duplicates.
- * - Producers: call the queue* helpers below when a cloud push fails or
- *   while offline, instead of dropping the record. (Wiring the App.tsx call
- *   sites to enqueue on push failure is a follow-up — see docs/sync-honesty.md.)
+ * - Producers: App.tsx routes every cloud push through `pushOrQueue`, which
+ *   calls the queue* helpers below when a push fails, when the device is
+ *   offline, or when Firestore writes are quota-paused (those pushes resolve
+ *   without writing). The outbox is flushed from runCloudSync and from
+ *   OfflineIndicator (on reconnect / mount / manual Retry).
  */
 import {
   clearDoneOutboxItems,
@@ -27,17 +29,35 @@ import {
   type OutboxItem,
 } from './db.ts';
 import {
+  pushAnalysisToCloud,
+  pushGameToCloud,
   pushNoteToCloud,
   pushPlanToCloud,
   pushPuzzleProgressToCloud,
+  pushSnapshotToCloud,
+  pushTrainingProgressToCloud,
+  saveCloudSettings,
+  type CloudUserSettings,
+  type TrainingProgressKind,
 } from './cloudSync.ts';
 import type {
+  GameAnalysisResult,
   MoveExplanation,
   MoveTagRecord,
+  ProgressSnapshot,
   PuzzleProgress,
+  StoredGameRecord,
   ThoughtNoteRecord,
   WeeklyPlan,
 } from '../types/chess.ts';
+
+/**
+ * Kinds App pushes that db.ts's OutboxItem kind union predates. The union
+ * in db.ts cannot be widened from here (db.ts is outside this slice), so
+ * producers cast to it; the payload — not the kind string — decides which
+ * push runs, and Firestore upserts make re-processing idempotent either way.
+ */
+export type OutboxKind = OutboxItem['kind'] | 'game' | 'analysis' | 'snapshot' | 'training' | 'settings';
 
 export type { OutboxItem };
 export { getOutboxCounts, clearDoneOutboxItems, deleteOutboxItem };
@@ -102,13 +122,49 @@ export async function queuePuzzleProgressForSync(
   return enqueueOutboxItem('puzzle', record.key, { record });
 }
 
+/** Queue a single archived game for sync (id = game:<gameId>). */
+export async function queueGameForSync(game: StoredGameRecord): Promise<OutboxItem> {
+  return enqueueOutboxItem('game' as OutboxItem['kind'], game.gameId, { game });
+}
+
+/** Queue a single game analysis for sync (id = analysis:<gameId>). */
+export async function queueAnalysisForSync(
+  result: GameAnalysisResult,
+): Promise<OutboxItem> {
+  return enqueueOutboxItem('analysis' as OutboxItem['kind'], result.gameId, { result });
+}
+
+/** Queue a progress snapshot for sync (id = snapshot:<snapshot id>). */
+export async function queueSnapshotForSync(
+  snapshot: ProgressSnapshot,
+): Promise<OutboxItem> {
+  return enqueueOutboxItem('snapshot' as OutboxItem['kind'], snapshot.id, { snapshot });
+}
+
+/** Queue a training-progress map for sync (id = training:<kind>). */
+export async function queueTrainingProgressForSync(
+  kind: TrainingProgressKind,
+  data: Record<string, unknown>,
+): Promise<OutboxItem> {
+  return enqueueOutboxItem('training' as OutboxItem['kind'], kind, { kind, data });
+}
+
+/** Queue the user settings doc for sync (id = settings:settings). */
+export async function queueSettingsForSync(
+  settings: CloudUserSettings,
+): Promise<OutboxItem> {
+  return enqueueOutboxItem('settings' as OutboxItem['kind'], 'settings', { settings });
+}
+
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
 async function pushItem(uid: string, item: OutboxItem): Promise<void> {
   const p = item.payload as Record<string, unknown>;
-  switch (item.kind) {
+  // `kind` is widened by the producers (see OutboxKind): switch on the
+  // plain string so kinds db.ts's union predates still dispatch.
+  switch (item.kind as string) {
     case 'note':
     case 'thought':
     case 'tag': {
@@ -134,6 +190,25 @@ async function pushItem(uid: string, item: OutboxItem): Promise<void> {
     case 'puzzle':
       await pushPuzzleProgressToCloud(uid, p.record as PuzzleProgress);
       return;
+    case 'game':
+      await pushGameToCloud(uid, p.game as StoredGameRecord);
+      return;
+    case 'analysis':
+      await pushAnalysisToCloud(uid, p.result as GameAnalysisResult);
+      return;
+    case 'snapshot':
+      await pushSnapshotToCloud(uid, p.snapshot as ProgressSnapshot);
+      return;
+    case 'training':
+      await pushTrainingProgressToCloud(
+        uid,
+        p.kind as TrainingProgressKind,
+        p.data as Record<string, unknown>,
+      );
+      return;
+    case 'settings':
+      await saveCloudSettings(uid, p.settings as CloudUserSettings);
+      return;
   }
 }
 
@@ -141,6 +216,8 @@ export interface ProcessOutboxResult {
   attempted: number;
   succeeded: number;
   failed: number;
+  /** Items that succeeded this run (callers mark them known in the cloud). */
+  succeededItems: Array<{ id: string; kind: string; recordKey: string }>;
   /** Items that failed this run (still queued, with lastError set). */
   failures: Array<{ id: string; kind: OutboxItem['kind']; error: string }>;
 }
@@ -153,13 +230,14 @@ export interface ProcessOutboxResult {
  */
 export async function processOutbox(uid: string): Promise<ProcessOutboxResult> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return { attempted: 0, succeeded: 0, failed: 0, failures: [] };
+    return { attempted: 0, succeeded: 0, failed: 0, succeededItems: [], failures: [] };
   }
   const items = await getOutboxItems(['pending', 'failed']);
   const result: ProcessOutboxResult = {
     attempted: items.length,
     succeeded: 0,
     failed: 0,
+    succeededItems: [],
     failures: [],
   };
   for (const item of items) {
@@ -167,6 +245,7 @@ export async function processOutbox(uid: string): Promise<ProcessOutboxResult> {
       await pushItem(uid, item);
       await updateOutboxItem({ ...item, status: 'done', attempts: item.attempts + 1, lastError: null });
       result.succeeded += 1;
+      result.succeededItems.push({ id: item.id, kind: item.kind, recordKey: item.recordKey });
     } catch (err) {
       const message = errorMessage(err);
       await updateOutboxItem({

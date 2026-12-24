@@ -40,6 +40,8 @@ import {
 } from '../services/coachExplanation.ts';
 import { MoveBadge } from './MoveBadge.tsx';
 import { classifyFlaggedMoveChessCom } from '../utils/moveNotation.ts';
+import { usePromotionPicker } from './PromotionPicker.tsx';
+import { hasDifferentPromotion, type PromotionPiece } from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
 interface BoardInspectorProps {
@@ -308,17 +310,13 @@ export function BoardInspector({
     }
   }, [getEngine, move, threatCache, threatLoading]);
 
-  const handleBlindDrop = useCallback(
-    (sourceSquare: string, targetSquare: string | null): boolean => {
-      if (!move || !targetSquare || !hideSolution || blindChecking) return false;
+  const executeBlindDrop = useCallback(
+    (sourceSquare: string, targetSquare: string, promotion: PromotionPiece): boolean => {
+      if (!move || !hideSolution || blindChecking) return false;
       const chess = new Chess(move.fenBefore);
       let played;
       try {
-        played = chess.move({
-          from: sourceSquare,
-          to: targetSquare,
-          promotion: 'q',
-        });
+        played = chess.move({ from: sourceSquare, to: targetSquare, promotion });
       } catch {
         return false;
       }
@@ -347,7 +345,9 @@ export function BoardInspector({
           const afterEval = await engine.evaluatePosition(fenAfter, 12);
           const myScoreCp = -afterEval.scoreCp;
           const diffCp = Math.max(0, Math.round(move.evalBeforeCp - myScoreCp));
-          if (diffCp <= PUZZLE_TOLERANCE_CP) {
+          // A different promotion piece is a different move: it must not
+          // pass on the centipawn tolerance even if the evals are close.
+          if (diffCp <= PUZZLE_TOLERANCE_CP && !hasDifferentPromotion(playedUci, move.bestMoveUci)) {
             setBlindFeedback({
               status: 'good',
               san: played.san,
@@ -377,6 +377,24 @@ export function BoardInspector({
       return true;
     },
     [blindChecking, getEngine, hideSolution, move],
+  );
+
+  const { requestPromotion, promotionPicker } = usePromotionPicker(
+    useCallback(
+      (from: string, to: string, piece: PromotionPiece) => {
+        void executeBlindDrop(from, to, piece);
+      },
+      [executeBlindDrop],
+    ),
+  );
+
+  const handleBlindDrop = useCallback(
+    (sourceSquare: string, targetSquare: string | null): boolean => {
+      if (!move || !targetSquare || !hideSolution || blindChecking) return false;
+      if (requestPromotion(move.fenBefore, sourceSquare, targetSquare)) return false;
+      return executeBlindDrop(sourceSquare, targetSquare, 'q');
+    },
+    [blindChecking, executeBlindDrop, hideSolution, move, requestPromotion],
   );
 
   const position = useMemo(() => {
@@ -520,6 +538,7 @@ export function BoardInspector({
       aria-label="Position inspector"
       className="bg-white border border-[#E5E5E0] rounded-xl overflow-hidden lg:sticky lg:top-6"
     >
+      {promotionPicker}
       {/* Header */}
       <div className="px-4 py-3 border-b border-[#E5E5E0] flex items-center justify-between gap-3">
         <div className="min-w-0">

@@ -329,6 +329,16 @@ export async function pushGameToCloud(uid: string, game: StoredGameRecord): Prom
 
 let quotaWritesPausedUntilMs = 0;
 
+/**
+ * Slice E — a quota-paused push resolves WITHOUT writing (the batch/single
+ * push functions return early instead of throwing), so callers cannot tell
+ * success from a silent skip by awaiting alone. App's push-or-queue helper
+ * checks this after a push resolves and enqueues the record when paused.
+ */
+export function isCloudWritesPaused(): boolean {
+  return Date.now() < quotaWritesPausedUntilMs;
+}
+
 function isQuotaError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return /quota|resource[-_]exhausted/i.test(msg);
@@ -632,6 +642,53 @@ export async function pushTrainingProgressToCloud(
   }
 }
 
+/**
+ * Slice E — same-count-edit detection. Every cloud doc carries an `updatedAt`
+ * server timestamp (set by every push function), so the pull keeps a
+ * per-collection max-`updatedAt` watermark in local meta
+ * (`cloud_updated_watermarks`) next to the counts. A collection is skipped
+ * only when its count AND its newest `updatedAt` are both unchanged — an
+ * edit that replaces a document without changing the count bumps `updatedAt`
+ * and is pulled. No new server schema: `updatedAt` already exists on every
+ * doc, and the probe below needs no composite index (single-field
+ * `orderBy('updatedAt')` on the user-scoped path; the `where ownerId == uid`
+ * filter is left off deliberately — the path already scopes to this user).
+ *
+ * Honest limits: the probe reads the newest `updatedAt` just before the
+ * pull, so an edit landing between probe and pull can still be missed until
+ * the next sync; and a same-millisecond collision with the stored watermark
+ * is invisible. A local push also bumps the cloud `updatedAt` above the
+ * stored watermark, so the next full pull re-downloads that collection once
+ * (idempotent merge) and re-arms the watermark — the gate still makes the
+ * common no-change sync cheap. A failed probe never blocks a sync: unknown
+ * means "pull the collection".
+ */
+function updatedAtToMillis(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (
+    value &&
+    typeof value === 'object' &&
+    typeof (value as { toMillis?: unknown }).toMillis === 'function'
+  ) {
+    const ms = (value as { toMillis: () => number }).toMillis();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+function maxUpdatedAtMillis(
+  docs: ReadonlyArray<QueryDocumentSnapshot<DocumentData>>,
+): number {
+  let max = 0;
+  for (const d of docs) {
+    const ms = updatedAtToMillis(d.data().updatedAt);
+    if (ms !== null && ms > max) max = ms;
+  }
+  return max;
+}
+
 /** One-time or count-checked bounded pull of user data from Firestore. */
 export async function pullAllCloudData(
   uid: string,
@@ -698,14 +755,21 @@ export async function pullAllCloudData(
   // --- Slice E: count-gated pull + cap honesty + clear-marker handling. ---
   // Server counts are cheap aggregate reads. A collection whose count is
   // unchanged since the last successful pull is skipped entirely, so a
-  // "Sync now" with nothing new in the cloud costs ~7 count queries instead
+  // "Sync now" with nothing new in the cloud costs ~7 count reads instead
   // of re-reading ~17,000 docs at 8,500-game scale. When a count grew, that
   // collection falls back to the capped paged pull below.
-  // Honest limitation: a same-count edit (a note edited on another device,
-  // no net doc change) is invisible to a count check. A true updatedAt-cursor
-  // incremental pull needs composite Firestore indexes (ownerId + updatedAt)
-  // per collection — see docs/sync-honesty.md.
+  //
+  // Count alone cannot see a same-count edit (a note edited on another
+  // device, no net doc change), so the gate ALSO checks the per-collection
+  // max-`updatedAt` watermark: a 1-doc probe (`orderBy updatedAt desc,
+  // limit 1` — no composite index needed, see the helpers above) returns
+  // the newest cloud write, and the collection is skipped only when the
+  // count matches AND that newest write is no newer than the watermark
+  // stored after the last successful pull. A failed/empty probe fails open
+  // to pulling the collection.
   const cachedCounts = (await getMeta<Record<string, number>>('cloud_known_counts')) ?? {};
+  const cachedWatermarks =
+    (await getMeta<Record<string, number>>('cloud_updated_watermarks')) ?? {};
   const cachedLastSyncAt = (await getMeta<number>('cloud_last_sync_at')) ?? 0;
   const clearedAt = (await getMeta<number>('cloud_cleared_at')) ?? 0;
   // A clear since the last sync means this device wiped its library on
@@ -719,18 +783,51 @@ export async function pullAllCloudData(
     cloudCounts[sub] = cloudCountsArr[i];
   });
 
+  // Newest cloud `updatedAt` per collection (one doc read each). `null`
+  // means the collection is empty OR the probe failed — both fail open to
+  // pulling, except an empty collection, where the count alone decides.
+  const probeMaxUpdatedAt = async (sub: string): Promise<number | null> => {
+    try {
+      const q = query(
+        collection(db, 'users', uid, sub),
+        orderBy('updatedAt', 'desc'),
+        limit(1),
+      );
+      const snap = await getDocs(q);
+      if (snap.empty) return null;
+      return updatedAtToMillis(snap.docs[0]?.data().updatedAt);
+    } catch {
+      return null;
+    }
+  };
+  const probeMaxArr = await Promise.all(countSubs.map((sub) => probeMaxUpdatedAt(sub)));
+  const probeMax: Record<string, number | null> = {};
+  countSubs.forEach((sub, i) => {
+    probeMax[sub] = probeMaxArr[i];
+  });
+
+  /** True when neither the count nor the newest write has moved. */
+  const watermarkOk = (sub: string): boolean => {
+    if (cloudCounts[sub] === 0) return cachedCounts[sub] === 0;
+    const cached = cachedWatermarks[sub];
+    const max = probeMax[sub];
+    return typeof cached === 'number' && max !== null && max <= cached;
+  };
+
   const shouldSkip = (sub: string): boolean => {
     if (clearMarkerActive) return false; // the harvest path handles the marker
     const cached = cachedCounts[sub];
-    return typeof cached === 'number' && cloudCounts[sub] === cached;
+    return typeof cached === 'number' && cloudCounts[sub] === cached && watermarkOk(sub);
   };
 
-  // Back-compat with the previous skip signal: knownCache id sets.
+  // Back-compat with the previous skip signal: knownCache id sets. Like the
+  // count gate, it is only trusted when the watermark also agrees — a
+  // same-count edit must not hide behind a matching id-set size.
   let skipGamesPull = shouldSkip('games');
   let skipAnalysesPull = shouldSkip('analyses');
   if (knownCache && (knownCache.gameIds.size > 0 || knownCache.analysisIds.size > 0)) {
-    if (cloudCounts.games <= knownCache.gameIds.size) skipGamesPull = true;
-    if (cloudCounts.analyses <= knownCache.analysisIds.size) skipAnalysesPull = true;
+    if (cloudCounts.games <= knownCache.gameIds.size && watermarkOk('games')) skipGamesPull = true;
+    if (cloudCounts.analyses <= knownCache.analysisIds.size && watermarkOk('analyses')) skipAnalysesPull = true;
   }
   const skipNotesPull = shouldSkip('notes');
   const skipPuzzlesPull = shouldSkip('puzzles');
@@ -1018,6 +1115,46 @@ export async function pullAllCloudData(
     if (capHit[sub]) delete countsToPersist[sub];
   }
   await setMeta('cloud_known_counts', countsToPersist);
+
+  // Persist the fresh max-`updatedAt` watermarks the same way: only for
+  // collections actually pulled uncapped this run (skipped ones keep their
+  // stored watermark; capped ones keep none, so the next sync retries the
+  // pull instead of trusting a watermark from a partial head). A watermark
+  // is the newest write seen — probe, pulled docs, or the stored value,
+  // whichever is greatest — so it only ever moves forward.
+  const watermarksToPersist: Record<string, number> = { ...cachedWatermarks };
+  const pulledDocMax: Record<string, number> = {
+    games: maxUpdatedAtMillis(gamesDocs),
+    analyses: maxUpdatedAtMillis(analysesDocs),
+    notes: maxUpdatedAtMillis(notesDocs),
+    puzzles: maxUpdatedAtMillis(puzzlesDocs),
+    snapshots: maxUpdatedAtMillis(snapshotsSnap?.docs ?? []),
+    plans: maxUpdatedAtMillis(plansSnap?.docs ?? []),
+    progress: maxUpdatedAtMillis(progressSnap?.docs ?? []),
+  };
+  const skippedBySub: Record<string, boolean> = {
+    games: skipGamesPull,
+    analyses: skipAnalysesPull,
+    notes: skipNotesPull,
+    puzzles: skipPuzzlesPull,
+    snapshots: skipSnapshotsPull,
+    plans: skipPlansPull,
+    progress: skipProgressPull,
+  };
+  for (const sub of countSubs) {
+    if (skippedBySub[sub]) continue;
+    if ((capHit as Partial<Record<string, boolean>>)[sub]) {
+      delete watermarksToPersist[sub];
+      continue;
+    }
+    const seen = Math.max(
+      cachedWatermarks[sub] ?? 0,
+      probeMax[sub] ?? 0,
+      pulledDocMax[sub] ?? 0,
+    );
+    if (seen > 0) watermarksToPersist[sub] = seen;
+  }
+  await setMeta('cloud_updated_watermarks', watermarksToPersist);
 
   // Cap warning for the UI (OfflineIndicator reads this meta key): visible,
   // dismissible, and cleared automatically once a pull completes uncapped.

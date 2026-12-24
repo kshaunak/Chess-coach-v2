@@ -23,8 +23,8 @@ import {
 } from '../src/services/coachExplanation.ts';
 import {
   parsePlayerContext,
+  serverSystemInstruction,
   validateSystemInstruction,
-  withCoachInstruction,
 } from './playerContext.ts';
 
 interface HttpRequestLike extends AuthRequestLike, RateLimitRequestLike {
@@ -133,9 +133,11 @@ export default async function handler(
   // Personalisation (Slice A): playerContext is optional; supplied-but-
   // invalid is a 400. The client-supplied systemInstruction is validated
   // but never trusted verbatim — the server rebuilds its own instruction
-  // from the validated context and prepends it to the prompt (see
-  // api/playerContext.ts). generateWithFallback has no system-instruction
-  // parameter, so the instruction travels as a delimited block in `input`.
+  // from the validated context via serverSystemInstruction() and passes it
+  // as the `systemInstruction` option to generateWithFallback, which
+  // replaces the generic default SYSTEM_INSTRUCTION entirely for that
+  // call. When no playerContext was supplied, the option is left
+  // undefined and the default applies.
   const body = (req.body ?? {}) as Record<string, unknown>;
   const ctxResult = parsePlayerContext(body.playerContext);
   if (ctxResult === undefined) {
@@ -147,6 +149,13 @@ export default async function handler(
   }
   const ctx = ctxResult;
   validateSystemInstruction(body.systemInstruction, ctx);
+
+  // Personalised system instruction: replaces the generic default entirely
+  // when a player context was supplied; undefined (→ default) otherwise.
+  // The prompt no longer carries a prepended coach-instruction block —
+  // the model sees the personalised instruction only as
+  // `system_instruction`, never alongside the generic ~1100 one.
+  const systemInstruction = ctx ? serverSystemInstruction(ctx) : undefined;
 
   const hasThought = Boolean(payload.thoughtNote);
   const basePrompt = buildUserPrompt(payload, ctx ?? undefined);
@@ -163,7 +172,8 @@ export default async function handler(
     // previously up to 6 (3 models x a retry). Thinking level is `medium`
     // for explanations, not global `high`.
     const { parsed, modelUsed } = await generateWithFallback(ai, {
-      input: withCoachInstruction(basePrompt, ctx),
+      input: basePrompt,
+      systemInstruction,
       thinkingLevel: thinkingLevelFor('explain'),
       schema: (hasThought ? EXPLANATION_WITH_THOUGHT_JSON_SCHEMA : EXPLANATION_JSON_SCHEMA) as unknown as Record<
         string,

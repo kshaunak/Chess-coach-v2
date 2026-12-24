@@ -1,5 +1,6 @@
 import { Chess } from 'chess.js';
 import type { StockfishEngineWorker } from '../services/engineWorker.ts';
+import { firstLegalMoveUci, legalMoveUci } from '../services/engineWorker.ts';
 
 export interface ChessBot {
   id: string;
@@ -142,6 +143,33 @@ export interface BotMoveChoice {
   promotion?: 'q' | 'r' | 'b' | 'n';
 }
 
+/**
+ * Turns an engine UCI string into a BotMoveChoice, but only when the move is
+ * actually legal in the position. An illegal engine move falls back to an
+ * arbitrary legal move instead of being handed to chess.move(), which would
+ * throw and deadlock the bot game on the engine's turn.
+ */
+function choiceForUci(fen: string, uci: string | null | undefined): BotMoveChoice | null {
+  const legalUci = legalMoveUci(fen, uci);
+  if (!legalUci) return null;
+  return {
+    from: legalUci.slice(0, 2),
+    to: legalUci.slice(2, 4),
+    promotion: (legalUci[4] as BotMoveChoice['promotion']) || undefined,
+  };
+}
+
+/** A guaranteed-legal fallback move for the position, or null when the game is over. */
+function legalFallback(fen: string): BotMoveChoice | null {
+  const uci = firstLegalMoveUci(fen);
+  if (!uci) return null;
+  return {
+    from: uci.slice(0, 2),
+    to: uci.slice(2, 4),
+    promotion: (uci[4] as BotMoveChoice['promotion']) || undefined,
+  };
+}
+
 export async function pickBotMove(
   fen: string,
   bot: ChessBot,
@@ -164,21 +192,12 @@ export async function pickBotMove(
   if (bot.multiPv <= 1 || bot.maxDropCp <= 0) {
     const best = await engine.evaluatePosition(fen, bot.depth, signal);
     const uci = best.bestMoveUci;
-    if (!uci || uci.length < 4) {
-      const fallback = legal[0];
-      return { from: fallback.from, to: fallback.to, promotion: fallback.promotion as BotMoveChoice['promotion'] };
-    }
-    return {
-      from: uci.slice(0, 2),
-      to: uci.slice(2, 4),
-      promotion: (uci[4] as BotMoveChoice['promotion']) || undefined,
-    };
+    return choiceForUci(fen, uci) ?? legalFallback(fen);
   }
 
   const lines = await engine.evaluateMultiPv(fen, bot.depth, Math.min(bot.multiPv, legal.length), signal);
   if (lines.length === 0) {
-    const fallback = legal[0];
-    return { from: fallback.from, to: fallback.to, promotion: fallback.promotion as BotMoveChoice['promotion'] };
+    return legalFallback(fen);
   }
 
   const topScore = lines[0].scoreCp;
@@ -194,13 +213,5 @@ export async function pickBotMove(
       ? pool[0]
       : pool[Math.floor(Math.pow(Math.random(), 1.35) * pool.length)];
   const uci = picked.pvUci[0];
-  if (!uci || uci.length < 4) {
-    const fallback = legal[0];
-    return { from: fallback.from, to: fallback.to, promotion: fallback.promotion as BotMoveChoice['promotion'] };
-  }
-  return {
-    from: uci.slice(0, 2),
-    to: uci.slice(2, 4),
-    promotion: (uci[4] as BotMoveChoice['promotion']) || undefined,
-  };
+  return choiceForUci(fen, uci) ?? legalFallback(fen);
 }

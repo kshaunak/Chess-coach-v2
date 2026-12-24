@@ -4,6 +4,8 @@ import { Chessboard } from 'react-chessboard';
 import { CheckCircle2, Flame, RotateCcw, Timer, Trophy, XCircle, Zap } from 'lucide-react';
 import type { EvaluatedMove } from '../types/chess.ts';
 import { formatEvalCp } from '../services/analysisService.ts';
+import { usePromotionPicker } from './PromotionPicker.tsx';
+import type { PromotionPiece } from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
 interface PuzzleRushPanelProps {
@@ -161,25 +163,17 @@ export function PuzzleRushPanel({ allMoves }: PuzzleRushPanelProps) {
     });
   }, [pool, queue.length]);
 
-  const handlePieceDrop = useCallback(
-    ({
-      sourceSquare,
-      targetSquare,
-    }: {
-      sourceSquare: string;
-      targetSquare: string | null;
-    }): boolean => {
-      if (phase !== 'playing' || !currentMove || !targetSquare || flash) return false;
+  const executeRushMove = useCallback(
+    (sourceSquare: string, targetSquare: string, promotion: PromotionPiece): boolean => {
+      if (phase !== 'playing' || !currentMove || flash) return false;
       try {
         const chess = new Chess(currentMove.fenBefore);
-        const move = chess.move({
-          from: sourceSquare,
-          to: targetSquare,
-          promotion: 'q',
-        });
+        const move = chess.move({ from: sourceSquare, to: targetSquare, promotion });
         if (!move) return false;
         const playedUci = `${move.from}${move.to}${move.promotion ?? ''}`;
         const bestUci = currentMove.bestMoveUci;
+        // Exact UCI match: a queen where the puzzle needs a knight (or vice
+        // versa) is a different move, not a correct one.
         const isCorrect =
           playedUci === bestUci ||
           (bestUci.length === 4 && playedUci.slice(0, 4) === bestUci) ||
@@ -224,6 +218,32 @@ export function PuzzleRushPanel({ allMoves }: PuzzleRushPanelProps) {
     [advancePuzzle, currentMove, finishRun, flash, phase, score, streak, strikes, variant],
   );
 
+  const { requestPromotion, promotionPicker } = usePromotionPicker(
+    useCallback(
+      (from: string, to: string, piece: PromotionPiece) => {
+        void executeRushMove(from, to, piece);
+      },
+      [executeRushMove],
+    ),
+  );
+
+  const handlePieceDrop = useCallback(
+    ({
+      sourceSquare,
+      targetSquare,
+    }: {
+      sourceSquare: string;
+      targetSquare: string | null;
+    }): boolean => {
+      if (phase !== 'playing' || !currentMove || !targetSquare || flash) return false;
+      // Promotion: ask which piece instead of auto-queening, so puzzles
+      // whose solution is an under-promotion can actually be solved.
+      if (requestPromotion(currentMove.fenBefore, sourceSquare, targetSquare)) return false;
+      return executeRushMove(sourceSquare, targetSquare, 'q');
+    },
+    [currentMove, executeRushMove, flash, phase, requestPromotion],
+  );
+
   if (pool.length === 0) {
     return (
       <div className="bg-white border border-[#E5E5E0] rounded-xl py-16 px-6 text-center">
@@ -265,6 +285,7 @@ export function PuzzleRushPanel({ allMoves }: PuzzleRushPanelProps) {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {promotionPicker}
       {/* Board Column */}
       <div className="lg:col-span-6 bg-white border border-[#E5E5E0] rounded-xl p-4 sm:p-5 space-y-3">
         <div className="flex items-center justify-between gap-2 text-xs">

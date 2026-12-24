@@ -70,6 +70,31 @@ function isMoveLegalAtFen(fen: string, uci: string): boolean {
 }
 
 /**
+ * Replays the full solution from the start position and checks every move is
+ * legal. A puzzle whose solution does not actually play from its start FEN
+ * (bad PGN alignment, truncated solution) would otherwise reach the board
+ * and soft-lock: the player's correct moves stop matching, the opponent
+ * reply throws, and there is no way forward. Reject it here so the caller
+ * can try another puzzle instead.
+ */
+function isSolutionPlayable(startFen: string, solution: string[]): boolean {
+  try {
+    const chess = new Chess(startFen);
+    for (const uci of solution) {
+      const moved = chess.move({
+        from: uci.slice(0, 2),
+        to: uci.slice(2, 4),
+        promotion: uci.length > 4 ? uci[4] : undefined,
+      });
+      if (!moved) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Rebuilds the puzzle starting position from game.pgn and puzzle.initialPly.
  * Checks that solution[0] is legal for the side to move, adjusting by ±1 ply if needed.
  * Returns the ply that actually matched (matchedPly) alongside the FEN, so
@@ -160,6 +185,11 @@ export async function fetchLichessPuzzleByTheme(
   if (!built) {
     throw new LichessApiError(
       'Could not align the Lichess puzzle PGN with its first solution move.',
+    );
+  }
+  if (!isSolutionPlayable(built.startFen, puzzle.solution)) {
+    throw new LichessApiError(
+      'The Lichess puzzle solution does not play from its starting position.',
     );
   }
 

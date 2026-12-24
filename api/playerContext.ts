@@ -13,15 +13,15 @@
  *   `serverSystemInstruction()` (see below).
  * - `focusLeak` is validated before its theme/label/evidence reach a prompt.
  *
- * Note on the Gemini call: `generateWithFallback` (api/geminiClient.ts) has
- * no system-instruction parameter — it always sends the default
- * `SYSTEM_INSTRUCTION` as `system_instruction`. The per-request instruction
- * therefore travels as a clearly delimited block prepended to `input` via
- * `withCoachInstruction()`. That is a deliberate, documented limitation of
- * this slice (geminiClient.ts is owned elsewhere); the prepended block is
- * the most specific instruction in the request and states the player's
- * actual rating/time class, while the default system instruction remains
- * as a generic base.
+ * Note on the Gemini call: `generateWithFallback` (api/geminiClient.ts)
+ * accepts a `systemInstruction` option. Handlers pass the server-rebuilt
+ * instruction (`serverSystemInstruction(ctx)`) as that option whenever a
+ * player context was supplied, so it REPLACES the generic default
+ * `SYSTEM_INSTRUCTION` entirely — the model never sees the generic ~1100
+ * instruction alongside the personalised one. When no player context was
+ * supplied the option is left undefined and the default applies.
+ * `withCoachInstruction()` below is retained only as a legacy helper; the
+ * handlers no longer prepend a delimited instruction block to prompts.
  */
 import {
   buildSystemInstruction,
@@ -210,9 +210,12 @@ export function formatFocusLeak(leak: WeeklyFocusLeakSummary): string {
 }
 
 /**
- * Prepend the server-rebuilt coach instruction to a prompt as a clearly
- * delimited block. Used because `generateWithFallback` has no
- * system-instruction parameter (see the module header).
+ * Legacy helper: prepend the server-rebuilt coach instruction to a prompt
+ * as a clearly delimited block. No longer used by the handlers — they pass
+ * `serverSystemInstruction(ctx)` as the `systemInstruction` option to
+ * `generateWithFallback` instead, so the personalised instruction replaces
+ * the generic default rather than sitting alongside it in the prompt.
+ * Kept exported for any other caller that still needs a prompt-level block.
  */
 export function withCoachInstruction(
   input: string,

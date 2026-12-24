@@ -10,8 +10,15 @@ import {
   X,
 } from 'lucide-react';
 import type { PlayerColor, PositionEvalEntry } from '../types/chess.ts';
-import { MATE_CLAMP_CP, StockfishEngineWorker } from '../services/engineWorker.ts';
+import {
+  firstLegalMoveUci,
+  legalMoveUci,
+  MATE_CLAMP_CP,
+  StockfishEngineWorker,
+} from '../services/engineWorker.ts';
 import { formatChessComScore } from '../utils/moveNotation.ts';
+import { usePromotionPicker } from './PromotionPicker.tsx';
+import type { PromotionPiece } from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
 interface PracticeVsEngineModalProps {
@@ -167,14 +174,28 @@ export function PracticeVsEngineModal({
           chosenUci = res.bestMoveUci;
         }
 
-        if (controller.signal.aborted || !chosenUci || chosenUci.length < 4) return;
+        if (controller.signal.aborted) return;
+
+        // Validate the engine's move before applying it: an illegal engine
+        // move throws out of chess.move(), and with no state change this
+        // effect never re-runs — the game would hang on the engine's turn.
+        // Fall back to any legal move so play always continues.
+        if (!legalMoveUci(currentFen, chosenUci)) {
+          chosenUci = firstLegalMoveUci(currentFen);
+        }
+        if (!chosenUci) return;
 
         const next = new Chess(currentFen);
-        const moved = next.move({
-          from: chosenUci.slice(0, 2),
-          to: chosenUci.slice(2, 4),
-          promotion: chosenUci.length > 4 ? chosenUci[4] : undefined,
-        });
+        let moved;
+        try {
+          moved = next.move({
+            from: chosenUci.slice(0, 2),
+            to: chosenUci.slice(2, 4),
+            promotion: chosenUci.length > 4 ? chosenUci[4] : undefined,
+          });
+        } catch {
+          moved = null;
+        }
         if (!moved) return;
 
         setEvalEntry({
@@ -219,22 +240,12 @@ export function PracticeVsEngineModal({
     };
   }, [currentFen, fenHistory.length, gameOverStatus, isPlayerTurn, selectedLevel, turnColor]);
 
-  const handlePieceDrop = useCallback(
-    ({
-      sourceSquare,
-      targetSquare,
-    }: {
-      sourceSquare: string;
-      targetSquare: string | null;
-    }): boolean => {
-      if (!targetSquare || !isPlayerTurn || isThinking || gameOverStatus) return false;
+  const executePieceDrop = useCallback(
+    (sourceSquare: string, targetSquare: string, promotion: PromotionPiece): boolean => {
+      if (!isPlayerTurn || isThinking || gameOverStatus) return false;
       try {
         const next = new Chess(currentFen);
-        const moved = next.move({
-          from: sourceSquare,
-          to: targetSquare,
-          promotion: 'q',
-        });
+        const moved = next.move({ from: sourceSquare, to: targetSquare, promotion });
         if (!moved) return false;
         setHintArrow(null);
         setLastMove({ from: moved.from, to: moved.to });
@@ -246,6 +257,30 @@ export function PracticeVsEngineModal({
       }
     },
     [currentFen, gameOverStatus, isPlayerTurn, isThinking],
+  );
+
+  const { requestPromotion, promotionPicker } = usePromotionPicker(
+    useCallback(
+      (from: string, to: string, piece: PromotionPiece) => {
+        void executePieceDrop(from, to, piece);
+      },
+      [executePieceDrop],
+    ),
+  );
+
+  const handlePieceDrop = useCallback(
+    ({
+      sourceSquare,
+      targetSquare,
+    }: {
+      sourceSquare: string;
+      targetSquare: string | null;
+    }): boolean => {
+      if (!targetSquare || !isPlayerTurn || isThinking || gameOverStatus) return false;
+      if (requestPromotion(currentFen, sourceSquare, targetSquare)) return false;
+      return executePieceDrop(sourceSquare, targetSquare, 'q');
+    },
+    [currentFen, executePieceDrop, gameOverStatus, isPlayerTurn, isThinking, requestPromotion],
   );
 
   const handleUndo = useCallback(() => {
@@ -350,6 +385,7 @@ export function PracticeVsEngineModal({
       aria-label="Practice vs Engine"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-6 overflow-y-auto"
     >
+      {promotionPicker}
       <div className="w-full max-w-[680px] bg-white border border-[#E5E5E0] rounded-2xl shadow-2xl overflow-hidden my-auto">
         <div className="px-4 py-3 border-b border-[#E5E5E0] flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">

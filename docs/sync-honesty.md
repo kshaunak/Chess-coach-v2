@@ -30,20 +30,21 @@
   now" with nothing new in the cloud costs ~7 count reads instead of
   re-reading ~17,000 docs at 8,500-game scale. A collection whose count grew
   falls back to the capped paged pull.
-- **Limitation — same-count edits are invisible.** A note edited on another
-  device (no net doc change) does not change the count, so the count gate
-  skips the collection and the edit is missed until some other change bumps
-  the count. A true incremental pull needs an `updatedAt`-cursor query
-  (`where ownerId == uid, where updatedAt > lastSync, orderBy updatedAt`),
-  which needs a **composite Firestore index per collection** (created in the
-  Firebase console — it cannot be created from client code) and a
-  `lastSyncAt` watermark the pull can trust. Not implemented.
-- **Remaining App.tsx wiring (not this slice's files):** `handleSyncCloudNow`
-  still calls `runCloudSync(coachUser, { forceFullPull: true })`. The
-  count gate inside `pullAllCloudData` makes that forced pull cheap in the
-  common case, but the flag itself should be removed so "Sync now" takes the
-  incremental fast path in `runCloudSync` directly. One-line change, owned by
-  whoever next touches App.tsx.
+- **Same-count edits are now detected.** The pull also probes each
+  collection's newest `updatedAt` (one 1-doc query, `orderBy('updatedAt',
+  'desc'), limit(1)`, no `where` clause so no composite index is needed)
+  and stores a per-collection max-`updatedAt` watermark in local meta
+  (`cloud_updated_watermarks`) alongside `cloud_known_counts`. A collection
+  is skipped only when **count matches AND newest `updatedAt` ≤ stored
+  watermark**; a same-count edit from another device bumps `updatedAt` and
+  is pulled. Failed/empty probes fail open to pulling. Capped collections
+  persist neither count nor watermark, so the next sync retries instead of
+  skipping a known-incomplete pull. Known limits: an edit landing between
+  probe and pull can be missed until the next sync, and a same-millisecond
+  collision with the watermark is invisible.
+- **"Sync now" takes the incremental path.** `handleSyncCloudNow` calls
+  `runCloudSync(coachUser)` with no options; the `forceFullPull` flag has
+  been removed entirely.
 
 ## 3. Clear local data — no resurrection (per-device)
 
@@ -135,24 +136,28 @@ What happens now:
   `attempts`; only a successful push marks an item `done` (pruned later).
   Retry happens automatically on `online` events / mount while signed in,
   and manually from the Retry button in OfflineIndicator.
-- **Wiring gap (not this slice's files):** the queue helpers
-  (`queueNoteForSync`, `queueTagForSync`, `queuePlanForSync`,
-  `queuePuzzleProgressForSync`, `queueThoughtForSync`) exist, but the
-  App.tsx call sites that push notes/plans/puzzles do not yet enqueue on
-  push failure — today a failed push while online is still only logged.
-  Wiring those call sites to enqueue on failure is the remaining step to
-  make the outbox cover online failures too; the processor, UI, and retry
-  paths are already in place.
+- **Wiring done (Dec 2026 batch):** every App.tsx push call site now goes
+  through `pushOrQueue` — offline, on push failure, or while Firestore
+  writes are quota-paused, the item is enqueued (new producers added for
+  games, analyses, snapshots, training progress and settings, alongside
+  the existing note/tag/thought/plan/puzzle producers). `runCloudSync`
+  flushes the outbox first. The two bulk `pushLocalSnapshotToCloud` calls
+  are the deliberate exception: a failure there can be thousands of
+  records, and the retry path is `collectUnsyncedLocal` on the next sync.
+  See §6 for the full call-site list.
 
 ## 7. Remaining sync limitations (summary)
 
-1. Same-count cloud edits are missed by the count gate (needs composite
-   `ownerId + updatedAt` indexes + an updatedAt-cursor pull).
+1. Same-count edits are now detected via the `updatedAt` watermark (§2).
+   Residual: an edit landing between probe and pull can be missed until the
+   next sync; a same-millisecond collision with the watermark is invisible.
 2. A capped collection re-reads its 12,500 docs on every sync until it
    shrinks below the cap; a capped clear-harvest can resurrect the tail.
 3. No cloud-side clear tombstone under current Firestore rules (see §3).
-4. `forceFullPull: true` still set on "Sync now" in App.tsx (mitigated by
-   the count gate, but the flag should be removed).
-5. Outbox producers are not yet wired into App.tsx push call sites (§6).
+4. ~~`forceFullPull: true` still set on "Sync now" in App.tsx~~ — removed
+   Dec 2026; "Sync now" takes the incremental path.
+5. ~~Outbox producers not yet wired into App.tsx push call sites (§6)~~ —
+   wired Dec 2026, except the two bulk snapshot pushes (retry via
+   `collectUnsyncedLocal`).
 6. Firestore counts come from `getCountFromServer` per collection per sync
    (7 aggregate reads) — cheap, but a sync is never zero-read.

@@ -61,7 +61,7 @@ import {
   saveGameFullEval,
   setMeta,
 } from '../services/db.ts';
-import { classifyGamePhase, extractPlyClocksFromPgn } from '../services/analysisService.ts';
+import { classifyGamePhase, extractPlyClocksFromPgn, parseTimeControlHeader } from '../services/analysisService.ts';
 import { MATE_CLAMP_CP, StockfishEngineWorker } from '../services/engineWorker.ts';
 import { THEME_LABELS } from '../services/coachExplanation.ts';
 import {
@@ -98,6 +98,8 @@ import {
 } from '../utils/soundEffects.ts';
 import { shareOrDownloadReportCard } from '../utils/gameReportCard.ts';
 import { useBoardTheme } from '../utils/boardTheme.ts';
+import { usePromotionPicker } from './PromotionPicker.tsx';
+import { hasDifferentPromotion, type PromotionPiece } from '../utils/promotion.ts';
 import { MoveBadge } from './MoveBadge.tsx';
 import { MoveTimeChart, type MoveTimeDatum } from './MoveTimeChart.tsx';
 import { PracticeVsEngineModal } from './PracticeVsEngineModal.tsx';
@@ -636,13 +638,15 @@ export function GameReviewPanel({
     clearVariation();
   }, [clearVariation, currentPly]);
 
+  // The persisted sound setting lives outside React state: read the current
+  // value and write both, instead of calling setSoundEnabled inside the
+  // state updater (a side effect in the updater, which StrictMode may run
+  // twice and which breaks the updater's purity contract).
   const handleToggleSound = useCallback(() => {
-    setSoundEnabledState((prev) => {
-      const next = !prev;
-      setSoundEnabled(next);
-      return next;
-    });
-  }, []);
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    setSoundEnabledState(next);
+  }, [soundEnabled]);
 
   // Auto-play stepping
   useEffect(() => {
@@ -1171,15 +1175,15 @@ export function GameReviewPanel({
     showingBeforePosition,
   ]);
 
-  // Handle drag-and-drop for Retry Mistake & Free-Explore "What if?" variations
-  const handleBoardPieceDrop = useCallback(
-    ({
-      sourceSquare,
-      targetSquare,
-    }: {
-      sourceSquare: string;
-      targetSquare: string | null;
-    }): boolean => {
+  // Handle drag-and-drop for Retry Mistake & Free-Explore "What if?" variations.
+  // `promotion` is the piece the user picked (or 'q' for a non-promotion
+  // move); the picker wrapper below opens the picker for promotions.
+  const executeBoardMove = useCallback(
+    (
+      sourceSquare: string,
+      targetSquare: string | null,
+      promotion: PromotionPiece,
+    ): boolean => {
       if (!targetSquare || isScoringGame || isGradingRetry) return false;
 
       if (isRetryingMistake && activeFlaggedMove) {
@@ -1188,7 +1192,7 @@ export function GameReviewPanel({
           const attempt = check.move({
             from: sourceSquare,
             to: targetSquare,
-            promotion: 'q',
+            promotion,
           });
           if (!attempt) return false;
           const attemptUci = `${attempt.from}${attempt.to}${attempt.promotion ?? ''}`;
@@ -1214,7 +1218,9 @@ export function GameReviewPanel({
               const beforeMoverCp = clampCp(activeFlaggedMove.evalBeforeCp);
               const dropCp = Math.max(0, beforeMoverCp - afterMoverCp);
 
-              if (dropCp <= RETRY_TOLERANCE_CP) {
+              // A different promotion piece is a different move: =Q where
+              // the best move is =N must not be "solved" by the tolerance.
+              if (dropCp <= RETRY_TOLERANCE_CP && !hasDifferentPromotion(attemptUci, bestUci)) {
                 setRetryFeedback({
                   status: 'solved',
                   playedSan: attempt.san,
@@ -1265,7 +1271,7 @@ export function GameReviewPanel({
         const executed = chess.move({
           from: sourceSquare,
           to: targetSquare,
-          promotion: 'q',
+          promotion,
         });
         if (!executed) return false;
         if (!isExploringVariation) {
@@ -1296,6 +1302,48 @@ export function GameReviewPanel({
       isGradingRetry,
       isRetryingMistake,
       isScoringGame,
+      variationSteps,
+    ],
+  );
+
+  const { requestPromotion: requestBoardPromotion, promotionPicker: boardPromotionPicker } =
+    usePromotionPicker(
+      useCallback(
+        (from: string, to: string, piece: PromotionPiece) => {
+          void executeBoardMove(from, to, piece);
+        },
+        [executeBoardMove],
+      ),
+    );
+
+  const handleBoardPieceDrop = useCallback(
+    ({
+      sourceSquare,
+      targetSquare,
+    }: {
+      sourceSquare: string;
+      targetSquare: string | null;
+    }): boolean => {
+      if (!targetSquare || isScoringGame || isGradingRetry) return false;
+      // Promotion: open the picker instead of auto-queening; the move runs
+      // only on the user's choice, and cancelling cancels the move.
+      const startFen = isRetryingMistake && activeFlaggedMove
+        ? activeFlaggedMove.fenBefore
+        : isExploringVariation
+          ? variationSteps[variationSteps.length - 1]?.fenAfter ?? gameBoardPosition
+          : gameBoardPosition;
+      if (requestBoardPromotion(startFen, sourceSquare, targetSquare)) return false;
+      return executeBoardMove(sourceSquare, targetSquare, 'q');
+    },
+    [
+      activeFlaggedMove,
+      executeBoardMove,
+      gameBoardPosition,
+      isExploringVariation,
+      isGradingRetry,
+      isRetryingMistake,
+      isScoringGame,
+      requestBoardPromotion,
       variationSteps,
     ],
   );
@@ -1610,13 +1658,21 @@ export function GameReviewPanel({
     if (!storedPgn || plies.length === 0) return [];
     const clocks = extractPlyClocksFromPgn(storedPgn);
     if (clocks.size < 2) return [];
+    // Time spent on a move is (clock before my move) + increment − (clock
+    // after my move): the increment is credited when the move is made, so
+    // ignoring it understates every move by the increment (and clamps
+    // genuinely long thinks to 0 in increment games). The first move of
+    // each colour baselines on the initial clock instead of being skipped.
+    const { initialClockSec, incrementSec = 0 } = parseTimeControlHeader(storedPgn);
     const rows: MoveTimeDatum[] = [];
     for (let i = 0; i < plies.length; i++) {
       const p = plies[i];
       const curClk = clocks.get(p.ply);
-      const prevSameColorClk = p.ply > 2 ? clocks.get(p.ply - 2) : undefined;
-      if (curClk === undefined || prevSameColorClk === undefined) continue;
-      const spent = Math.max(0, Math.round((prevSameColorClk - curClk) * 10) / 10);
+      if (curClk === undefined) continue;
+      const prevSameColorClk =
+        p.ply > 2 ? clocks.get(p.ply - 2) : initialClockSec;
+      if (prevSameColorClk === undefined) continue;
+      const spent = Math.max(0, Math.round((prevSameColorClk + incrementSec - curClk) * 10) / 10);
       rows.push({
         ply: p.ply,
         label: formatMoveNotation(p.moveNumber, p.color, p.san),
@@ -1865,6 +1921,7 @@ export function GameReviewPanel({
 
   return (
     <>
+      {boardPromotionPicker}
       <div className="bg-[#262522] text-[#E8E6E1] rounded-2xl border border-[#3A3834] overflow-hidden">
         <div className="grid grid-cols-1 lg:grid-cols-12 items-start">
           {/* Desktop Games Sidebar */}

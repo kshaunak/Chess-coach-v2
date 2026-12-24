@@ -156,12 +156,13 @@ async function runSingleAttempt(
   input: string,
   thinkingLevel: ThinkingLevel,
   schema?: Record<string, unknown>,
+  systemInstruction?: string,
 ): Promise<string> {
   const interaction = await withTimeout(
     ai.interactions.create({
       model,
       input,
-      system_instruction: SYSTEM_INSTRUCTION,
+      system_instruction: systemInstruction ?? SYSTEM_INSTRUCTION,
       generation_config: { thinking_level: thinkingLevel },
       ...(schema
         ? {
@@ -186,6 +187,14 @@ export interface GenerateOptions {
   thinkingLevel: ThinkingLevel;
   /** JSON schema for structured output. Omit for free-text answers. */
   schema?: Record<string, unknown>;
+  /**
+   * Full replacement system instruction for this generation. When
+   * supplied (non-empty), it replaces the default `SYSTEM_INSTRUCTION`
+   * entirely — the model never sees the generic instruction on any
+   * attempt. Omit it (or pass undefined) to keep the default, which is
+   * the fallback for callers with no player context.
+   */
+  systemInstruction?: string;
   /**
    * Optional validator for structured output. Return the parsed value, or
    * `null` when the raw text is not usable. When validation fails on an
@@ -225,6 +234,9 @@ export interface GenerateResult {
  *   through to the next chain model (a different model may have separate
  *   quota / be healthy / exist). Any other error (e.g. 400, auth) throws
  *   immediately — retrying a different model will not fix it.
+ * - `options.systemInstruction`, when supplied, is sent as the
+ *   `system_instruction` on every attempt, replacing the default
+ *   `SYSTEM_INSTRUCTION` entirely. Without it the default is used.
  * - If the last attempt also fails with a retryable error, that error is
  *   thrown so the caller can map it to a 429/502/504 response.
  */
@@ -234,6 +246,14 @@ export async function generateWithFallback(
 ): Promise<GenerateResult> {
   const models = modelsToTry();
   const { input, thinkingLevel, schema, validate, repairHint } = options;
+  // Replacement system instruction when the caller supplied one (the
+  // personalised instruction rebuilt server-side from the validated
+  // playerContext — see api/playerContext.ts); otherwise the generic
+  // default. A blank string is treated as "not supplied".
+  const systemInstruction =
+    options.systemInstruction && options.systemInstruction.trim().length > 0
+      ? options.systemInstruction
+      : SYSTEM_INSTRUCTION;
   let lastErr: unknown = null;
 
   for (let attempt = 0; attempt < models.length; attempt++) {
@@ -245,7 +265,7 @@ export async function generateWithFallback(
           ? `${input}\n\n${repairHint}`
           : input;
     try {
-      const text = await runSingleAttempt(ai, model, prompt, thinkingLevel, schema);
+      const text = await runSingleAttempt(ai, model, prompt, thinkingLevel, schema, systemInstruction);
       if (validate) {
         const parsed = validate(text);
         if (parsed !== null && parsed !== undefined) {

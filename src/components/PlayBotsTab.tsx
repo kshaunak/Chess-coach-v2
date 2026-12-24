@@ -15,7 +15,9 @@ import {
 } from 'lucide-react';
 import { CHESS_BOTS, pickBotMove, type ChessBot } from '../data/bots.ts';
 import type { PlayerColor } from '../types/chess.ts';
-import { StockfishEngineWorker } from '../services/engineWorker.ts';
+import { firstLegalMoveUci, legalMoveUci, StockfishEngineWorker } from '../services/engineWorker.ts';
+import { usePromotionPicker } from './PromotionPicker.tsx';
+import type { PromotionPiece } from '../utils/promotion.ts';
 import {
   getSoundEnabled,
   playChessSound,
@@ -170,6 +172,25 @@ export function PlayBotsTab() {
   const botAbortRef = useRef<AbortController | null>(null);
   const recordedRef = useRef(false);
 
+  // Clock snapshots parallel to fenHistory: clocks at the moment each
+  // position was reached, so a takeback restores the clocks exactly instead
+  // of leaving increment/time-spent from undone moves on the clock.
+  const whiteClockRef = useRef(activeTc.baseSec);
+  const blackClockRef = useRef(activeTc.baseSec);
+  const clockHistoryRef = useRef<Array<{ white: number; black: number }>>([]);
+  useEffect(() => {
+    whiteClockRef.current = whiteClock;
+  }, [whiteClock]);
+  useEffect(() => {
+    blackClockRef.current = blackClock;
+  }, [blackClock]);
+  const pushClockSnapshot = useCallback(() => {
+    clockHistoryRef.current.push({
+      white: whiteClockRef.current,
+      black: blackClockRef.current,
+    });
+  }, []);
+
   const getEngine = useCallback(() => {
     if (!engineRef.current) {
       engineRef.current = new StockfishEngineWorker();
@@ -255,6 +276,7 @@ export function PlayBotsTab() {
       setCopiedPgn(false);
       setWhiteClock(activeTc.baseSec);
       setBlackClock(activeTc.baseSec);
+      clockHistoryRef.current = [];
       setGameActive(true);
       if (botOverride) setSelectedBotId(botOverride.id);
     },
@@ -264,42 +286,39 @@ export function PlayBotsTab() {
   const turnColor: PlayerColor = fen.split(' ')[1] === 'b' ? 'black' : 'white';
   const isPlayerTurn = gameActive && !gameResult && turnColor === playerColor;
 
-  // Clock countdown
+  // Clock countdown — ticks the side to move only, never more. Flag-fall is
+  // detected in a separate effect below: deciding the game inside a state
+  // updater (as before) is a side effect in the updater and can fire twice.
   useEffect(() => {
     if (!gameActive || gameResult || activeTc.baseSec <= 0 || movesSan.length === 0) return;
     const timer = window.setInterval(() => {
       if (turnColor === 'white') {
-        setWhiteClock((c) => {
-          if (c <= 1) {
-            const outcome = playerColor === 'white' ? 'loss' : 'win';
-            setGameResult({
-              outcome,
-              reason: outcome === 'win' ? 'Bot ran out of time!' : 'You ran out of time.',
-            });
-            recordOutcome(activeBot.id, outcome);
-            playChessSound(outcome === 'win' ? 'success' : 'blunder');
-            return 0;
-          }
-          return c - 1;
-        });
+        setWhiteClock((c) => Math.max(0, c - 1));
       } else {
-        setBlackClock((c) => {
-          if (c <= 1) {
-            const outcome = playerColor === 'black' ? 'loss' : 'win';
-            setGameResult({
-              outcome,
-              reason: outcome === 'win' ? 'Bot ran out of time!' : 'You ran out of time.',
-            });
-            recordOutcome(activeBot.id, outcome);
-            playChessSound(outcome === 'win' ? 'success' : 'blunder');
-            return 0;
-          }
-          return c - 1;
-        });
+        setBlackClock((c) => Math.max(0, c - 1));
       }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [activeBot.id, activeTc.baseSec, gameActive, gameResult, movesSan.length, playerColor, recordOutcome, turnColor]);
+  }, [activeTc.baseSec, gameActive, gameResult, movesSan.length, turnColor]);
+
+  // Flag-fall: the side to move hit zero. The loser is whoever's clock ran
+  // out — never the other side — and the increment is already credited on
+  // each move, so a clock at zero really is out of time.
+  useEffect(() => {
+    if (!gameActive || gameResult || activeTc.baseSec <= 0 || movesSan.length === 0) return;
+    const whiteFlagged = whiteClock <= 0 && turnColor === 'white';
+    const blackFlagged = blackClock <= 0 && turnColor === 'black';
+    if (!whiteFlagged && !blackFlagged) return;
+    const loserIsPlayer =
+      (whiteFlagged && playerColor === 'white') || (blackFlagged && playerColor === 'black');
+    const outcome = loserIsPlayer ? 'loss' : 'win';
+    setGameResult({
+      outcome,
+      reason: loserIsPlayer ? 'You ran out of time.' : 'Bot ran out of time!',
+    });
+    recordOutcome(activeBot.id, outcome);
+    playChessSound(outcome === 'win' ? 'success' : 'blunder');
+  }, [activeBot.id, activeTc.baseSec, blackClock, gameActive, gameResult, movesSan.length, playerColor, recordOutcome, turnColor, whiteClock]);
 
   // Bot turn runner
   useEffect(() => {
@@ -310,21 +329,25 @@ export function PlayBotsTab() {
     setHintArrow(null);
 
     const run = async () => {
-      try {
-        await new Promise((r) => window.setTimeout(r, activeBot.thinkDelayMs));
-        if (controller.signal.aborted) return;
-
-        const moveChoice = await pickBotMove(fen, activeBot, getEngine(), controller.signal);
-        if (controller.signal.aborted || !moveChoice) return;
-
+      // Applies a validated UCI move to the board. Returns false when there
+      // is no legal move to play (game already over).
+      const applyUci = (uci: string): boolean => {
         const chess = new Chess(fen);
-        const moved = chess.move({
-          from: moveChoice.from,
-          to: moveChoice.to,
-          promotion: moveChoice.promotion ?? 'q',
-        });
-        if (!moved) return;
+        let moved;
+        try {
+          moved = chess.move({
+            from: uci.slice(0, 2),
+            to: uci.slice(2, 4),
+            promotion: uci.length > 4 ? uci[4] : undefined,
+          });
+        } catch {
+          return false;
+        }
+        if (!moved) return false;
 
+        // Snapshot the clocks before this move, then credit the mover's
+        // increment — exactly once, to the side that just moved.
+        pushClockSnapshot();
         if (activeTc.incSec > 0) {
           if (turnColor === 'white') setWhiteClock((c) => c + activeTc.incSec);
           else setBlackClock((c) => c + activeTc.incSec);
@@ -337,8 +360,52 @@ export function PlayBotsTab() {
         setFen(nextFen);
         playMoveSoundForSan(moved.san);
         finishIfTerminal(chess, playerColor, activeBot.id);
+        return true;
+      };
+
+      try {
+        await new Promise((r) => window.setTimeout(r, activeBot.thinkDelayMs));
+        if (controller.signal.aborted) return;
+
+        let uci: string | null = null;
+        try {
+          const moveChoice = await pickBotMove(fen, activeBot, getEngine(), controller.signal);
+          if (moveChoice) {
+            uci = `${moveChoice.from}${moveChoice.to}${moveChoice.promotion ?? ''}`;
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+          // Engine failed (timeout/crash): fall through to a legal move
+          // below instead of abandoning the bot's turn.
+        }
+        if (controller.signal.aborted) return;
+
+        // Validate every engine move as legal before applying it. An
+        // illegal engine move used to throw out of chess.move() here, and
+        // with no state change the effect never re-ran — the game hung on
+        // the bot's turn forever. Now an illegal/stale move is replaced by
+        // any legal move, and the game always progresses.
+        if (!legalMoveUci(fen, uci)) {
+          uci = firstLegalMoveUci(fen);
+        }
+        if (!uci) {
+          // No legal moves: close the game out instead of hanging.
+          finishIfTerminal(new Chess(fen), playerColor, activeBot.id);
+          return;
+        }
+        if (!applyUci(uci)) {
+          finishIfTerminal(new Chess(fen), playerColor, activeBot.id);
+        }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
+        // Last resort: never leave the bot's turn hanging on an unexpected
+        // error — play any legal move, or end the game if there is none.
+        const fallbackUci = firstLegalMoveUci(fen);
+        if (fallbackUci) {
+          applyUci(fallbackUci);
+        } else {
+          finishIfTerminal(new Chess(fen), playerColor, activeBot.id);
+        }
       } finally {
         if (botAbortRef.current === controller) {
           botAbortRef.current = null;
@@ -351,24 +418,23 @@ export function PlayBotsTab() {
     return () => {
       controller.abort();
     };
-  }, [activeBot, activeTc.incSec, fen, finishIfTerminal, gameActive, gameResult, getEngine, playerColor, turnColor]);
+  }, [activeBot, activeTc.incSec, fen, finishIfTerminal, gameActive, gameResult, getEngine, playerColor, pushClockSnapshot, turnColor]);
 
-  const handlePlayerDrop = useCallback(
-    (sourceSquare: string, targetSquare: string | null): boolean => {
-      if (!isPlayerTurn || botThinking || !targetSquare) return false;
+  const executePlayerMove = useCallback(
+    (from: string, to: string, promotion: PromotionPiece): boolean => {
+      if (!isPlayerTurn || botThinking) return false;
       const chess = new Chess(fen);
       let moved;
       try {
-        moved = chess.move({
-          from: sourceSquare,
-          to: targetSquare,
-          promotion: 'q',
-        });
+        moved = chess.move({ from, to, promotion });
       } catch {
         return false;
       }
       if (!moved) return false;
 
+      // Snapshot the clocks before this move, then credit the mover's
+      // increment — exactly once, to the side that just moved.
+      pushClockSnapshot();
       if (activeTc.incSec > 0) {
         if (turnColor === 'white') setWhiteClock((c) => c + activeTc.incSec);
         else setBlackClock((c) => c + activeTc.incSec);
@@ -383,15 +449,43 @@ export function PlayBotsTab() {
       finishIfTerminal(chess, playerColor, activeBot.id);
       return true;
     },
-    [activeBot.id, activeTc.incSec, botThinking, fen, finishIfTerminal, isPlayerTurn, playerColor, turnColor],
+    [activeBot.id, activeTc.incSec, botThinking, fen, finishIfTerminal, isPlayerTurn, playerColor, pushClockSnapshot, turnColor],
+  );
+
+  const { requestPromotion, promotionPicker } = usePromotionPicker(
+    useCallback(
+      (from: string, to: string, piece: PromotionPiece) => {
+        void executePlayerMove(from, to, piece);
+      },
+      [executePlayerMove],
+    ),
+  );
+
+  const handlePlayerDrop = useCallback(
+    (sourceSquare: string, targetSquare: string | null): boolean => {
+      if (!isPlayerTurn || botThinking || !targetSquare) return false;
+      // Promotion: ask which piece instead of auto-queening; cancelling the
+      // picker cancels the move.
+      if (requestPromotion(fen, sourceSquare, targetSquare)) return false;
+      return executePlayerMove(sourceSquare, targetSquare, 'q');
+    },
+    [botThinking, executePlayerMove, fen, isPlayerTurn, requestPromotion],
   );
 
   const handleTakeback = () => {
     if (botThinking || gameResult || fenHistory.length === 0) return;
     const stepsBack = fenHistory.length >= 2 && isPlayerTurn ? 2 : 1;
     const targetIdx = Math.max(0, fenHistory.length - stepsBack);
+    // Restore the clocks as they were at the position we return to, so the
+    // increment and time spent on the undone moves do not stay on the clock.
+    const snap = clockHistoryRef.current[targetIdx];
     setFen(fenHistory[targetIdx]);
     setFenHistory((h) => h.slice(0, targetIdx));
+    clockHistoryRef.current = clockHistoryRef.current.slice(0, targetIdx);
+    if (snap) {
+      setWhiteClock(snap.white);
+      setBlackClock(snap.black);
+    }
     setMovesSan((m) => m.slice(0, targetIdx));
     setLastMove(null);
     setHintArrow(null);
@@ -507,6 +601,7 @@ export function PlayBotsTab() {
 
   return (
     <div className="space-y-5">
+      {promotionPicker}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div
           role="tablist"
@@ -705,13 +800,11 @@ export function PlayBotsTab() {
             </div>
             <button
               type="button"
-              onClick={() =>
-                setSoundEnabledState((prev) => {
-                  const next = !prev;
-                  setSoundEnabled(next);
-                  return next;
-                })
-              }
+              onClick={() => {
+                const next = !soundEnabled;
+                setSoundEnabled(next);
+                setSoundEnabledState(next);
+              }}
               title={soundEnabled ? 'Mute sounds' : 'Enable sounds'}
               aria-label={soundEnabled ? 'Mute sounds' : 'Enable sounds'}
               className="h-8 w-8 inline-flex items-center justify-center rounded-md border border-[#E5E5E0] text-[#4B5563] hover:bg-[#F3F4F6] cursor-pointer shrink-0"

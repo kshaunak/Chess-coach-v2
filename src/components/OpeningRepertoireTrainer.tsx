@@ -21,6 +21,8 @@ import type {
 import { findOpeningPlan } from '../data/openingPlans.ts';
 import type { StockfishEngineWorker } from '../services/engineWorker.ts';
 import { playChessSound, playMoveSoundForSan } from '../utils/soundEffects.ts';
+import { usePromotionPicker } from './PromotionPicker.tsx';
+import type { PromotionPiece } from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
 interface OpeningRepertoireTrainerProps {
@@ -455,26 +457,23 @@ export function OpeningRepertoireTrainer({
     }
   }, [activeLine, mistakesInRun, runComplete]);
 
-  const handleDrop = useCallback(
-    (sourceSquare: string, targetSquare: string | null): boolean => {
-      if (!activeLine || !currentMove || !isPlayerTurn || runComplete || !targetSquare) {
+  const executeDrop = useCallback(
+    (sourceSquare: string, targetSquare: string, promotion: PromotionPiece): boolean => {
+      if (!activeLine || !currentMove || !isPlayerTurn || runComplete) {
         return false;
       }
 
       const board = new Chess(currentFen);
       let played;
       try {
-        played = board.move({
-          from: sourceSquare,
-          to: targetSquare,
-          promotion: 'q',
-        });
+        played = board.move({ from: sourceSquare, to: targetSquare, promotion });
       } catch {
         return false;
       }
       if (!played) return false;
 
-      // Exact match to repertoire line move!
+      // Exact match to repertoire line move! SAN carries the promotion
+      // piece, so a wrong under-promotion can never match the line.
       if (played.san === currentMove.san) {
         const isLeakTarget = activeLine.leakMove?.ply === currentMove.ply;
         playMoveSoundForSan(played.san, isLeakTarget ? 'mistake' : 'best');
@@ -527,6 +526,26 @@ export function OpeningRepertoireTrainer({
       return false;
     },
     [activeLine, currentFen, currentMove, isPlayerTurn, plyIndex, runComplete],
+  );
+
+  const { requestPromotion, promotionPicker } = usePromotionPicker(
+    useCallback(
+      (from: string, to: string, piece: PromotionPiece) => {
+        void executeDrop(from, to, piece);
+      },
+      [executeDrop],
+    ),
+  );
+
+  const handleDrop = useCallback(
+    (sourceSquare: string, targetSquare: string | null): boolean => {
+      if (!activeLine || !currentMove || !isPlayerTurn || runComplete || !targetSquare) {
+        return false;
+      }
+      if (requestPromotion(currentFen, sourceSquare, targetSquare)) return false;
+      return executeDrop(sourceSquare, targetSquare, 'q');
+    },
+    [activeLine, currentFen, currentMove, executeDrop, isPlayerTurn, requestPromotion, runComplete],
   );
 
   const handleCheckStockfish = async () => {
@@ -653,6 +672,7 @@ export function OpeningRepertoireTrainer({
 
   return (
     <div className="space-y-5">
+      {promotionPicker}
       {/* Top Controls Bar */}
       <section className="bg-white border border-[#E5E5E0] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">

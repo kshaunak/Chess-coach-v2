@@ -15,6 +15,8 @@ import {
 import type { EvaluatedMove } from '../types/chess.ts';
 import { formatEvalCp } from '../services/analysisService.ts';
 import { playChessSound, playMoveSoundForSan } from '../utils/soundEffects.ts';
+import { usePromotionPicker } from './PromotionPicker.tsx';
+import type { PromotionPiece } from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
 interface DailyAndVisionPanelProps {
@@ -149,13 +151,13 @@ export function DailyAndVisionPanel({ allMoves }: DailyAndVisionPanelProps) {
     setDailyFeedback(null);
   }, [dailyPuzzle]);
 
-  const handleDailyDrop = useCallback(
-    (sourceSquare: string, targetSquare: string | null): boolean => {
-      if (!dailyPuzzle || !targetSquare || dailyFeedback?.status === 'correct') return false;
+  const executeDailyDrop = useCallback(
+    (sourceSquare: string, targetSquare: string, promotion: PromotionPiece): boolean => {
+      if (!dailyPuzzle || dailyFeedback?.status === 'correct') return false;
       const chess = new Chess(dailyPuzzle.fenBefore);
       let moved;
       try {
-        moved = chess.move({ from: sourceSquare, to: targetSquare, promotion: 'q' });
+        moved = chess.move({ from: sourceSquare, to: targetSquare, promotion });
       } catch {
         return false;
       }
@@ -163,9 +165,11 @@ export function DailyAndVisionPanel({ allMoves }: DailyAndVisionPanelProps) {
 
       const playedUci = `${moved.from}${moved.to}${moved.promotion ?? ''}`;
       const bestUci = dailyPuzzle.bestMoveUci;
+      // Exact match only: the old from/to-only comparison ignored the
+      // promotion piece, so =Q counted as correct where the puzzle needs =N.
+      // (SAN also carries the promotion piece, so it stays a valid check.)
       const isMatch =
-        playedUci.slice(0, 4) === bestUci.slice(0, 4) ||
-        moved.san === dailyPuzzle.bestMoveSan;
+        playedUci === bestUci || moved.san === dailyPuzzle.bestMoveSan;
 
       if (isMatch) {
         playMoveSoundForSan(moved.san, 'brilliant');
@@ -203,6 +207,24 @@ export function DailyAndVisionPanel({ allMoves }: DailyAndVisionPanelProps) {
       return false;
     },
     [dailyFeedback?.status, dailyPuzzle, todayKey],
+  );
+
+  const { requestPromotion, promotionPicker } = usePromotionPicker(
+    useCallback(
+      (from: string, to: string, piece: PromotionPiece) => {
+        void executeDailyDrop(from, to, piece);
+      },
+      [executeDailyDrop],
+    ),
+  );
+
+  const handleDailyDrop = useCallback(
+    (sourceSquare: string, targetSquare: string | null): boolean => {
+      if (!dailyPuzzle || !targetSquare || dailyFeedback?.status === 'correct') return false;
+      if (requestPromotion(dailyPuzzle.fenBefore, sourceSquare, targetSquare)) return false;
+      return executeDailyDrop(sourceSquare, targetSquare, 'q');
+    },
+    [dailyFeedback?.status, dailyPuzzle, executeDailyDrop, requestPromotion],
   );
 
   const {
@@ -283,6 +305,7 @@ export function DailyAndVisionPanel({ allMoves }: DailyAndVisionPanelProps) {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {promotionPicker}
       {/* Left: Daily Challenge */}
       <section className="lg:col-span-6 bg-white border border-[#E5E5E0] rounded-xl p-5 space-y-4">
         <div className="flex items-start justify-between gap-3">

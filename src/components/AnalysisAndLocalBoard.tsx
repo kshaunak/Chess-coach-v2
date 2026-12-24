@@ -18,6 +18,8 @@ import type { MultiPvLine } from '../types/chess.ts';
 import { formatEvalCp } from '../services/analysisService.ts';
 import { useBoardTheme } from '../utils/boardTheme.ts';
 import { playChessSound, playMoveSoundForSan } from '../utils/soundEffects.ts';
+import { usePromotionPicker } from './PromotionPicker.tsx';
+import type { PromotionPiece } from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
 interface AnalysisAndLocalBoardProps {
@@ -154,17 +156,12 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
     setFlipped(false);
   }, [clockBaseSec]);
 
-  const handlePieceDrop = useCallback(
-    (sourceSquare: string, targetSquare: string | null): boolean => {
-      if (!targetSquare) return false;
+  const executePieceDrop = useCallback(
+    (sourceSquare: string, targetSquare: string, promotion: PromotionPiece): boolean => {
       const chess = new Chess(currentFen);
       let moved;
       try {
-        moved = chess.move({
-          from: sourceSquare,
-          to: targetSquare,
-          promotion: 'q',
-        });
+        moved = chess.move({ from: sourceSquare, to: targetSquare, promotion });
       } catch {
         return false;
       }
@@ -185,6 +182,24 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
       return true;
     },
     [autoFlip, currentFen, mode, plyIndex],
+  );
+
+  const { requestPromotion, promotionPicker } = usePromotionPicker(
+    useCallback(
+      (from: string, to: string, piece: PromotionPiece) => {
+        void executePieceDrop(from, to, piece);
+      },
+      [executePieceDrop],
+    ),
+  );
+
+  const handlePieceDrop = useCallback(
+    (sourceSquare: string, targetSquare: string | null): boolean => {
+      if (!targetSquare) return false;
+      if (requestPromotion(currentFen, sourceSquare, targetSquare)) return false;
+      return executePieceDrop(sourceSquare, targetSquare, 'q');
+    },
+    [currentFen, executePieceDrop, requestPromotion],
   );
 
   const handleLoadImport = () => {
@@ -299,6 +314,7 @@ export function AnalysisAndLocalBoard({ mode }: AnalysisAndLocalBoardProps) {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {promotionPicker}
       <section className="lg:col-span-6 bg-white border border-[#E5E5E0] rounded-xl p-4 sm:p-5 space-y-3">
         {mode === 'analysis' && engineOn && (
           <div className="flex items-center gap-2">

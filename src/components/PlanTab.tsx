@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertCircle, ArrowRight, CheckSquare, Loader2, Minus, Square, TrendingDown, TrendingUp } from 'lucide-react';
+import { AlertCircle, ArrowRight, CheckSquare, Loader2, Minus, Square, Target, TrendingDown, TrendingUp } from 'lucide-react';
 import type { LeakDecaySummary, PlanTask, PlanTaskType, WeeklyPlan } from '../types/chess.ts';
 import { THEME_LABELS } from '../services/coachExplanation.ts';
+import { AIM_MIN_GAMES_FOR_ESTIMATE, type AimEstimate } from '../services/aimEstimator.ts';
 import { findUncarriedTasks, validateWeeklyPlan } from '../services/coachLoop.ts';
 import { getAllPlans } from '../services/db.ts';
 
 interface PlanTabProps {
   currentPlan: WeeklyPlan | null;
   leakDecay: LeakDecaySummary;
+  /** Rating aim computed once in App (same estimate ProfileTab shows). */
+  ratingAim: AimEstimate;
   gamesCount: number;
   isGeneratingPlan: boolean;
   isGeneratingReview: boolean;
@@ -30,6 +33,7 @@ const TASK_TYPE_LABELS: Record<PlanTaskType, string> = {
 export function PlanTab({
   currentPlan,
   leakDecay,
+  ratingAim,
   gamesCount,
   isGeneratingPlan,
   isGeneratingReview,
@@ -138,6 +142,50 @@ export function PlanTab({
             )}
           </button>
         </div>
+      </section>
+
+      {/* Rating aim — the same estimate ProfileTab shows, computed once in
+          App and passed in as a prop. It frames what this week's plan is
+          working towards: a planning target, never a guarantee. With too
+          little data it says how many games are needed instead of inventing
+          a number. */}
+      <section className="bg-white border border-[#E5E5E0] rounded-xl p-5 space-y-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="text-sm font-semibold text-[#14171A] flex items-center gap-1.5">
+            <Target size={14} className="text-[#5C6470]" aria-hidden="true" />
+            Rating aim
+          </h3>
+          {ratingAim.status === 'ok' && ratingAim.timeClass && (
+            <span className="text-[11px] font-medium text-[#5C6470] bg-[#FAF9F7] border border-[#E5E5E0] rounded-full px-2 py-0.5 capitalize tabular-nums">
+              {ratingAim.timeClass} · {ratingAim.horizonWeeks} weeks · {ratingAim.confidence} confidence
+            </span>
+          )}
+        </div>
+        {ratingAim.status === 'ok' && ratingAim.aimRating !== null && ratingAim.currentRating !== null && ratingAim.aimDelta !== null ? (
+          <>
+            <p className="text-sm text-[#1F2937]">
+              <span className="font-mono font-semibold text-[#14171A] tabular-nums">{ratingAim.currentRating}</span>
+              {' → '}
+              <span className="font-mono font-semibold text-[#14171A] tabular-nums">{ratingAim.aimRating}</span>{' '}
+              <span className="font-mono text-[#15803D] tabular-nums">(+{ratingAim.aimDelta})</span>
+              {' '}over the next {ratingAim.horizonWeeks} weeks
+            </p>
+            {ratingAim.reasons.length > 0 && (
+              <ul className="list-disc pl-5 text-xs text-[#374151] space-y-1">
+                {ratingAim.reasons.map((reason, idx) => (
+                  <li key={idx}>{reason}</li>
+                ))}
+              </ul>
+            )}
+            <p className="text-[11px] text-[#6B7280] leading-relaxed">{ratingAim.explanation}</p>
+          </>
+        ) : gamesCount < AIM_MIN_GAMES_FOR_ESTIMATE ? (
+          <p className="text-xs text-[#6B7280] leading-relaxed">
+            Not enough data yet — analyse at least {AIM_MIN_GAMES_FOR_ESTIMATE} games to set a rating aim.
+          </p>
+        ) : (
+          <p className="text-xs text-[#6B7280] leading-relaxed">{ratingAim.explanation}</p>
+        )}
       </section>
 
       {planError && (

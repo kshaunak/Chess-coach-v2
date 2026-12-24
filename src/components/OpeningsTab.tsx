@@ -22,6 +22,8 @@ import { StockfishEngineWorker } from '../services/engineWorker.ts';
 import { findOpeningPlan } from '../data/openingPlans.ts';
 import { OpeningRepertoireTrainer } from './OpeningRepertoireTrainer.tsx';
 import { OpponentScoutPanel } from './OpponentScoutPanel.tsx';
+import { usePromotionPicker } from './PromotionPicker.tsx';
+import { hasDifferentPromotion, type PromotionPiece } from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
 interface OpeningsTabProps {
@@ -214,19 +216,15 @@ export function OpeningsTab({ games, archivedGames }: OpeningsTabProps) {
     setDrillError(null);
   }, [drillRow]);
 
-  const handleDrillDrop = useCallback(
-    (sourceSquare: string, targetSquare: string | null): boolean => {
+  const executeDrillDrop = useCallback(
+    (sourceSquare: string, targetSquare: string, promotion: PromotionPiece): boolean => {
       const target = drillRow?.fallbackOutOfBookMove;
-      if (!drillRow || !target || !targetSquare || drillBusy || drillFeedback) return false;
+      if (!drillRow || !target || drillBusy || drillFeedback) return false;
 
       const chess = new Chess(target.fenBefore);
       let played;
       try {
-        played = chess.move({
-          from: sourceSquare,
-          to: targetSquare,
-          promotion: 'q',
-        });
+        played = chess.move({ from: sourceSquare, to: targetSquare, promotion });
       } catch {
         return false;
       }
@@ -276,7 +274,9 @@ export function OpeningsTab({ games, archivedGames }: OpeningsTabProps) {
           const afterEval = await engine.evaluatePosition(afterFen, 12);
           const myScoreCp = -afterEval.scoreCp;
           const diffCp = Math.max(0, Math.round(beforeEval.scoreCp - myScoreCp));
-          if (diffCp <= PUZZLE_TOLERANCE_CP) {
+          // A different promotion piece is a different move: it must not
+          // pass on the centipawn tolerance even if the evals are close.
+          if (diffCp <= PUZZLE_TOLERANCE_CP && !hasDifferentPromotion(playedUci, bestUci)) {
             setDrillFeedback({
               status: 'good',
               playedSan: played.san,
@@ -311,6 +311,25 @@ export function OpeningsTab({ games, archivedGames }: OpeningsTabProps) {
       return true;
     },
     [drillBusy, drillFeedback, drillRow, getEngine],
+  );
+
+  const { requestPromotion, promotionPicker } = usePromotionPicker(
+    useCallback(
+      (from: string, to: string, piece: PromotionPiece) => {
+        void executeDrillDrop(from, to, piece);
+      },
+      [executeDrillDrop],
+    ),
+  );
+
+  const handleDrillDrop = useCallback(
+    (sourceSquare: string, targetSquare: string | null): boolean => {
+      const target = drillRow?.fallbackOutOfBookMove;
+      if (!drillRow || !target || !targetSquare || drillBusy || drillFeedback) return false;
+      if (requestPromotion(target.fenBefore, sourceSquare, targetSquare)) return false;
+      return executeDrillDrop(sourceSquare, targetSquare, 'q');
+    },
+    [drillBusy, drillFeedback, drillRow, executeDrillDrop, requestPromotion],
   );
 
   const drillArrows = useMemo(() => {
@@ -381,6 +400,7 @@ export function OpeningsTab({ games, archivedGames }: OpeningsTabProps) {
 
   return (
     <div className="space-y-6">
+      {promotionPicker}
       {/* Openings view switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div

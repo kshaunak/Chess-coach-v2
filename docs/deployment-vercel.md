@@ -1,90 +1,105 @@
-# Deployment checklist — ChessCoach on Vercel
+# Deployment — ChessCoach on Vercel
 
-> **Status: DO NOT DEPLOY yet.** This checklist is to be executed once, in order,
-> after the fixes report is complete and Shaunak gives the final go-ahead.
-> Prepared 2026-12-24 by read-only review of the repo (no build was run, no
-> deploy was attempted, no code was edited except this file and `vercel.json`).
-> Other slices were still editing code while this was written — re-verify the
-> items marked **re-check** below on deploy day.
+> **Status: LIVE.** The app is deployed and auto-deploys from GitHub.
+> Production URL: https://chesscoach-shaunak18.vercel.app
+>
+> Rewritten 2026-12-24 to match the current deployed state. Earlier versions
+> of this doc said "DO NOT DEPLOY yet" and described a `vercel.json` with a
+> `runtime` field — both are now out of date; see §7 for the two build
+> failures that were fixed on the way to this state.
+>
+> Scope note: this doc covers the Vercel deploy only. It does not cover
+> Firebase console steps beyond §3, and it does not claim a deployment
+> status beyond what is recorded in §0.
 
-## 0. What was verified by reading (and what was NOT)
+## 0. Current deployed state (verified 2026-12-24)
 
-Verified by reading (repo state as of 2026-12-24, mid-review — files were
-changing under this review; see §7):
+| Item | State |
+|---|---|
+| Vercel project | `chesscoach` — Project ID `prj_R19L1apbQqKpgrpnOD0dK1gYnmBP` |
+| Production URL | https://chesscoach-shaunak18.vercel.app |
+| GitHub auto-deploy | **Works.** Project is connected to GitHub repo `kshaunak/Chess-coach-v2`, branch `main`; every push to `main` deploys automatically. No manual deploy step is needed for code changes. |
+| `vercel.json` | No `runtime` field — only `maxDuration: 60` per function (§1). Node 22 comes from the `NODE_VERSION=22` env var on the Vercel project, not from `vercel.json`. |
+| `package.json` | `esbuild` is `^0.28.0`; `vite` is `^8.3.0` (lockfile in this copy resolves Vite 8.4.5 / esbuild 0.28.2). A `package-lock.json` is committed, so Vercel installs pinned versions. |
+| `GEMINI_API_KEY` | Set in **Production only**, added by Shaunak in the Vercel dashboard. Env vars take effect only on a new deployment — changing one requires a redeploy. |
+| Firebase sign-in | **Blocked / open item.** The Vercel domain must be in Firebase Authorized Domains for project `reverberant-jet-5skhn`, or Google sign-in fails with `auth/unauthorized-domain`. Shaunak tried adding it on 24 Dec 2026 and reported nothing happens when he adds it — do not treat this as done until a sign-in actually succeeds from the production URL (§5, test 3). |
+| Deployment Protection (SSO) | **ON.** The production URL redirects to a Vercel sign-in unless Deployment Protection is turned off in the Vercel project settings. Until it is off, the app cannot be shared with Shaunak's wife and friends — they would hit the Vercel login, not the app. |
+| Client auth header | Fixed since the first draft of this doc: `src/services/coachExplanation.ts` now sends `Authorization: Bearer <Firebase ID token>` (with a force-refreshed token on a 401). The old "re-check" warning about a missing client header no longer applies. |
 
+### What was verified from the files in this copy, and what was not
+
+Verified by reading the repo copy at `~/workspace/chesscoach-review`:
+
+- `vercel.json`: `functions` has only `maxDuration: 60` for `api/coach.ts`
+  and `api/explain.ts` — no `runtime` field. Build/install/output
+  commands and the SPA rewrite are as shown in §1.
 - `package.json`: `build` is `vite build`; `dev` is `tsx server.ts`;
-  `start` is `node server.ts` (see §7 — broken under plain Node, irrelevant on
-  Vercel). No `engines` field — no Node version is pinned in the repo.
-  `package-lock.json` exists (npm), and a stale `bun.lock` also exists.
-- `vite.config.ts`: Vite + React + Tailwind + `vite-plugin-pwa`. PWA precaches
-  the Stockfish WASM (`public/engine/stockfish-19-lite-single.wasm`, 1.8 MB)
-  with `maximumFileSizeToCacheInBytes: 5 MB`; `navigateFallbackDenylist`
-  already excludes `/api/`. No COOP/COEP headers anywhere (single-threaded
-  Stockfish deliberately avoids `SharedArrayBuffer`).
-- `server.ts` (Express) vs `api/*.ts` (serverless): **the Vercel path is the
-  `api/*.ts` serverless functions, NOT `server.ts`.** Vercel serves `dist/`
-  statically and routes `/api/explain` and `/api/coach` to the functions.
-  `server.ts` is local-dev only and must not be used as a Vercel start
-  command. Its guards (rate limit, origin, auth) are duplicated inside the
-  handlers, so direct serverless invocations stay protected.
-- `api/explain.ts` and `api/coach.ts`: both `export default async function
-  handler(req, res)` with an Express-style `(req, res)` signature — that is
-  the Vercel Node serverless shape, so **no `export default` change is
-  needed**. Both now call `requireAuth()` (Firebase ID token, 401 without
-  one), `checkIpRateLimit` / `checkOrigin`, and `checkDailyCap`.
-- `api/auth.ts`: verifies tokens via Google's `tokeninfo` endpoint (5 s
-  timeout), checks `aud`/`iss`/`exp`/`sub` against the Firebase project id.
-  Project id comes from env `FIREBASE_PROJECT_ID`, falling back to reading
-  `firebase-applet-config.json` from disk at runtime.
-- `api/geminiClient.ts`: per-attempt Gemini timeout 30 s, max 2 attempts
-  by default per logical call (attempt cap, env `GEMINI_MAX_ATTEMPTS`,
-  clamped 1–5), so worst case ≈ 60 s + token verification overhead.
-  Fallback chain in `src/config.ts` (`GEMINI_MODEL_CHAIN`, Shaunak's order):
+  `start` is `node server.ts` (local-dev only, irrelevant on Vercel).
+  No `engines` field. `esbuild ^0.28.0`, `vite ^8.3.0`,
+  `@types/node ^22.14.0`. `package-lock.json` exists and is committed;
+  a stale `bun.lock` also still exists in the repo.
+- `api/geminiClient.ts`: per-attempt Gemini timeout 30 s
+  (`GEMINI_SERVER_TIMEOUT_MS = 30_000`), max 2 attempts by default
+  (`GEMINI_MAX_ATTEMPTS`, clamped 1–5). Fallback chain in `src/config.ts`:
   `gemini-helium` → `gemini-4-hydrogen` → `gemini-flash-latest` →
-  `gemini-flash-lite-latest` → `gemini-3.5-flash-lite` — all five IDs
-  verified against Google's Gemini API docs on 2026-12-24. Only the first
-  2 chain positions are tried per action at the default cap; the full chain
-  is used only if the operator deliberately raises the cap (which also
-  raises per-click cost — review the daily caps first). The deprecated
-  `gemini-2.5-flash` / `gemini-2.5-flash-lite` IDs were removed.
-- `api/*.ts` import shared code from `src/` (`../src/config.ts`,
-  `../src/services/coachExplanation.ts`, which in turn imports
-  `engineWorker.ts` and `geminiQueue.ts` → `db.ts`). Checked: all
-  browser-only references (`window`, `Worker`, `localStorage`, IndexedDB)
-  in that chain sit **inside functions, never at module scope**, so importing
-  the chain in a Node serverless function should not throw at cold start.
-  It does bloat the function bundle — a future refactor could split the
-  server-only schemas out of `coachExplanation.ts`, but it is not a blocker.
+  `gemini-flash-lite-latest` → `gemini-3.5-flash-lite`; only the first
+  2 chain positions are tried per action at the default cap.
+- `api/auth.ts`: verifies tokens via Google's `tokeninfo` endpoint (5 s
+  timeout), checks `aud`/`iss`/`exp`/`sub` against the Firebase project
+  id from env `FIREBASE_PROJECT_ID`, falling back to reading
+  `firebase-applet-config.json` from disk at runtime.
 - `src/firebase.ts`: imports `firebase-applet-config.json` directly — the
   Firebase **client** config is bundled into the browser JS at build time.
   That is the normal Firebase web pattern: the `apiKey` in that file is a
   public client key, not a server secret. No `VITE_`-prefixed Firebase vars
   are read anywhere, so **no Firebase env vars are needed for the client**.
-- `.env.example`: lists only `GEMINI_API_KEY` and `APP_URL`. `APP_URL` is
-  AI-Studio-specific and is **not read by any code** — do not set it on
-  Vercel. The example file does not yet document `FIREBASE_PROJECT_ID`,
-  `ALLOWED_ORIGINS`, or the rate-limit vars (§2).
-- `.gitignore`: ignores `.env*` except `.env.example`, plus `node_modules/`,
-  `dist/`, `build/`. No `vercel.json` existed before this change.
-- `firestore.rules` exists, but there is **no `firebase.json` / `.firebaserc`**
-  in the repo, so Firestore rules are NOT deployed by the Vercel deploy.
-  Deploy/verify the rules separately (Firebase console or Firebase CLI)
-  before relying on cloud sync.
-- `index.html`: plain SPA entry (`/src/main.tsx`), no server-rendered bits.
+- `vite.config.ts`: Vite + React + Tailwind + `vite-plugin-pwa`. PWA
+  precaches the Stockfish WASM (`public/engine/stockfish-19-lite-single.wasm`)
+  with `maximumFileSizeToCacheInBytes: 5 MB`; `navigateFallbackDenylist`
+  already excludes `/api/`. No COOP/COEP headers anywhere
+  (single-threaded Stockfish deliberately avoids `SharedArrayBuffer`).
+- `server.ts` (Express) vs `api/*.ts` (serverless): **the Vercel path is
+  the `api/*.ts` serverless functions, NOT `server.ts`.** Vercel serves
+  `dist/` statically and routes `/api/explain` and `/api/coach` to the
+  functions. `server.ts` is local-dev only and must not be used as a
+  Vercel start command.
+- `.env.example`: lists only `GEMINI_API_KEY` and `APP_URL`, plus a
+  commented `GEMINI_MAX_ATTEMPTS`. `APP_URL` is AI-Studio-specific and is
+  **not read by any code** — do not set it on Vercel. The example file does
+  not yet document `FIREBASE_PROJECT_ID`, `ALLOWED_ORIGINS`, or the
+  rate-limit vars (§2).
+- `firestore.rules` exists, but there is **no `firebase.json` /
+  `.firebaserc`** in the repo, so Firestore rules are NOT deployed by the
+  Vercel deploy. Deploy/verify the rules separately (Firebase console or
+  Firebase CLI) before relying on cloud sync.
+- Binary assets are present in this local copy under `public/` (Stockfish
+  `.wasm`/`.js`, PWA icons, two `public/assets/aistudio/` PNGs) and are
+  tracked in git here — but they were **not** pushed by the connector;
+  the user uploads them to GitHub separately. Confirm they are in the
+  deployed repo/branch before treating the engine/PWA smoke tests (§5)
+  as green.
 
-NOT verified (deliberately — other slices were still editing):
+NOT verified from files (taken from the verified deployment facts for
+this rewrite — Vercel dashboard / Firebase console state is not visible
+from the repo):
 
-- **No `npm run build` and no `tsc` check were run.** The coordinator must
-  run `npm run lint` (`tsc --noEmit`) and `npm run build` after all slices
-  finish, before starting §1. Note: `vite build` does **not** type-check, so
-  a green Vercel build does not mean the types pass.
+- That the Vercel project is connected to `kshaunak/Chess-coach-v2`
+  (note: this local copy's git remote is `kshaunak/ChessCoach`, not
+  `Chess-coach-v2` — the two repos must not be confused when pushing).
+- That `NODE_VERSION=22` and `GEMINI_API_KEY` are actually set on the
+  Vercel project, and in Production specifically.
+- That Deployment Protection is still ON, and whether the Firebase
+  authorized-domains step has since succeeded.
+- No `npm run build` and no `tsc` check were run for this rewrite.
+  `vite build` does **not** type-check, so a green Vercel build does not
+  mean the types pass — run `npm run lint` (`tsc --noEmit`) locally
+  before pushing a change you care about.
 
-## 1. Vercel build settings
+## 1. Vercel settings (already in place — check, don't re-create)
 
-Set these in the Vercel project (or accept the auto-detected values — they
-match, except where noted). `vercel.json` in the repo already pins the
-function settings and the SPA rewrite; the dashboard settings below are the
-complement.
+`vercel.json` in the repo pins the function settings and the SPA rewrite;
+the dashboard holds the env vars (§2) and the GitHub connection (§0).
+Do not add a second copy of the `vercel.json` settings in the dashboard.
 
 | Setting | Value |
 |---|---|
@@ -92,33 +107,24 @@ complement.
 | Build command | `npm run build` (= `vite build`) |
 | Output directory | `dist` |
 | Install command | `npm install` (explicit in `vercel.json`; avoids ambiguity because both `package-lock.json` and a stale `bun.lock` exist) |
-| Node.js version | **22.x** — set `NODE_VERSION=22` as an env var (see §2), or add `"engines": { "node": "22.x" }` to `package.json` before deploy. The repo pins `@types/node ^22` and uses Node 22 APIs; Vercel's current default is also 22, but do not leave it to chance. |
+| Node.js version | **22.x** — from the `NODE_VERSION=22` env var on the Vercel project (§2). There is no `engines` field in `package.json` and no Node setting in `vercel.json`. |
 | Root directory | repo root (default) |
-| Serverless function runtime | `nodejs22.x`, `maxDuration: 60` — already set in `vercel.json` for `api/explain.ts` and `api/coach.ts` |
+| Serverless functions | `maxDuration: 60` for `api/explain.ts` and `api/coach.ts`. **No `runtime` field** — see §7 for why it was removed. |
 
-Why `maxDuration: 60`: the Gemini client allows 2 attempts × 30 s = 60 s
-worst case, plus up to 5 s token verification. 60 s is the **Hobby-plan
-ceiling**; it is tight by design — the browser client aborts at 35 s anyway,
-so a call slower than that is already useless to the user. If Gemini
-timeouts (504s) become frequent, the fix is the Gemini timeouts (auth/Gemini
-slice), not a longer function; raising `maxDuration` above 60 requires the
-**Pro plan** (up to 300 s).
-
-`vercel.json` contents (already committed in the repo — do not add a second
-copy in the dashboard):
+`vercel.json` contents (committed in the repo):
 
 ```json
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "framework": "vite",
   "buildCommand": "npm run build",
-  "outputDirectory": "dist",
-  "installCommand": "npm install",
+  "framework": "vite",
   "functions": {
-    "api/explain.ts": { "runtime": "nodejs22.x", "maxDuration": 60 },
-    "api/coach.ts":   { "runtime": "nodejs22.x", "maxDuration": 60 }
+    "api/coach.ts": { "maxDuration": 60 },
+    "api/explain.ts": { "maxDuration": 60 }
   },
-  "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
+  "installCommand": "npm install",
+  "outputDirectory": "dist",
+  "rewrites": [{ "destination": "/index.html", "source": "/(.*)" }]
 }
 ```
 
@@ -127,18 +133,28 @@ serves matching static files and `api/*` functions **before** applying
 rewrites, so `/api/explain`, `/api/coach` and files in `dist/` are not
 shadowed by it. No cron, no redirects, no custom headers are needed.
 
-## 2. Environment variables (set in Vercel → Project → Settings → Environment Variables)
+Why `maxDuration: 60`: the Gemini client allows 2 attempts × 30 s = 60 s
+worst case, plus up to 5 s token verification — see the timeout-math
+limitation in §8. 60 s is the **Hobby-plan ceiling**; the browser client
+aborts at 35 s anyway, so a call slower than that is already useless to
+the user. Raising `maxDuration` above 60 requires the **Pro plan**
+(up to 300 s).
+
+## 2. Environment variables (Vercel → Project → Settings → Environment Variables)
 
 Apply to **Production** (and Preview, if preview deploys should work too).
 Never put any of these in code, in `vercel.json`, or in a `VITE_`-prefixed
 variable — `VITE_*` values are baked into the public browser bundle.
+**Env vars take effect only on a new deployment** — after changing one,
+redeploy (§6).
 
 | Variable | Required? | Value / notes |
 |---|---|---|
-| `GEMINI_API_KEY` | **Yes — deploy fails functionally without it** | The Gemini server key. Server-only: no prefix. Without it both API routes return `500 "GEMINI_API_KEY is not configured"`. Get it from Google AI Studio. Rotate it if it was ever pasted anywhere public. |
+| `GEMINI_API_KEY` | **Yes — deploy fails functionally without it** | The Gemini server key, set in **Production only** by Shaunak in the dashboard. Server-only: no prefix. Without it both API routes return `500 "GEMINI_API_KEY is not configured"`. Rotate it if it was ever pasted anywhere public. (GitHub secret scanning flagged a Google API key in `firebase-applet-config.json` in Dec 2026 — that is a separate key/file; see the memory note, do not conflate the two.) |
+| `NODE_VERSION` | **Yes** | `22`. This is how Node 22 is selected — not `vercel.json`, not `engines` in `package.json` (neither exists). |
 | `FIREBASE_PROJECT_ID` | **Strongly recommended** | `reverberant-jet-5skhn` (the `projectId` already in committed `firebase-applet-config.json` — public, not a secret). Without it, `api/auth.ts` reads that JSON from disk inside the serverless bundle at runtime; setting the var removes that dependency. |
-| `NODE_VERSION` | Recommended | `22` (see §1). Skip only if `engines.node` is added to `package.json` instead. |
-| `ALLOWED_ORIGINS` | No | Comma-separated list, e.g. `https://chesscoach.vercel.app`. **Not needed for the normal deploy**: same-origin requests (app + API on the same Vercel domain) always pass the origin check. Set it only if the API will ever be called cross-origin. |
+| `ALLOWED_ORIGINS` | No | Comma-separated list, e.g. `https://chesscoach-shaunak18.vercel.app`. **Not needed for the normal deploy**: same-origin requests (app + API on the same Vercel domain) always pass the origin check. Set it only if the API will ever be called cross-origin. |
+| `GEMINI_MAX_ATTEMPTS` | No | Default `2` (clamped 1–5). Raising it tries more of the fallback chain per action but also raises per-click cost — review the daily caps first. |
 | `GEMINI_DAILY_CAP` | No | Default `200` logical calls/day, server-wide. Lower it if Gemini spend is a concern. |
 | `GEMINI_DAILY_CAP_PER_USER` | No | Default `100`/day per Firebase uid. |
 | `GEMINI_IP_RATE_LIMIT_PER_MIN` | No | Default `30` req/min/IP. |
@@ -148,13 +164,15 @@ variable — `VITE_*` values are baked into the public browser bundle.
 Do **not** set: `APP_URL` (unused by any code), any `VITE_*` Firebase vars
 (none are read), `PORT` (Vercel assigns it; `server.ts` is not used).
 
-## 3. Firebase console — do before the first deploy
+## 3. Firebase console — before the app can be shared
 
-1. **Authorized domains:** Firebase Console → Authentication → Settings →
-   Authorized domains → add the Vercel production domain (e.g.
-   `chesscoach.vercel.app`) and any preview domains you will sign in from.
-   Without this, Google sign-in fails with `auth/unauthorized-domain` even
-   though the app loads fine.
+1. **Authorized domains (open blocker):** Firebase Console →
+   Authentication → Settings → Authorized domains → add
+   `chesscoach-shaunak18.vercel.app` (and any preview domains you will
+   sign in from). Without this, Google sign-in fails with
+   `auth/unauthorized-domain` even though the app loads fine. Shaunak
+   tried adding it on 24 Dec 2026 and reported nothing happens — this
+   step is **not done** until test 3 in §5 passes from the production URL.
 2. **Google sign-in provider:** confirm Google is enabled under
    Authentication → Sign-in method (the app uses `signInWithPopup` with a
    Google provider).
@@ -168,39 +186,42 @@ Do **not** set: `APP_URL` (unused by any code), any `VITE_*` Firebase vars
    `firebase-applet-config.json`). Confirm that database exists in the
    project; if the project is ever re-created, this id must be updated in
    that file.
+5. **Deployment Protection (Vercel, not Firebase, but it gates sharing):**
+   Vercel → Project → Settings → Deployment Protection → turn **off** for
+   Production (or add the people who should be able to open it) before
+   sharing the URL with Shaunak's wife and friends. While it is on, the
+   URL redirects to a Vercel sign-in.
 
-## 4. Deploy — steps in order
+## 4. Deploy — one-step checklist (auto-deploy is already wired up)
 
-1. **Pre-flight (coordinator, local):** after all slices finish, run
-   `npm run lint` (`tsc --noEmit`) and `npm run build`. Both must pass.
-   Confirm `git status` is clean of unintended changes and that the fixes
-   report is signed off.
-2. **Push to GitHub:** push the reviewed branch to
-   `https://github.com/kshaunak/ChessCoach` (default branch). Do not deploy
-   from a local folder — Vercel deploys from the repo.
-3. **Connect the repo in Vercel:** vercel.com → Add New → Project → Import
-   `kshaunak/ChessCoach`. Confirm the framework preset is **Vite** and the
-   build/output/install commands match §1 (Vercel auto-detects them; correct
-   any mismatch before deploying).
-4. **Set environment variables** from §2 (at minimum `GEMINI_API_KEY`,
-   `FIREBASE_PROJECT_ID`, `NODE_VERSION`) for **Production**. Save before
-   deploying — variables added after a deploy do not apply until the next
-   deployment.
-5. **Deploy:** click **Deploy**. Watch the build log; the build is
-   `npm install` + `vite build` only (no type-check — see §0).
-6. **Do the Firebase console steps (§3)** if not done already — sign-in will
-   not work until the domain is authorized.
-7. **Run the smoke tests (§5)** on the production URL. Do not announce the
-   deployment until they pass.
+There is no manual deploy step for code changes. The checklist is:
+
+1. **Pre-flight (local):** run `npm run lint` (`tsc --noEmit`) and
+   `npm run build`. Both must pass. (`vite build` does not type-check.)
+2. **Push to GitHub:** push to `kshaunak/Chess-coach-v2`, branch `main`
+   — the repo Vercel is connected to. **Do not push to
+   `kshaunak/ChessCoach` expecting a deploy**; that is a different repo
+   and is what this local copy's git remote points at. Do not deploy from
+   a local folder — Vercel deploys from the repo.
+3. **Wait for the Vercel deployment** on the push (Vercel → Project →
+   Deployments). Watch the build log; the build is `npm install` +
+   `vite build` only (no type-check — see §0).
+4. **If you changed an env var** (§2), redeploy the current production
+   deployment afterwards — env changes alone do not redeploy.
+5. **Do the Firebase console steps (§3)** if not done already — sign-in
+   will not work until the domain is authorized, and sharing will not
+   work until Deployment Protection is off.
+6. **Run the smoke tests (§5)** on the production URL. Do not announce
+   the deployment (or share the link) until they pass.
 
 ## 5. Verify — smoke tests (production URL)
 
-Run in this order; every step must pass before calling the deploy done.
+Run in this order; every step must pass before calling a deploy done.
 
 | # | Test | Expected |
 |---|---|---|
-| 1 | Load the production URL | App shell renders, no blank page, no console errors about missing chunks. |
-| 2 | Hard-refresh / check PWA | Service worker registers; Stockfish WASM loads (open a game review and confirm the engine evaluates — a stale cached `index.html` after deploy is the usual failure; see §6). |
+| 1 | Load https://chesscoach-shaunak18.vercel.app | App shell renders, no blank page, no console errors about missing chunks. If it redirects to a Vercel sign-in page, Deployment Protection is still on (§3.5) — that is a settings issue, not a broken build. |
+| 2 | Hard-refresh / check PWA | Service worker registers; Stockfish WASM loads (open a game review and confirm the engine evaluates — a stale cached `index.html` after deploy is the usual failure; see §7). |
 | 3 | Sign in with Google | Popup succeeds, user stays signed in after reload. **If it fails with `auth/unauthorized-domain`, the Vercel domain is missing from Firebase authorized domains (§3.1).** |
 | 4 | `POST /api/explain` with **no** `Authorization` header (curl or DevTools) | **401** `Sign-in required…` |
 | 5 | `POST /api/coach` with **no** `Authorization` header | **401** `Sign-in required…` |
@@ -208,16 +229,6 @@ Run in this order; every step must pass before calling the deploy done.
 | 7 | One coach chat message (Coach tab) | Gemini reply returns (200). Also try "Tag all mistakes" and "Generate this week's plan" once — they share `/api/coach`. |
 | 8 | `POST /api/explain` and `/api/coach` **with** a valid Firebase ID token (copy from DevTools → Application, or via the signed-in app flow) | **200** with a real payload — or `400` for a deliberately malformed body, which still proves auth passed (auth runs before body validation). |
 | 9 | Check Vercel → Project → Logs / Functions | No `GEMINI_API_KEY is not configured` (500) and no `FIREBASE_PROJECT_ID is missing` (500) errors; no function timeouts. |
-
-> **Re-check — client auth header (known gap at time of writing):** when
-> this doc was written, `src/services/coachExplanation.ts`
-> (`postJsonOrThrow`, the single fetch helper for both endpoints) sent only
-> `Content-Type: application/json` — **no `Authorization: Bearer <token>`
-> header** — and nothing in `src/` called `getIdToken()`. The auth slice
-> owns that file and may have fixed it since. **On deploy day, if test 6/7
-> fail with 401 for a signed-in user while test 8 passes with a hand-sent
-> token, the cause is the missing client header — not Vercel, not Firebase.**
-> Do not "fix" it by disabling auth.
 
 ## 6. Rollback plan
 
@@ -228,34 +239,46 @@ Run in this order; every step must pass before calling the deploy done.
 - **Bad env var (e.g. wrong `GEMINI_API_KEY`):** fix the variable in
   Settings → Environment Variables, then **Redeploy** the current
   production deployment (env changes alone do not redeploy).
-- **Bad code merged after deploy:** revert the commit on GitHub (or push a
-  fix) — Vercel auto-deploys the default branch. Confirm the new deployment
-  becomes Production and re-run §5.
-- **Full retreat:** promote the last good deployment (§6, first bullet) and
+- **Bad code merged after deploy:** revert the commit on GitHub (in
+  `kshaunak/Chess-coach-v2`, branch `main`) or push a fix — Vercel
+  auto-deploys the default branch. Confirm the new deployment becomes
+  Production and re-run §5.
+- **Full retreat:** promote the last good deployment (first bullet) and
   keep the app on it while the fix is prepared. There is no database
   migration to undo — user data lives in IndexedDB (local) and Firestore
   (unchanged by a Vercel deploy).
 
-## 7. If the build fails — common causes
+## 7. If the build fails — causes seen so far, and other common ones
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
+| Build fails: `Function Runtimes must have a valid version, for example now-php@1.0.0` | **`vercel.json` had `"runtime": "nodejs22.x"`** — that is not a valid runtime value in `vercel.json` functions config. | **Fixed: remove the `runtime` field entirely.** `vercel.json` now sets only `maxDuration: 60` per function; Node 22 comes from the `NODE_VERSION=22` env var (§1–§2). Do not re-add a `runtime` field. |
+| `npm install` fails on Vercel with `ERESOLVE` (esbuild / Vite peer range) | `esbuild` was pinned at `^0.25.0`, but Vite 8.x needs `esbuild ^0.27.0 \|\| ^0.28.0`. | **Fixed: bump `esbuild` to `^0.28.0` in `package.json`.** A `package-lock.json` is now committed, so Vercel installs pinned versions. If it recurs, check the lockfile is committed and up to date — do not downgrade esbuild. |
 | `GEMINI_API_KEY is not configured` (500 at runtime, build itself passes) | Env var missing or set for the wrong environment (Preview vs Production) | Set `GEMINI_API_KEY` for Production (§2) and redeploy. The build does not need the key; the functions do. |
-| Build fails with a Node version / syntax error | Wrong Node version | Set `NODE_VERSION=22` (§2) or add `engines.node` to `package.json`; redeploy. |
-| `vite build` fails on the Stockfish WASM / PWA precache | WASM asset over the 5 MB precache cap, or a missing `public/engine/*` file | Check `public/engine/stockfish-19-lite-single.wasm` exists (1.8 MB at time of writing — well under the 5 MB cap in `vite.config.ts`). Do not raise the cap silently; find what grew. |
-| Build fails importing `api/*.ts` or `src/*` from a function | `.ts`-extension imports (`./auth.ts`, `../src/config.ts`) not resolving in the serverless bundle | This is a first-deploy verify item (§0). If it happens, the fix is in the API files (owned by the auth/Gemini slice) — likely an import-path change — not in `vercel.json`. |
+| Build fails with a Node version / syntax error | Wrong Node version | Check `NODE_VERSION=22` is set on the Vercel project (§2) and redeploy. There is no `engines` field in `package.json` to fall back on. |
+| `vite build` fails on the Stockfish WASM / PWA precache | WASM asset over the 5 MB precache cap, or a missing `public/engine/*` file | Check `public/engine/stockfish-19-lite-single.wasm` exists (1.8 MB at time of writing — well under the 5 MB cap in `vite.config.ts`). Do not raise the cap silently; find what grew. If the file is missing from the deployed repo, it is one of the binary assets the user uploads to GitHub separately (§0) — it is not pushed by the connector. |
+| Build fails importing `api/*.ts` or `src/*` from a function | `.ts`-extension imports (`./auth.ts`, `../src/config.ts`) not resolving in the serverless bundle | The fix is in the API files, not in `vercel.json` — likely an import-path change. |
 | `FIREBASE_PROJECT_ID is missing` (500 from `/api/*`) | `api/auth.ts` could not read `firebase-applet-config.json` from the function bundle and no env var is set | Set `FIREBASE_PROJECT_ID=reverberant-jet-5skhn` (§2) and redeploy. |
-| Sign-in fails: `auth/unauthorized-domain` | Vercel domain not in Firebase authorized domains | §3.1. No redeploy needed — Firebase change takes effect immediately. |
-| API returns 401 for a signed-in user in the app, but 200 with a hand-sent token | Client not sending the `Authorization` header | See the re-check note in §5 — auth slice owns `coachExplanation.ts`. Do not disable auth to work around it. |
+| Sign-in fails: `auth/unauthorized-domain` | Vercel domain not in Firebase authorized domains | §3.1. No redeploy needed — Firebase change takes effect immediately. Still open at time of writing (§0). |
+| API returns 401 for a signed-in user in the app, but 200 with a hand-sent token | Client not sending the `Authorization` header | No longer the known cause: the client now sends the Bearer token (§0). If it recurs, check `coachExplanation.ts`, not Vercel or Firebase. Do not disable auth to work around it. |
 | API returns 429 immediately / daily cap hit | `GEMINI_DAILY_CAP` (default 200/day) or per-user cap (100/day) reached — note the caps are **in-memory per function instance** and reset on deploy/redeploy, so they are a tripwire, not a billing guarantee | Wait until UTC midnight, raise the caps in §2, or (proper fix, later) move counters to Firestore. |
-| API returns 504 / function timeout | Gemini took >30 s per attempt or the two-attempt worst case exceeded `maxDuration: 60` | Check the model name first: `gemini-helium` is unverified (§0). Do not raise `maxDuration` above 60 without the Pro plan. |
+| API returns 504 / function timeout | Gemini took >30 s per attempt or the two-attempt worst case exceeded `maxDuration: 60` | See the timeout math in §8. Do not raise `maxDuration` above 60 without the Pro plan. |
 | App loads but shows an old version after deploy | PWA service worker serving cached `index.html`/assets | Hard-refresh; in DevTools → Application → Service Workers, unregister and reload. If it recurs, check the `VitePWA` `registerType: 'autoUpdate'` behaviour — do not ship with the service worker disabled as a first resort. |
 | Vercel complains about multiple lockfiles / wrong package manager | Both `package-lock.json` and `bun.lock` exist in the repo | `installCommand: npm install` is already pinned in `vercel.json`. If Vercel still objects, remove the stale `bun.lock` (repo uses npm) and redeploy. |
 | `npm start` / `node server.ts` errors in logs | Someone configured a custom start command pointing at `server.ts` | Remove it. Vercel does not run `server.ts` — it serves `dist/` + `api/*` functions. `node server.ts` cannot run TypeScript under plain Node. |
 | Type errors appear in the editor/CI but the Vercel build was green | `vite build` does not type-check | Expected. Run `npm run lint` (`tsc --noEmit`) locally/CI — see §0. |
+| Production URL redirects to a Vercel sign-in page | Deployment Protection (SSO) is on | §3.5 — turn it off for Production (or add the intended users) in Vercel project settings. No redeploy needed. |
 
 ## 8. Known limitations accepted for this deploy (not blockers)
 
+- **Timeout math is tight:** worst case is 2 attempts × 30 s Gemini
+  timeout = 60 s, **plus** up to 5 s token verification via `tokeninfo`
+  ≈ **65 s**, against `maxDuration: 60`. A slow second attempt can
+  therefore hit the function timeout (504) even when Gemini itself would
+  have answered. The browser client aborts at 35 s anyway, so most users
+  never see the difference — but do not treat a 504 as proof Gemini is
+  down. The real fixes are shorter Gemini timeouts / fewer attempts, or
+  the Pro plan for a longer `maxDuration`; neither is a deploy blocker.
 - **In-memory rate limits / daily caps** (`api/rateLimit.ts`) do not survive
   restarts and are not shared across serverless instances — on Vercel they
   are a cost tripwire, not enforcement. Platform-level controls (Vercel
@@ -269,3 +292,8 @@ Run in this order; every step must pass before calling the deploy done.
   `engineWorker.ts`/`geminiQueue.ts`/`db.ts`) — safe at import time (§0),
   but bloats the bundle; split server-only schemas out in a later cleanup.
 - **No CI type-check gate**: Vercel build ≠ type-check (§0, §7).
+- **Binary assets are a manual step:** the Stockfish `.wasm`/`.js`, PWA
+  icons, avatar, and the two `public/assets/aistudio/` PNGs (8 files)
+  are uploaded to GitHub separately by the user, not pushed by the
+  connector. A deploy from a checkout missing them will build but fail
+  the engine/PWA smoke tests (§5, test 2).

@@ -36,6 +36,8 @@ import { EndgameDrillsPanel } from './EndgameDrillsPanel.tsx';
 import { PuzzleRushPanel } from './PuzzleRushPanel.tsx';
 import { DailyAndVisionPanel } from './DailyAndVisionPanel.tsx';
 import { InteractiveLessonsPanel } from './InteractiveLessonsPanel.tsx';
+import { usePromotionPicker } from './PromotionPicker.tsx';
+import { hasDifferentPromotion, type PromotionPiece } from '../utils/promotion.ts';
 import { recordPuzzleRatingResult, usePuzzleRating } from '../utils/puzzleRating.ts';
 import { useBoardTheme } from '../utils/boardTheme.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
@@ -272,6 +274,21 @@ export function TrainTab({
   const [lichessMessage, setLichessMessage] = useState<string>('');
   const [lichessLoading, setLichessLoading] = useState(false);
   const [lichessError, setLichessError] = useState<string | null>(null);
+  // Guards for the opponent-reply timeout: a stale timeout from a previous
+  // puzzle (or a puzzle the user has already left) must never apply its
+  // reply to the current board, and a puzzle is graded at most once per
+  // load — a retry after failing is practice, not a second graded attempt.
+  const lichessReplyTimerRef = useRef<number | null>(null);
+  const lichessRunIdRef = useRef(0);
+  const lichessGradedIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (lichessReplyTimerRef.current !== null) {
+        window.clearTimeout(lichessReplyTimerRef.current);
+      }
+    };
+  }, []);
 
   const finalizeOwnPuzzle = useCallback(
     (
@@ -474,7 +491,14 @@ export function TrainTab({
             allowsMateIn = afterEval.mate;
           }
           punishmentPvSan = afterEval.pvSan?.length > 0 ? afterEval.pvSan : undefined;
-          if (diffCp <= PUZZLE_TOLERANCE_CP && allowsMateIn === null) {
+          // A different promotion piece is a different move, even when the
+          // evals are close: e7e8=Q vs the required e7e8=N must not be
+          // graded "good" by the centipawn tolerance window.
+          if (
+            diffCp <= PUZZLE_TOLERANCE_CP &&
+            allowsMateIn === null &&
+            !hasDifferentPromotion(playedUci, stepTarget.bestMoveUci)
+          ) {
             status = 'good';
           }
         }
@@ -589,17 +613,15 @@ export function TrainTab({
     ],
   );
 
-  const handleOwnPieceDrop = useCallback(
-    (sourceSquare: string, targetSquare: string | null): boolean => {
-      if (!currentOwnMove || !stepTarget || !targetSquare || ownFeedback || ownChecking) return false;
+  // Own-blunder board: the promotion picker asks which piece to promote to
+  // instead of silently auto-queening — under-promotion is a real answer here.
+  const executeOwnMove = useCallback(
+    (from: string, to: string, promotion: PromotionPiece): boolean => {
+      if (!currentOwnMove || !stepTarget || ownFeedback || ownChecking) return false;
       const chess = new Chess(stepTarget.fenBefore);
       let played;
       try {
-        played = chess.move({
-          from: sourceSquare,
-          to: targetSquare,
-          promotion: 'q',
-        });
+        played = chess.move({ from, to, promotion });
       } catch {
         return false;
       }
@@ -608,6 +630,27 @@ export function TrainTab({
       return true;
     },
     [checkOwnMove, currentOwnMove, ownChecking, ownFeedback, stepTarget],
+  );
+
+  const { requestPromotion: requestOwnPromotion, promotionPicker: ownPromotionPicker } =
+    usePromotionPicker(
+      useCallback(
+        (from: string, to: string, piece: PromotionPiece) => {
+          void executeOwnMove(from, to, piece);
+        },
+        [executeOwnMove],
+      ),
+    );
+
+  const handleOwnPieceDrop = useCallback(
+    (sourceSquare: string, targetSquare: string | null): boolean => {
+      if (!currentOwnMove || !stepTarget || !targetSquare || ownFeedback || ownChecking) return false;
+      // Promotion: open the picker; the move runs only on the user's choice,
+      // and cancelling the picker cancels the move.
+      if (requestOwnPromotion(stepTarget.fenBefore, sourceSquare, targetSquare)) return false;
+      return executeOwnMove(sourceSquare, targetSquare, 'q');
+    },
+    [currentOwnMove, executeOwnMove, ownChecking, ownFeedback, requestOwnPromotion, stepTarget],
   );
 
   const handleExplainOwnTry = useCallback(async () => {
@@ -673,6 +716,13 @@ export function TrainTab({
   }, [currentOwnMove, duePuzzles, resetCurrentOwnPuzzle]);
 
   const loadLichessPuzzle = useCallback(async (themeOverride?: string | null) => {
+    // A pending opponent reply from the previous puzzle must not land on the new one.
+    if (lichessReplyTimerRef.current !== null) {
+      window.clearTimeout(lichessReplyTimerRef.current);
+      lichessReplyTimerRef.current = null;
+    }
+    lichessRunIdRef.current += 1;
+    lichessGradedIdRef.current = null;
     setLichessLoading(true);
     setLichessError(null);
     setLichessMessage('');
@@ -719,33 +769,42 @@ export function TrainTab({
     }
   }, [puzzleRating.rating, selectedTheme]);
 
-  const handleLichessDrop = useCallback(
-    (sourceSquare: string, targetSquare: string | null): boolean => {
-      if (!lichessPuzzle || !targetSquare || lichessStatus !== 'playing') return false;
+  const executeLichessMove = useCallback(
+    (from: string, to: string, promotion: PromotionPiece): boolean => {
+      if (!lichessPuzzle || lichessStatus !== 'playing') return false;
       const expectedUci = lichessPuzzle.solution[lichessStep];
       if (!expectedUci) return false;
 
       const chess = new Chess(lichessFen);
       let moved;
       try {
-        moved = chess.move({
-          from: sourceSquare,
-          to: targetSquare,
-          promotion: expectedUci.length > 4 ? expectedUci[4] : 'q',
-        });
+        // The promotion piece is the user's choice from the picker, never
+        // the expected piece: playing =Q where the solution needs =N is a
+        // wrong move, not a free pass.
+        moved = chess.move({ from, to, promotion });
       } catch {
         return false;
       }
       if (!moved) return false;
 
       const playedUci = `${moved.from}${moved.to}${moved.promotion ?? ''}`;
+      const puzzleId = lichessPuzzle.id;
+      // Grade at most once per loaded puzzle: a retry after failing is
+      // practice, so a second failure (or a later solve) must not move the
+      // rating, the theme stats, or the re-test schedule a second time.
+      const gradeOnce = (correct: boolean) => {
+        if (lichessGradedIdRef.current === puzzleId) return;
+        lichessGradedIdRef.current = puzzleId;
+        onRecordLichessAttempt(selectedTheme, lichessPuzzle.angleUsed, correct);
+        recordPuzzleRatingResult(lichessPuzzle.rating || puzzleRating.rating, correct);
+      };
+
       if (playedUci !== expectedUci) {
         setLichessStatus('failed');
         setLichessMessage(
-          `Wrong move (${moved.san}). Expected ${expectedUci.slice(0, 2)}→${expectedUci.slice(2, 4)}. Try another puzzle!`,
+          `Wrong move (${moved.san}). Expected ${expectedUci.slice(0, 2)}→${expectedUci.slice(2, 4)}. Retry this puzzle or load another one.`,
         );
-        onRecordLichessAttempt(selectedTheme, lichessPuzzle.angleUsed, false);
-        recordPuzzleRatingResult(lichessPuzzle.rating || puzzleRating.rating, false);
+        gradeOnce(false);
         // Slice C re-test loop: failed puzzle re-appears at +1/+3/+7 days.
         void schedulePuzzleRetest(
           lichessPuzzle.id,
@@ -762,8 +821,7 @@ export function TrainTab({
       if (nextStep >= lichessPuzzle.solution.length) {
         setLichessStatus('solved');
         setLichessMessage('Puzzle solved!');
-        onRecordLichessAttempt(selectedTheme, lichessPuzzle.angleUsed, true);
-        recordPuzzleRatingResult(lichessPuzzle.rating || puzzleRating.rating, true);
+        gradeOnce(true);
         void recordRetestAttempt(`lichess:${lichessPuzzle.id}`, true).then(() =>
           refreshRetests(),
         );
@@ -772,21 +830,31 @@ export function TrainTab({
 
       // Auto-play opponent's reply
       const oppReplyUci = lichessPuzzle.solution[nextStep];
+      const runId = lichessRunIdRef.current;
       setLichessStep(nextStep + 1);
-      window.setTimeout(() => {
+      lichessReplyTimerRef.current = window.setTimeout(() => {
+        lichessReplyTimerRef.current = null;
+        // The user may have loaded another puzzle (or left) in the meantime:
+        // a stale reply must never land on the new board.
+        if (runId !== lichessRunIdRef.current) return;
         try {
           const replyChess = new Chess(chess.fen());
-          replyChess.move({
+          const reply = replyChess.move({
             from: oppReplyUci.slice(0, 2),
             to: oppReplyUci.slice(2, 4),
             promotion: oppReplyUci.length > 4 ? oppReplyUci[4] : undefined,
           });
+          if (!reply) throw new Error('Opponent reply is not a legal move.');
           setLichessFen(replyChess.fen());
           setLichessMessage(`Opponent replied. Find the next move!`);
         } catch {
-          setLichessStatus('solved');
-          onRecordLichessAttempt(selectedTheme, lichessPuzzle.angleUsed, true);
-          recordPuzzleRatingResult(lichessPuzzle.rating || puzzleRating.rating, true);
+          // The puzzle data is broken, not the player's move: never mark a
+          // puzzle solved (or failed) because its own reply cannot be played.
+          // Leave it failed with a way forward instead of soft-locking.
+          setLichessStatus('failed');
+          setLichessMessage(
+            'Puzzle data error — the opponent’s reply could not be played. Retry this puzzle or load another one.',
+          );
         }
       }, 300);
 
@@ -794,6 +862,43 @@ export function TrainTab({
     },
     [lichessFen, lichessPuzzle, lichessStatus, lichessStep, onRecordLichessAttempt, puzzleRating.rating, refreshRetests, selectedTheme],
   );
+
+  const { requestPromotion: requestLichessPromotion, promotionPicker: lichessPromotionPicker } =
+    usePromotionPicker(
+      useCallback(
+        (from: string, to: string, piece: PromotionPiece) => {
+          void executeLichessMove(from, to, piece);
+        },
+        [executeLichessMove],
+      ),
+    );
+
+  const handleLichessDrop = useCallback(
+    (sourceSquare: string, targetSquare: string | null): boolean => {
+      if (!lichessPuzzle || !targetSquare || lichessStatus !== 'playing') return false;
+      if (requestLichessPromotion(lichessFen, sourceSquare, targetSquare)) return false;
+      return executeLichessMove(sourceSquare, targetSquare, 'q');
+    },
+    [executeLichessMove, lichessFen, lichessPuzzle, lichessStatus, requestLichessPromotion],
+  );
+
+  // Retry a failed Lichess puzzle from its starting position. The first
+  // attempt was already graded, so the retry is practice only: it cannot
+  // flip a failed puzzle to solved in the stats or the rating.
+  const retryLichessPuzzle = useCallback(() => {
+    if (!lichessPuzzle) return;
+    if (lichessReplyTimerRef.current !== null) {
+      window.clearTimeout(lichessReplyTimerRef.current);
+      lichessReplyTimerRef.current = null;
+    }
+    setLichessFen(lichessPuzzle.startFen);
+    setLichessStep(0);
+    setLichessStatus('playing');
+    setLichessCct({ checks: false, captures: false, threats: false });
+    setLichessMessage(
+      `Retry — your turn (${lichessPuzzle.playerColor === 'white' ? 'White' : 'Black'} to move). Rating ${lichessPuzzle.rating}.`,
+    );
+  }, [lichessPuzzle]);
 
   // --- Slice C: blind-spot quiz (80–150cp inaccuracies) ---
   // Inaccuracies are never stored as flagged moves, so this loads the cached
@@ -882,19 +987,15 @@ export function TrainTab({
     }
   }, [allMoves]);
 
-  const handleBlindSpotDrop = useCallback(
-    (sourceSquare: string, targetSquare: string | null): boolean => {
-      if (!currentBlindSpot || !targetSquare || blindSpotFeedback || blindSpotChecking) {
+  const executeBlindSpotMove = useCallback(
+    (from: string, to: string, promotion: PromotionPiece): boolean => {
+      if (!currentBlindSpot || blindSpotFeedback || blindSpotChecking) {
         return false;
       }
       const chess = new Chess(currentBlindSpot.fenBefore);
       let played;
       try {
-        played = chess.move({
-          from: sourceSquare,
-          to: targetSquare,
-          promotion: 'q',
-        });
+        played = chess.move({ from, to, promotion });
       } catch {
         return false;
       }
@@ -921,7 +1022,13 @@ export function TrainTab({
             clampToDisplayCp(currentBlindSpot.evalBeforeCp) - myScoreCp,
           );
           setBlindSpotFen(chess.fen());
-          if (diffCp <= PUZZLE_TOLERANCE_CP && afterEval.mate === null) {
+          // A different promotion piece is a different move: it must not
+          // pass on the centipawn tolerance even if the evals are close.
+          if (
+            diffCp <= PUZZLE_TOLERANCE_CP &&
+            afterEval.mate === null &&
+            !hasDifferentPromotion(playedUci, currentBlindSpot.bestMoveUci)
+          ) {
             setBlindSpotFeedback({
               status: 'pass',
               message: `${played.san} is a strong alternative (within ${(diffCp / 100).toFixed(2)} of best). Stockfish's top move was ${currentBlindSpot.bestMoveSan}.`,
@@ -944,6 +1051,29 @@ export function TrainTab({
       return true;
     },
     [blindSpotChecking, blindSpotFeedback, currentBlindSpot, getEngine],
+  );
+
+  const { requestPromotion: requestBlindSpotPromotion, promotionPicker: blindSpotPromotionPicker } =
+    usePromotionPicker(
+      useCallback(
+        (from: string, to: string, piece: PromotionPiece) => {
+          void executeBlindSpotMove(from, to, piece);
+        },
+        [executeBlindSpotMove],
+      ),
+    );
+
+  const handleBlindSpotDrop = useCallback(
+    (sourceSquare: string, targetSquare: string | null): boolean => {
+      if (!currentBlindSpot || !targetSquare || blindSpotFeedback || blindSpotChecking) {
+        return false;
+      }
+      if (requestBlindSpotPromotion(currentBlindSpot.fenBefore, sourceSquare, targetSquare)) {
+        return false;
+      }
+      return executeBlindSpotMove(sourceSquare, targetSquare, 'q');
+    },
+    [blindSpotChecking, blindSpotFeedback, currentBlindSpot, executeBlindSpotMove, requestBlindSpotPromotion],
   );
 
   const handleNextBlindSpot = useCallback(() => {
@@ -1025,6 +1155,9 @@ export function TrainTab({
 
   return (
     <div className="space-y-6">
+      {ownPromotionPicker}
+      {lichessPromotionPicker}
+      {blindSpotPromotionPicker}
       {/* Slice C: re-tests due — failed blunders/puzzles return at +1/+3/+7 days until passed twice. */}
       {retests.length > 0 && (
         <div className="bg-[#FFFBEB] border border-[#FDE68A] rounded-xl p-4 space-y-2.5">
@@ -1791,6 +1924,15 @@ export function TrainTab({
                   <div className="mt-1 text-[11px] opacity-80">
                     Lichess angle: {lichessPuzzle.angleUsed}
                   </div>
+                )}
+                {lichessStatus === 'failed' && lichessPuzzle && (
+                  <button
+                    type="button"
+                    onClick={retryLichessPuzzle}
+                    className="mt-2.5 h-8 px-3 text-xs font-semibold bg-white border border-[#D1D5DB] text-[#14171A] rounded-lg hover:bg-[#F9FAFB] cursor-pointer"
+                  >
+                    Retry this puzzle
+                  </button>
                 )}
               </div>
             )}
