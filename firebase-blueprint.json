@@ -1,0 +1,213 @@
+{
+  "entities": {
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "User preferences, Chess.com username, auto-sync settings, and full-history archive cursor.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "maxLength": 64 },
+        "analysisScope": { "type": "string", "enum": ["last_3_months", "last_1_month", "last_20", "last_50", "last_100"] },
+        "autoSyncEnabled": { "type": "boolean" },
+        "autoSyncAnalyze": { "type": "boolean" },
+        "boardTheme": { "type": "string", "maxLength": 32 },
+        "soundEnabled": { "type": "boolean" },
+        "archiveCursor": { "type": "string", "maxLength": 32 },
+        "archiveCompleted": { "type": "boolean" },
+        "lastAutoSyncAt": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "username", "analysisScope", "autoSyncEnabled", "autoSyncAnalyze", "createdAt", "updatedAt"]
+    },
+    "ArchivedGame": {
+      "title": "ArchivedGame",
+      "description": "Permanent archive of a Chess.com game including raw PGN and metadata.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "maxLength": 64 },
+        "url": { "type": "string", "maxLength": 300 },
+        "date": { "type": "string", "maxLength": 32 },
+        "endTime": { "type": "number" },
+        "timeClass": { "type": "string", "maxLength": 32 },
+        "playerColor": { "type": "string", "enum": ["white", "black"] },
+        "playerRating": { "type": "number" },
+        "opponent": { "type": "string", "maxLength": 64 },
+        "opponentRating": { "type": "number" },
+        "result": { "type": "string", "enum": ["win", "loss", "draw"] },
+        "opening": { "type": "string", "maxLength": 200 },
+        "ecoCode": { "type": "string", "maxLength": 16 },
+        "pgn": { "type": "string", "maxLength": 40000 },
+        "initialClockSec": { "type": "number" },
+        "incrementSec": { "type": "number" },
+        "storedAt": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "gameId", "username", "url", "date", "endTime", "timeClass", "playerColor", "playerRating", "opponent", "opponentRating", "result", "opening", "ecoCode", "pgn", "storedAt", "createdAt", "updatedAt"]
+    },
+    "GameAnalysis": {
+      "title": "GameAnalysis",
+      "description": "Stockfish analysis summary and flagged moves for a single archived game.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "maxLength": 64 },
+        "url": { "type": "string", "maxLength": 300 },
+        "date": { "type": "string", "maxLength": 32 },
+        "endTime": { "type": "number" },
+        "timeClass": { "type": "string", "maxLength": 32 },
+        "playerColor": { "type": "string", "enum": ["white", "black"] },
+        "playerRating": { "type": "number" },
+        "opponent": { "type": "string", "maxLength": 64 },
+        "opponentRating": { "type": "number" },
+        "result": { "type": "string", "enum": ["win", "loss", "draw"] },
+        "opening": { "type": "string", "maxLength": 200 },
+        "ecoCode": { "type": "string", "maxLength": 16 },
+        "depth": { "type": "number" },
+        "totalPlayerMoves": { "type": "number" },
+        "analyzedMoves": { "type": "number" },
+        "skippedMoves": { "type": "number" },
+        "timePressureMoves": { "type": "number" },
+        "impulseMoves": { "type": "number" },
+        "scrambleMoves": { "type": "number" },
+        "peakEvalCp": { "type": "number" },
+        "hadWinningAdvantage": { "type": "boolean" },
+        "evalAfterMove10Cp": { "type": "number" },
+        "openingDrops": { "type": "array" },
+        "openingMoves": { "type": "array" },
+        "flaggedMoves": { "type": "array" },
+        "analyzedAt": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "gameId", "username", "url", "date", "endTime", "timeClass", "playerColor", "playerRating", "opponent", "opponentRating", "result", "opening", "depth", "totalPlayerMoves", "analyzedMoves", "skippedMoves", "flaggedMoves", "analyzedAt", "createdAt", "updatedAt"]
+    },
+    "MoveNote": {
+      "title": "MoveNote",
+      "description": "Combined thought note, tactical tag, and AI explanation for a specific game ply.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "key": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ply": { "type": "number" },
+        "note": { "type": "string", "maxLength": 4000 },
+        "skipped": { "type": "boolean" },
+        "theme": { "type": "string", "maxLength": 40 },
+        "source": { "type": "string", "enum": ["explain", "batch"] },
+        "explanation": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "key", "gameId", "ply", "createdAt", "updatedAt"]
+    },
+    "PuzzleProgressDoc": {
+      "title": "PuzzleProgressDoc",
+      "description": "Spaced-repetition review progress for an own-blunder puzzle.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "key": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ply": { "type": "number" },
+        "box": { "type": "number" },
+        "nextReviewAt": { "type": "number" },
+        "attempts": { "type": "number" },
+        "correctCount": { "type": "number" },
+        "wrongCount": { "type": "number" },
+        "lastAttemptAt": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "key", "gameId", "ply", "box", "nextReviewAt", "attempts", "correctCount", "wrongCount", "lastAttemptAt", "createdAt", "updatedAt"]
+    },
+    "ProgressSnapshotDoc": {
+      "title": "ProgressSnapshotDoc",
+      "description": "Periodic snapshot of blunder/mistake rates and Chess.com ratings.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "maxLength": 32 },
+        "timestamp": { "type": "number" },
+        "gamesCount": { "type": "number" },
+        "mistakesPerGame": { "type": "number" },
+        "blundersPerGame": { "type": "number" },
+        "themeCounts": { "type": "object" },
+        "ratings": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "id", "date", "timestamp", "gamesCount", "mistakesPerGame", "blundersPerGame", "themeCounts", "ratings", "createdAt", "updatedAt"]
+    },
+    "WeeklyPlanDoc": {
+      "title": "WeeklyPlanDoc",
+      "description": "Generated weekly training plan and review.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "weekStart": { "type": "string", "maxLength": 32 },
+        "createdAtMs": { "type": "number" },
+        "focus_themes": { "type": "array" },
+        "weekly_goal": { "type": "string", "maxLength": 1000 },
+        "days": { "type": "array" },
+        "weeklyReview": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "id", "weekStart", "createdAtMs", "focus_themes", "weekly_goal", "days", "createdAt", "updatedAt"]
+    },
+    "TrainingProgressDoc": {
+      "title": "TrainingProgressDoc",
+      "description": "Compact training progress maps (puzzle_elo, lessons, bot_records, lichess_stats).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["puzzle_elo", "lessons", "bot_records", "lichess_stats"] },
+        "data": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "kind", "data", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/{profileDocId}": {
+      "schema": { "$ref": "UserSettings" },
+      "description": "Private user settings and auto-sync cursor (settings document)."
+    },
+    "/users/{userId}/games/{gameId}": {
+      "schema": { "$ref": "ArchivedGame" },
+      "description": "Permanent archive of every Chess.com game the user has played."
+    },
+    "/users/{userId}/analyses/{gameId}": {
+      "schema": { "$ref": "GameAnalysis" },
+      "description": "Stockfish analysis results per archived game."
+    },
+    "/users/{userId}/notes/{noteKey}": {
+      "schema": { "$ref": "MoveNote" },
+      "description": "Move thought notes, tactical tags, and AI explanations keyed by gameId_ply."
+    },
+    "/users/{userId}/puzzles/{puzzleKey}": {
+      "schema": { "$ref": "PuzzleProgressDoc" },
+      "description": "Spaced-repetition puzzle progress per blunder."
+    },
+    "/users/{userId}/snapshots/{snapshotId}": {
+      "schema": { "$ref": "ProgressSnapshotDoc" },
+      "description": "Daily progress and rating snapshots."
+    },
+    "/users/{userId}/plans/{planId}": {
+      "schema": { "$ref": "WeeklyPlanDoc" },
+      "description": "Weekly coaching plans and task completion."
+    },
+    "/users/{userId}/progress/{progressId}": {
+      "schema": { "$ref": "TrainingProgressDoc" },
+      "description": "Compact training progress state (puzzle Elo, completed lessons, bot records, Lichess theme stats)."
+    }
+  }
+}

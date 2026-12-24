@@ -1,0 +1,158 @@
+import { useMemo } from 'react';
+import { BookOpen, Compass, Swords, Target } from 'lucide-react';
+import {
+  adviseRepertoire,
+  type AdvisorContext,
+  type ColourOpeningInput,
+  type ColourRepertoireAdvice,
+  type RecommendedLine,
+} from '../services/repertoireAdvisor.ts';
+
+interface RepertoireAdvisorPanelProps {
+  /** Aggregated White stats (already computed upstream — see docs/repertoire-advisor.md). */
+  white: ColourOpeningInput;
+  /** Aggregated Black stats (already computed upstream). */
+  black: ColourOpeningInput;
+  /** Optional context (e.g. dominant time control from profileService). */
+  context?: AdvisorContext;
+}
+
+function formatPct(value: number | null): string {
+  return value === null ? '—' : `${value}%`;
+}
+
+function formatEval(value: number | null): string {
+  if (value === null) return '—';
+  return value > 0 ? `+${value.toFixed(2)}` : value.toFixed(2);
+}
+
+function RecommendedLineCard({ line }: { line: RecommendedLine }) {
+  return (
+    <article className="rounded-lg border border-[#E5E5E0] bg-[#FAF9F7] p-4 space-y-2.5">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h4 className="text-sm font-semibold text-[#14171A]">
+            {line.verdict === 'keep' ? 'Keep: ' : 'Learn: '}
+            {line.name}
+          </h4>
+          <p className="mt-0.5 font-mono text-xs text-[#4B5563]">{line.firstMoves}</p>
+        </div>
+        <span className="text-[11px] font-medium text-[#5C6470] bg-white border border-[#E5E5E0] rounded-full px-2 py-0.5 capitalize">
+          {line.character} · {line.theoryLoad} theory
+        </span>
+      </div>
+
+      <p className="text-xs text-[#1F2937] leading-relaxed">{line.why}</p>
+
+      {line.replaces && (
+        <p className="text-xs leading-relaxed text-[#7F1D1D] bg-[#FEF2F2] border border-[#FECACA] rounded-lg px-3 py-2">
+          {line.replaces.sentence}
+        </p>
+      )}
+
+      <p className="font-mono text-[11px] text-[#4B5563] leading-relaxed">
+        Main line: {line.mainLine}
+      </p>
+
+      <dl className="grid grid-cols-3 gap-2 text-center text-xs">
+        <div className="rounded-md bg-white border border-[#EFEFEA] px-2 py-1.5">
+          <dt className="text-[11px] text-[#6B7280]">Score %</dt>
+          <dd className="font-mono font-semibold text-[#14171A] tabular-nums">
+            {formatPct(line.evidence.scorePct)}
+          </dd>
+        </div>
+        <div className="rounded-md bg-white border border-[#EFEFEA] px-2 py-1.5">
+          <dt className="text-[11px] text-[#6B7280]">Blunder rate</dt>
+          <dd className="font-mono font-semibold text-[#14171A] tabular-nums">
+            {formatPct(line.evidence.blunderRatePct)}
+          </dd>
+        </div>
+        <div className="rounded-md bg-white border border-[#EFEFEA] px-2 py-1.5">
+          <dt className="text-[11px] text-[#6B7280]">Eval @10</dt>
+          <dd className="font-mono font-semibold text-[#14171A] tabular-nums">
+            {formatEval(line.evidence.avgEvalAfter10Pawns)}
+          </dd>
+        </div>
+      </dl>
+      <p className="text-[11px] text-[#6B7280]">
+        {line.evidence.games > 0
+          ? `Evidence: ${line.evidence.games} ${line.evidence.games === 1 ? 'game' : 'games'} in the ${line.verdict === 'keep' ? 'line to keep' : 'line being replaced'}. Score % = (wins + ½ draws) / games.`
+          : 'No games in this line yet — this is a generic solid starting point, not a verdict on your play.'}
+      </p>
+
+      <div className="space-y-1.5 pt-1 text-xs">
+        <p className="flex items-start gap-1.5 text-[#1F2937]">
+          <Swords size={13} className="mt-0.5 shrink-0 text-[#5C6470]" />
+          <span>
+            <span className="font-semibold">Drill: </span>
+            {line.drill}
+          </span>
+        </p>
+        <p className="flex items-start gap-1.5 text-[#1F2937]">
+          <Target size={13} className="mt-0.5 shrink-0 text-[#5C6470]" />
+          <span>
+            <span className="font-semibold">Next step: </span>
+            {line.nextStep}
+          </span>
+        </p>
+      </div>
+    </article>
+  );
+}
+
+function ColourSection({ advice }: { advice: ColourRepertoireAdvice }) {
+  const label = advice.colour === 'white' ? 'White' : 'Black';
+  return (
+    <section aria-label={`${label} repertoire advice`} className="space-y-3">
+      <div className="flex items-center gap-2">
+        <Compass size={15} className="text-[#5C6470]" />
+        <h3 className="text-sm font-semibold text-[#14171A]">As {label}</h3>
+        {advice.status === 'not-enough-data' && (
+          <span className="text-[11px] font-medium text-[#B45309] bg-[#FFFBEB] border border-[#FDE68A] rounded-full px-2 py-0.5">
+            Not enough data
+          </span>
+        )}
+      </div>
+      <p className="text-xs text-[#374151] leading-relaxed">{advice.headline}</p>
+      {advice.recommendations.map((line) => (
+        <RecommendedLineCard key={line.id} line={line} />
+      ))}
+      {advice.note && <p className="text-[11px] text-[#6B7280]">{advice.note}</p>}
+    </section>
+  );
+}
+
+/**
+ * Decision-focused repertoire advice: what to play, not a table of what
+ * was played. History appears only as evidence (score %, blunder rate,
+ * eval after move 10) under each recommendation.
+ *
+ * Wired into OpeningsTab's stats view — see docs/repertoire-advisor.md.
+ */
+export function RepertoireAdvisorPanel({ white, black, context }: RepertoireAdvisorPanelProps) {
+  const advice = useMemo(
+    () => adviseRepertoire(white, black, context),
+    [white, black, context],
+  );
+
+  return (
+    <section className="bg-white border border-[#E5E5E0] rounded-xl p-4 sm:p-5 space-y-5">
+      <div className="flex items-start gap-2">
+        <BookOpen size={16} className="mt-0.5 shrink-0 text-[#5C6470]" />
+        <div>
+          <h2 className="text-base font-semibold text-[#14171A]">What should you play?</h2>
+          <p className="mt-0.5 text-xs text-[#6B7280] leading-relaxed">
+            A coach&apos;s verdict from your opening results — one or two lines per colour to
+            learn or keep, what to drop, and one drill per line. Score % counts draws as
+            half a win; blunder rate is the share of games in the line with an opening
+            blunder.
+          </p>
+        </div>
+      </div>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <ColourSection advice={advice.white} />
+        <ColourSection advice={advice.black} />
+      </div>
+    </section>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Chess Coach",
+  "description": "Analyze your recent Chess.com games locally with Stockfish to find blunders and mistakes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

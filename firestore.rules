@@ -1,0 +1,479 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalNumber(data, field) {
+      return !(field in data) || (data[field] is number);
+    }
+
+    function isValidOptionalBool(data, field) {
+      return !(field in data) || (data[field] is bool);
+    }
+
+    function isValidOptionalMap(data, field) {
+      return !(field in data) || (data[field] is map);
+    }
+
+    function isValidOptionalBoundedList(data, field, maxLen) {
+      return !(field in data) || (
+        data[field] is list &&
+        data[field].size() <= maxLen &&
+        (data[field].size() == 0 || data[field][0] is map)
+      );
+    }
+
+    function isValidTimestampsOnCreate(data) {
+      return data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidTimestampsOnUpdate(data) {
+      return data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.createdAt == existing().createdAt &&
+        data.updatedAt == request.time;
+    }
+
+    function hasImmutableOwner() {
+      return incoming().ownerId == existing().ownerId;
+    }
+
+    // Entity validation blueprints
+    function isValidUserSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'username', 'analysisScope', 'autoSyncEnabled',
+          'autoSyncAnalyze', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'username', 'analysisScope', 'autoSyncEnabled',
+          'autoSyncAnalyze', 'boardTheme', 'soundEnabled', 'archiveCursor',
+          'archiveCompleted', 'lastAutoSyncAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        data.username is string && data.username.size() <= 64 &&
+        data.analysisScope in ['last_3_months', 'last_1_month', 'last_20', 'last_50', 'last_100'] &&
+        data.autoSyncEnabled is bool &&
+        data.autoSyncAnalyze is bool &&
+        isValidOptionalString(data, 'boardTheme', 32) &&
+        isValidOptionalBool(data, 'soundEnabled') &&
+        isValidOptionalString(data, 'archiveCursor', 32) &&
+        isValidOptionalBool(data, 'archiveCompleted') &&
+        isValidOptionalNumber(data, 'lastAutoSyncAt');
+    }
+
+    function isValidArchivedGame(data, userId, gameId) {
+      return data.keys().hasAll([
+          'ownerId', 'gameId', 'username', 'url', 'date', 'endTime',
+          'timeClass', 'playerColor', 'playerRating', 'opponent',
+          'opponentRating', 'result', 'opening', 'ecoCode', 'pgn',
+          'storedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'gameId', 'username', 'url', 'date', 'endTime',
+          'timeClass', 'playerColor', 'playerRating', 'opponent',
+          'opponentRating', 'result', 'opening', 'ecoCode', 'pgn',
+          'initialClockSec', 'incrementSec', 'storedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        data.gameId == gameId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.gameId) &&
+        data.username is string && data.username.size() <= 64 &&
+        data.url is string && data.url.size() <= 300 &&
+        data.date is string && data.date.size() <= 32 &&
+        data.endTime is number &&
+        data.timeClass is string && data.timeClass.size() <= 32 &&
+        data.playerColor in ['white', 'black'] &&
+        data.playerRating is number &&
+        data.opponent is string && data.opponent.size() <= 64 &&
+        data.opponentRating is number &&
+        data.result in ['win', 'loss', 'draw'] &&
+        data.opening is string && data.opening.size() <= 200 &&
+        data.ecoCode is string && data.ecoCode.size() <= 16 &&
+        data.pgn is string && data.pgn.size() <= 40000 &&
+        isValidOptionalNumber(data, 'initialClockSec') &&
+        isValidOptionalNumber(data, 'incrementSec') &&
+        data.storedAt is number;
+    }
+
+    function isValidGameAnalysis(data, userId, gameId) {
+      return data.keys().hasAll([
+          'ownerId', 'gameId', 'username', 'url', 'date', 'endTime',
+          'timeClass', 'playerColor', 'playerRating', 'opponent',
+          'opponentRating', 'result', 'opening', 'depth', 'totalPlayerMoves',
+          'analyzedMoves', 'skippedMoves', 'flaggedMoves', 'analyzedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'gameId', 'username', 'url', 'date', 'endTime',
+          'timeClass', 'playerColor', 'playerRating', 'opponent',
+          'opponentRating', 'result', 'opening', 'ecoCode', 'depth',
+          'totalPlayerMoves', 'analyzedMoves', 'skippedMoves',
+          'timePressureMoves', 'impulseMoves', 'scrambleMoves',
+          'peakEvalCp', 'hadWinningAdvantage', 'evalAfterMove10Cp',
+          'openingDrops', 'openingMoves', 'flaggedMoves', 'analyzedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        data.gameId == gameId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.gameId) &&
+        data.username is string && data.username.size() <= 64 &&
+        data.url is string && data.url.size() <= 300 &&
+        data.date is string && data.date.size() <= 32 &&
+        data.endTime is number &&
+        data.timeClass is string && data.timeClass.size() <= 32 &&
+        data.playerColor in ['white', 'black'] &&
+        data.playerRating is number &&
+        data.opponent is string && data.opponent.size() <= 64 &&
+        data.opponentRating is number &&
+        data.result in ['win', 'loss', 'draw'] &&
+        data.opening is string && data.opening.size() <= 200 &&
+        isValidOptionalString(data, 'ecoCode', 16) &&
+        data.depth is number &&
+        data.totalPlayerMoves is number &&
+        data.analyzedMoves is number &&
+        data.skippedMoves is number &&
+        isValidOptionalNumber(data, 'timePressureMoves') &&
+        isValidOptionalNumber(data, 'impulseMoves') &&
+        isValidOptionalNumber(data, 'scrambleMoves') &&
+        isValidOptionalNumber(data, 'peakEvalCp') &&
+        isValidOptionalBool(data, 'hadWinningAdvantage') &&
+        isValidOptionalNumber(data, 'evalAfterMove10Cp') &&
+        isValidOptionalBoundedList(data, 'openingDrops', 40) &&
+        isValidOptionalBoundedList(data, 'openingMoves', 40) &&
+        data.flaggedMoves is list &&
+        data.flaggedMoves.size() <= 150 &&
+        (data.flaggedMoves.size() == 0 || data.flaggedMoves[0] is map) &&
+        data.analyzedAt is number;
+    }
+
+    function isValidMoveNote(data, userId, noteKey) {
+      return data.keys().hasAll([
+          'ownerId', 'key', 'gameId', 'ply', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'key', 'gameId', 'ply', 'note', 'skipped',
+          'theme', 'source', 'explanation', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        data.key == noteKey &&
+        isValidId(data.ownerId) &&
+        isValidId(data.key) &&
+        isValidId(data.gameId) &&
+        data.ply is number &&
+        isValidOptionalString(data, 'note', 4000) &&
+        isValidOptionalBool(data, 'skipped') &&
+        isValidOptionalString(data, 'theme', 40) &&
+        (!('source' in data) || data.source in ['explain', 'batch']) &&
+        isValidOptionalMap(data, 'explanation');
+    }
+
+    function isValidPuzzleProgress(data, userId, puzzleKey) {
+      return data.keys().hasAll([
+          'ownerId', 'key', 'gameId', 'ply', 'box', 'nextReviewAt',
+          'attempts', 'correctCount', 'wrongCount', 'lastAttemptAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'key', 'gameId', 'ply', 'box', 'nextReviewAt',
+          'attempts', 'correctCount', 'wrongCount', 'lastAttemptAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        data.key == puzzleKey &&
+        isValidId(data.ownerId) &&
+        isValidId(data.key) &&
+        isValidId(data.gameId) &&
+        data.ply is number &&
+        data.box is number &&
+        data.nextReviewAt is number &&
+        data.attempts is number &&
+        data.correctCount is number &&
+        data.wrongCount is number &&
+        data.lastAttemptAt is number;
+    }
+
+    function isValidProgressSnapshot(data, userId, snapshotId) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'date', 'timestamp', 'gamesCount',
+          'mistakesPerGame', 'blundersPerGame', 'themeCounts', 'ratings',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'id', 'date', 'timestamp', 'gamesCount',
+          'mistakesPerGame', 'blundersPerGame', 'themeCounts', 'ratings',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        data.id == snapshotId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.id) &&
+        data.date is string && data.date.size() <= 32 &&
+        data.timestamp is number &&
+        data.gamesCount is number &&
+        data.mistakesPerGame is number &&
+        data.blundersPerGame is number &&
+        data.themeCounts is map &&
+        data.ratings is map;
+    }
+
+    function isValidWeeklyPlan(data, userId, planId) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'weekStart', 'createdAtMs', 'focus_themes',
+          'weekly_goal', 'days', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'id', 'weekStart', 'createdAtMs', 'focus_themes',
+          'weekly_goal', 'days', 'weeklyReview', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        data.id == planId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.id) &&
+        data.weekStart is string && data.weekStart.size() <= 32 &&
+        data.createdAtMs is number &&
+        data.focus_themes is list &&
+        data.focus_themes.size() <= 20 &&
+        (data.focus_themes.size() == 0 || data.focus_themes[0] is string) &&
+        data.weekly_goal is string && data.weekly_goal.size() <= 1000 &&
+        data.days is list &&
+        data.days.size() <= 14 &&
+        (data.days.size() == 0 || data.days[0] is map) &&
+        isValidOptionalMap(data, 'weeklyReview');
+    }
+
+    function isValidTrainingProgress(data, userId, progressId) {
+      return data.keys().hasAll(['ownerId', 'kind', 'data', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'kind', 'data', 'createdAt', 'updatedAt']) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        data.kind == progressId &&
+        data.kind in ['puzzle_elo', 'lessons', 'bot_records', 'lichess_stats'] &&
+        data.data is map;
+    }
+
+    match /users/{userId} {
+      // Everything lives in scoped subcollections.
+      allow read, write: if false;
+
+      match /profile/{profileDocId} {
+        allow get: if isValidId(userId) && isValidId(profileDocId) && isOwner(userId) && profileDocId == 'settings';
+        allow list: if false;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          profileDocId == 'settings' &&
+          isValidUserSettings(incoming(), userId) &&
+          isValidTimestampsOnCreate(incoming());
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          profileDocId == 'settings' &&
+          isValidUserSettings(incoming(), userId) &&
+          hasImmutableOwner() &&
+          isValidTimestampsOnUpdate(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'username', 'analysisScope', 'autoSyncEnabled', 'autoSyncAnalyze',
+            'boardTheme', 'soundEnabled', 'archiveCursor', 'archiveCompleted',
+            'lastAutoSyncAt', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && profileDocId == 'settings';
+      }
+
+      match /games/{gameId} {
+        allow get: if isValidId(userId) && isValidId(gameId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(gameId) &&
+          isValidArchivedGame(incoming(), userId, gameId) &&
+          isValidTimestampsOnCreate(incoming());
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(gameId) &&
+          isValidArchivedGame(incoming(), userId, gameId) &&
+          hasImmutableOwner() &&
+          incoming().gameId == existing().gameId &&
+          isValidTimestampsOnUpdate(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'opening', 'ecoCode', 'pgn', 'initialClockSec', 'incrementSec',
+            'storedAt', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(gameId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /analyses/{gameId} {
+        allow get: if isValidId(userId) && isValidId(gameId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(gameId) &&
+          isValidGameAnalysis(incoming(), userId, gameId) &&
+          isValidTimestampsOnCreate(incoming());
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(gameId) &&
+          isValidGameAnalysis(incoming(), userId, gameId) &&
+          hasImmutableOwner() &&
+          incoming().gameId == existing().gameId &&
+          isValidTimestampsOnUpdate(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'opening', 'ecoCode', 'depth', 'totalPlayerMoves', 'analyzedMoves',
+            'skippedMoves', 'timePressureMoves', 'impulseMoves', 'scrambleMoves',
+            'peakEvalCp', 'hadWinningAdvantage', 'evalAfterMove10Cp',
+            'openingDrops', 'openingMoves', 'flaggedMoves', 'analyzedAt', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(gameId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /notes/{noteKey} {
+        allow get: if isValidId(userId) && isValidId(noteKey) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(noteKey) &&
+          isValidMoveNote(incoming(), userId, noteKey) &&
+          isValidTimestampsOnCreate(incoming());
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(noteKey) &&
+          isValidMoveNote(incoming(), userId, noteKey) &&
+          hasImmutableOwner() &&
+          incoming().key == existing().key &&
+          incoming().gameId == existing().gameId &&
+          incoming().ply == existing().ply &&
+          isValidTimestampsOnUpdate(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'note', 'skipped', 'theme', 'source', 'explanation', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(noteKey) && existing().ownerId == request.auth.uid;
+      }
+
+      match /puzzles/{puzzleKey} {
+        allow get: if isValidId(userId) && isValidId(puzzleKey) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(puzzleKey) &&
+          isValidPuzzleProgress(incoming(), userId, puzzleKey) &&
+          isValidTimestampsOnCreate(incoming());
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(puzzleKey) &&
+          isValidPuzzleProgress(incoming(), userId, puzzleKey) &&
+          hasImmutableOwner() &&
+          incoming().key == existing().key &&
+          incoming().gameId == existing().gameId &&
+          incoming().ply == existing().ply &&
+          isValidTimestampsOnUpdate(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'box', 'nextReviewAt', 'attempts', 'correctCount', 'wrongCount',
+            'lastAttemptAt', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(puzzleKey) && existing().ownerId == request.auth.uid;
+      }
+
+      match /snapshots/{snapshotId} {
+        allow get: if isValidId(userId) && isValidId(snapshotId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(snapshotId) &&
+          isValidProgressSnapshot(incoming(), userId, snapshotId) &&
+          isValidTimestampsOnCreate(incoming());
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(snapshotId) &&
+          isValidProgressSnapshot(incoming(), userId, snapshotId) &&
+          hasImmutableOwner() &&
+          incoming().id == existing().id &&
+          isValidTimestampsOnUpdate(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'gamesCount', 'mistakesPerGame', 'blundersPerGame',
+            'themeCounts', 'ratings', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(snapshotId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /plans/{planId} {
+        allow get: if isValidId(userId) && isValidId(planId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(planId) &&
+          isValidWeeklyPlan(incoming(), userId, planId) &&
+          isValidTimestampsOnCreate(incoming());
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(planId) &&
+          isValidWeeklyPlan(incoming(), userId, planId) &&
+          hasImmutableOwner() &&
+          incoming().id == existing().id &&
+          isValidTimestampsOnUpdate(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'focus_themes', 'weekly_goal', 'days', 'weeklyReview', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(planId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /progress/{progressId} {
+        allow get: if isValidId(userId) && isValidId(progressId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(progressId) &&
+          isValidTrainingProgress(incoming(), userId, progressId) &&
+          isValidTimestampsOnCreate(incoming());
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(progressId) &&
+          isValidTrainingProgress(incoming(), userId, progressId) &&
+          hasImmutableOwner() &&
+          incoming().kind == existing().kind &&
+          isValidTimestampsOnUpdate(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['data', 'updatedAt']);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(progressId) && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

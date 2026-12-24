@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Chess Coach">
+  <rect width="512" height="512" rx="108" fill="#14171A"/>
+  <rect x="64" y="64" width="384" height="384" rx="56" fill="none" stroke="#E5E5E0" stroke-width="14" stroke-opacity="0.22"/>
+  <path d="M182 372h148c10 0 18 8 18 18v18H164v-18c0-10 8-18 18-18zm16-24h116l-10-44c-10-44 26-84 26-126 0-54-42-92-104-92-14 0-28 3-39 8l-28-22-10 42c-16 14-29 36-35 60l44 16 18-24c8-2 16-3 24-3 18 0 28 10 28 24 0 22-24 44-52 68-16 14-28 34-28 58l14 35z" fill="#F6F6F4"/>
+  <circle cx="242" cy="146" r="10" fill="#14171A"/>
+</svg>
