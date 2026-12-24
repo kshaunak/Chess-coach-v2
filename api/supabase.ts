@@ -43,6 +43,22 @@
  * - aggregates:     → `{ aggregates: row | null, serverNow }`.
  * - player-profile: → `{ playerProfile: doc | null, serverNow }` (the
  *                   profile JSONB document, not the DB row wrapper).
+ * - counts:         → `{ games, analyses, serverNow }` — exact PostgREST
+ *                   counts of this user's rows in `games` / `analyses`
+ *                   (no rows fetched). Used by Settings so the
+ *                   "archived · analyzed in cloud" figures reflect
+ *                   Supabase reality, not the size of the phone's
+ *                   known-ids cache.
+ * - recompute-profile: → `{ aggregates, playerProfile, serverNow }` —
+ *                   recomputes the stored aggregates + compact player
+ *                   profile from all of this user's games + analyses
+ *                   (api/aggregates.ts) and returns the fresh result.
+ *                   Manual refresh for the Coach tab: the stored profile
+ *                   is treated as fresh for 7 days (api/playerProfile.ts),
+ *                   so without this the coach keeps using a profile
+ *                   computed before the library finished analysing.
+ *                   Fails soft on the client — a timeout or error keeps
+ *                   the old profile in place.
  *
  * Row mapping: the DB schema (supabase/migrations/001_game_store.sql)
  * stores games in columns (`played_at`, `user_rating`, `user_color`,
@@ -60,7 +76,8 @@
  * api/supabaseAdmin.ts) is the only path to PostgREST.
  */
 import { requireAuth, type AuthRequestLike, type AuthResponseLike } from './auth.ts';
-import { sbGet, sbUpsert } from './supabaseAdmin.ts';
+import { sbCount, sbGet, sbUpsert } from './supabaseAdmin.ts';
+import { recomputeAggregates } from './aggregates.ts';
 
 interface HttpRequestLike extends AuthRequestLike {
   method?: string;
@@ -752,6 +769,34 @@ export default async function handler(
       const doc =
         rows.length > 0 && isRecord(rows[0].profile) ? rows[0].profile : null;
       res.status(200).json({ playerProfile: doc, serverNow });
+      return;
+    }
+
+    if (action === 'counts') {
+      // Exact counts only — no rows are fetched, so this is cheap even
+      // for the full 8,318-game library. Both counts are scoped to this
+      // user; a failure throws and is reported as a 500, and the client
+      // falls back to the known-ids numbers it already has.
+      const scope = `user_id=eq.${encodeURIComponent(uid)}`;
+      const [games, analyses] = await Promise.all([
+        sbCount('games', scope),
+        sbCount('analyses', scope),
+      ]);
+      res.status(200).json({ games, analyses, serverNow });
+      return;
+    }
+
+    if (action === 'recompute-profile') {
+      // Manual coach-profile refresh. Same recompute the nightly cron
+      // runs (api/cron-chesscom.ts): pages all of this user's games +
+      // analyses (up to 20,000 rows each), rebuilds the aggregates and
+      // the compact player profile, and stores both rows. The coach
+      // reads the stored profile on its next call, so no client state
+      // needs updating beyond the "last refreshed" note. This is the
+      // slow action on this endpoint — see vercel.json maxDuration —
+      // and the client gives it a longer timeout and fails soft.
+      const { aggregates, profile } = await recomputeAggregates(uid);
+      res.status(200).json({ aggregates, playerProfile: profile, serverNow });
       return;
     }
 

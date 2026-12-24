@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Chess } from 'chess.js';
-import { AlertCircle, Loader2, Send, Trash2 } from 'lucide-react';
+import { AlertCircle, Loader2, RefreshCw, Send, Trash2 } from 'lucide-react';
 import { POSITION_QUESTION_DEPTH, POSITION_QUESTION_MULTIPV } from '../config.ts';
 import type { ChatMessage, GameAnalysisResult, MultiPvLine, ThoughtNoteRecord } from '../types/chess.ts';
 import type { PlayerCoachContext } from '../services/coachExplanation.ts';
@@ -19,6 +19,13 @@ interface CoachTabProps {
       position-question calls so the coach answers for this player's actual
       rating / time class instead of the generic fallback. */
   playerContext?: PlayerCoachContext;
+  /** Manual coach-profile refresh (App owns the call + state). */
+  profileRefreshing?: boolean;
+  profileRefreshError?: string | null;
+  profileLastRefreshedAt?: number | null;
+  profileLastRating?: number | null;
+  profileLastAim?: number | null;
+  onRefreshCoachProfile?: () => void;
   onSendChat: (text: string, playerContext?: PlayerCoachContext) => void;
   onAskPosition: (fen: string, question: string, playerContext?: PlayerCoachContext) => void;
   onCancel: () => void;
@@ -59,6 +66,12 @@ export function CoachTab({
   games,
   thoughtNotes,
   playerContext,
+  profileRefreshing = false,
+  profileRefreshError = null,
+  profileLastRefreshedAt = null,
+  profileLastRating = null,
+  profileLastAim = null,
+  onRefreshCoachProfile,
   onSendChat,
   onAskPosition,
   onCancel,
@@ -109,6 +122,42 @@ export function CoachTab({
 
       {/* Tranche 2: time & tilt coaching, grounded in analysed games. */}
       <TiltCoachPanel games={games} />
+
+      {/* Coach-profile refresh: the stored profile the coach answers from
+          is treated as fresh for 7 days, so after a big batch of new
+          analyses it can lag (e.g. an old blitz rating) until the nightly
+          recompute. This rebuilds it on demand from all cloud games. A
+          failure keeps the old profile — only the error below shows. */}
+      {onRefreshCoachProfile && (
+        <div className="bg-white border border-[#E5E5E0] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-[#14171A]">Coach profile</p>
+            <p className="mt-0.5 text-xs text-[#6B7280] leading-relaxed">
+              {profileLastRefreshedAt
+                ? `Last refreshed ${new Date(profileLastRefreshedAt).toLocaleString()}${profileLastRating !== null ? ` · rating ${profileLastRating}` : ''}${profileLastAim !== null ? ` · aim ${profileLastAim}` : ''}`
+                : 'Rebuilds the rating, aim and top leaks the coach answers from, using all your analysed cloud games.'}
+            </p>
+            {profileRefreshError && (
+              <p role="alert" className="mt-1.5 text-xs text-[#991B1B]">
+                {profileRefreshError}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onRefreshCoachProfile}
+            disabled={profileRefreshing}
+            className="h-9 inline-flex items-center gap-1.5 px-3.5 text-xs font-semibold bg-[#14171A] text-white rounded-lg hover:bg-[#2A2F36] disabled:opacity-50 cursor-pointer shrink-0"
+          >
+            {profileRefreshing ? (
+              <Loader2 size={13} className="animate-spin" />
+            ) : (
+              <RefreshCw size={13} />
+            )}
+            {profileRefreshing ? 'Refreshing…' : 'Refresh coach profile'}
+          </button>
+        </div>
+      )}
 
       <div className="bg-white border border-[#E5E5E0] rounded-xl overflow-hidden flex flex-col min-h-[560px]">
       {/* Header */}

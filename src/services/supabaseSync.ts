@@ -84,6 +84,27 @@ import {
  *   player-profile {}                        -> { playerProfile: row | null,
  *                                                serverNow }
  *                                                (null when no row exists yet)
+ *   counts          {}                         -> { games: number,
+ *                                                analyses: number, serverNow }
+ *                                                Exact counts of this user's
+ *                                                rows in `games` / `analyses`
+ *                                                (no rows fetched). Used by
+ *                                                Settings so the cloud
+ *                                                figures reflect Supabase
+ *                                                reality, not the phone's
+ *                                                known-ids cache size.
+ *   recompute-profile {}                       -> { aggregates, playerProfile,
+ *                                                serverNow }
+ *                                                Recomputes the stored
+ *                                                aggregates + compact player
+ *                                                profile from all of this
+ *                                                user's games + analyses and
+ *                                                returns the fresh result.
+ *                                                Slow (pages up to 20k rows
+ *                                                per table) — the client
+ *                                                gives it a 55s timeout and
+ *                                                fails soft, keeping the old
+ *                                                profile on any error.
  *
  *   Error responses: any non-2xx status, with an optional `{ error: string }`
  *   JSON body whose message is surfaced to the caller.
@@ -92,6 +113,11 @@ import {
 
 export const SUPABASE_PROXY_URL = '/api/supabase';
 export const PROXY_TIMEOUT_MS = 30_000;
+/** Longer timeout for the manual coach-profile recompute: it pages up to
+    20,000 game + 20,000 analysis rows, so it can legitimately take
+    longer than the 30s default. Still under the 60s server maxDuration
+    (vercel.json) so a client timeout means "try again", not a hung UI. */
+export const RECOMPUTE_PROFILE_TIMEOUT_MS = 55_000;
 /** Local cache window: the app keeps only the last ~3 months of games. */
 export const THREE_MONTH_CACHE_DAYS = 90;
 /** Offline cache window choices (days) offered in Settings. */
@@ -113,7 +139,9 @@ export type SupabaseProxyAction =
   | 'push-game'
   | 'push-analysis'
   | 'aggregates'
-  | 'player-profile';
+  | 'player-profile'
+  | 'counts'
+  | 'recompute-profile';
 
 export type SupabaseSyncErrorCode =
   | 'not-signed-in'
@@ -243,14 +271,18 @@ async function currentIdToken(forceRefresh: boolean): Promise<string | null> {
   }
 }
 
-function mapFetchError(err: unknown, signal?: AbortSignal): SupabaseSyncError {
+function mapFetchError(
+  err: unknown,
+  signal?: AbortSignal,
+  timeoutMs: number = PROXY_TIMEOUT_MS,
+): SupabaseSyncError {
   if (err instanceof DOMException && err.name === 'AbortError') {
     if (signal?.aborted) {
       return new SupabaseSyncError('cancelled', 'Sync request was cancelled.');
     }
     return new SupabaseSyncError(
       'timeout',
-      'Sync request timed out after 30s. Nothing was changed locally.',
+      `Sync request timed out after ${Math.round(timeoutMs / 1000)}s. Nothing was changed locally.`,
     );
   }
   if (err instanceof TypeError) {
@@ -276,12 +308,14 @@ function serverErrorMessage(json: unknown, fallback: string): string {
 /**
  * One authenticated POST to the proxy. 401 handling mirrors
  * coachExplanation.ts: force-refresh the token once and retry exactly
- * once; a second 401 fails soft as `unauthorized`.
+ * once; a second 401 fails soft as `unauthorized`. `timeoutMs` overrides
+ * the default 30s timeout (the profile recompute uses 55s).
  */
 async function callProxy(
   action: SupabaseProxyAction,
   payload: Record<string, unknown>,
   signal?: AbortSignal,
+  timeoutMs: number = PROXY_TIMEOUT_MS,
 ): Promise<SupabaseSyncResult<Record<string, unknown>>> {
   const token = await currentIdToken(false);
   if (!token) {
@@ -290,7 +324,7 @@ async function callProxy(
 
   const attempt = async (idToken: string): Promise<Response> => {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), PROXY_TIMEOUT_MS);
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     const onCallerAbort = () => controller.abort();
     if (signal) {
       if (signal.aborted) {
@@ -319,7 +353,7 @@ async function callProxy(
   try {
     response = await attempt(token);
   } catch (err) {
-    return { ok: false, error: mapFetchError(err, signal) };
+    return { ok: false, error: mapFetchError(err, signal, timeoutMs) };
   }
 
   if (response.status === 401) {
@@ -328,7 +362,7 @@ async function callProxy(
       try {
         response = await attempt(refreshedToken);
       } catch (err) {
-        return { ok: false, error: mapFetchError(err, signal) };
+        return { ok: false, error: mapFetchError(err, signal, timeoutMs) };
       }
     }
     if (response.status === 401) {
@@ -798,6 +832,65 @@ export async function getPlayerProfile(
     return fail('bad-response', 'Supabase proxy returned an invalid player-profile row.');
   }
   return succeed(doc as PlayerProfileData);
+}
+
+/** Exact Supabase row counts for this user (games + analyses). */
+export interface CloudCountsData {
+  games: number;
+  analyses: number;
+}
+
+/**
+ * True cloud counts from the proxy's `counts` action (PostgREST exact
+ * counts — no rows fetched). Used for the Settings "archived · analyzed
+ * in cloud" figures, which used to show the size of the phone's
+ * known-ids cache (500 after the first-run fill) instead of the real
+ * library. Fails soft: callers keep the known-ids numbers on any error.
+ */
+export async function fetchCloudCounts(
+  signal?: AbortSignal,
+): Promise<SupabaseSyncResult<CloudCountsData>> {
+  const res = await callProxy('counts', {}, signal);
+  if (!res.ok) return res;
+  const games = typeof res.data.games === 'number' ? res.data.games : 0;
+  const analyses = typeof res.data.analyses === 'number' ? res.data.analyses : 0;
+  return succeed({ games, analyses });
+}
+
+/** Fresh aggregates + player profile returned by a manual recompute. */
+export interface RecomputeProfileData {
+  profile: PlayerProfileData;
+  aggregates: Record<string, unknown>;
+  serverNow: string;
+}
+
+/**
+ * Manual coach-profile refresh: asks the proxy to recompute the stored
+ * aggregates + compact player profile from all of this user's games +
+ * analyses and returns the fresh result. The coach reads the stored
+ * profile on its next call, so a success here means the next coach
+ * reply uses the new profile (rating, aim, top leaks). Fails soft —
+ * on any error (including the 55s timeout) the caller keeps the old
+ * profile and shows the error with a "try again" hint.
+ */
+export async function recomputeCoachProfile(
+  signal?: AbortSignal,
+): Promise<SupabaseSyncResult<RecomputeProfileData>> {
+  const res = await callProxy(
+    'recompute-profile',
+    {},
+    signal,
+    RECOMPUTE_PROFILE_TIMEOUT_MS,
+  );
+  if (!res.ok) return res;
+  if (!isRecord(res.data.playerProfile)) {
+    return fail('bad-response', 'Supabase proxy returned an invalid player profile.');
+  }
+  return succeed({
+    profile: res.data.playerProfile as PlayerProfileData,
+    aggregates: isRecord(res.data.aggregates) ? res.data.aggregates : {},
+    serverNow: typeof res.data.serverNow === 'string' ? res.data.serverNow : '',
+  });
 }
 
 // --- Local cache window + offline pins -------------------------------------

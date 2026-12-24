@@ -113,6 +113,47 @@ export async function sbGet(
 }
 
 /**
+ * Exact row count for a table query, without fetching any rows.
+ * Uses PostgREST `Prefer: count=exact` with `limit=0` and reads the total
+ * from the `content-range` response header (`*\/N` when no rows are
+ * returned). Callers must always scope `query` to their user's user_id.
+ * Returns 0 when the header is absent or unparseable (never throws for a
+ * missing header — callers treat 0 as "unknown" and fall back).
+ */
+export async function sbCount(table: string, query: string): Promise<number> {
+  const config = getConfig();
+  const separator = query.includes('?') ? '&' : '?';
+  let response: Response;
+  try {
+    response = await fetch(
+      `${config.baseUrl}/rest/v1/${table}${separator}${query}&select=id&limit=0`,
+      {
+        method: 'GET',
+        headers: {
+          ...headers(config),
+          Prefer: 'count=exact',
+        },
+        signal: AbortSignal.timeout(SB_TIMEOUT_MS),
+      },
+    );
+  } catch (err) {
+    if (err instanceof Error && err.name === 'TimeoutError') {
+      throw new Error('Supabase request timed out.');
+    }
+    throw new Error('Could not reach Supabase. Please try again.');
+  }
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      throw new Error('Supabase rejected the server credentials.');
+    }
+    throw new Error(`Supabase request failed (HTTP ${response.status}).`);
+  }
+  const contentRange = response.headers.get('content-range');
+  const match = contentRange ? /\/(\d+)\s*$/.exec(contentRange) : null;
+  return match ? Number(match[1]) : 0;
+}
+
+/**
  * Upsert rows into a table (insert or update on conflict).
  * `onConflict` is the comma-separated conflict target, e.g. `id` for games,
  * `user_id,game_id` for analyses, `user_id` for aggregates/player_profiles.

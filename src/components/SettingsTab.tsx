@@ -78,6 +78,10 @@ interface SettingsTabProps {
   onSignInGoogle: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onSyncCloudNow: () => Promise<void>;
+  /** Refresh the true Supabase game/analysis counts (cheap exact counts —
+      no rows fetched). Called when Settings opens so the cloud figures
+      show the real library, not the known-ids cache size. */
+  onRefreshCloudCounts: () => Promise<void>;
   onStartArchiveSync: () => Promise<void>;
   onPauseArchiveSync: () => void;
   onResetArchiveCursor: () => Promise<void>;
@@ -147,6 +151,7 @@ export function SettingsTab({
   onSignInGoogle,
   onSignOut,
   onSyncCloudNow,
+  onRefreshCloudCounts,
   onStartArchiveSync,
   onPauseArchiveSync,
   onResetArchiveCursor,
@@ -223,6 +228,14 @@ export function SettingsTab({
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, []);
+
+  // True cloud counts: Settings mounts each time the tab opens, so this
+  // refreshes the "archived · analyzed in cloud" figures on every open
+  // (and the app also refreshes them after each sync). A failure leaves
+  // the known-ids numbers on screen — the counts call fails soft.
+  useEffect(() => {
+    if (isSignedIn) void onRefreshCloudCounts();
+  }, [isSignedIn, onRefreshCloudCounts]);
 
   const storageUsageRatio =
     storageHealth && typeof storageHealth.usage === 'number' &&

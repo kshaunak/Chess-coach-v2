@@ -70,11 +70,13 @@ import {
   DEFAULT_OFFLINE_WINDOW_DAYS,
   deltaSync,
   ensureLocalCache,
+  fetchCloudCounts,
   fetchGames,
   fillCacheWindow,
   getOfflineWindowDays,
   setOfflineWindowDays,
   fetchUnanalyzedGameIds,
+  recomputeCoachProfile,
 } from './services/supabaseSync.ts';
 import type { ArchiveSearchHit } from './services/supabaseSync.ts';
 import { ArchiveSearchPanel } from './components/ArchiveSearchPanel.tsx';
@@ -393,6 +395,15 @@ export default function App() {
     cloudGamesCount: 0,
     cloudAnalysesCount: 0,
   });
+  /** Manual coach-profile refresh (Coach tab button): while it runs, any
+      error, when it last succeeded, and the fresh rating/aim to show in
+      the "last refreshed" note. The stored profile is what the coach
+      reads, so a success here needs no other client state change. */
+  const [profileRefreshing, setProfileRefreshing] = useState(false);
+  const [profileRefreshError, setProfileRefreshError] = useState<string | null>(null);
+  const [profileLastRefreshedAt, setProfileLastRefreshedAt] = useState<number | null>(null);
+  const [profileLastRating, setProfileLastRating] = useState<number | null>(null);
+  const [profileLastAim, setProfileLastAim] = useState<number | null>(null);
   const [archiveSync, setArchiveSync] = useState<ArchiveSyncState>({
     running: false,
     currentMonth: '',
@@ -849,6 +860,93 @@ export default function App() {
     return raw;
   }, []);
 
+  /**
+   * Replace the Settings cloud figures with the true Supabase counts.
+   * The known-ids sets (used for push dedup) only ever learn the ids a
+   * sync actually touched — 500 after the first-run fill — so they
+   * undercount the real library. The exact counts are cheap (no rows
+   * fetched) and are refreshed after every sync and whenever Settings
+   * opens. Fails soft: on any error the known-ids numbers stay on
+   * screen.
+   */
+  const refreshCloudCounts = useCallback(async () => {
+    if (!coachUser) return;
+    const res = await fetchCloudCounts();
+    if (!res.ok) {
+      console.warn('[ChessCoach] Cloud counts refresh failed, keeping known-ids counts:', res.error);
+      return;
+    }
+    setCloudStatus((prev) => ({
+      ...prev,
+      cloudGamesCount: res.data.games,
+      cloudAnalysesCount: res.data.analyses,
+    }));
+  }, [coachUser]);
+
+  /**
+   * Manual coach-profile refresh (Coach tab button). Recomputes the
+   * stored aggregates + compact player profile from all cloud games and
+   * analyses; the coach reads the stored profile on its next call, so a
+   * success here is all it takes for the next reply to use the fresh
+   * rating/aim/leaks. Never blocks the app or the Coach: any failure
+   * (including the 55s timeout) keeps the old profile and only shows
+   * the error with a "try again" hint. The last-success timestamp is
+   * persisted in IndexedDB meta so the note survives a reload.
+   */
+  const handleRefreshCoachProfile = useCallback(async () => {
+    if (!coachUser || profileRefreshing) return;
+    setProfileRefreshing(true);
+    setProfileRefreshError(null);
+    try {
+      const res = await recomputeCoachProfile();
+      if (!res.ok) {
+        const hint =
+          res.error.code === 'timeout'
+            ? 'The refresh took too long — the profile may still update on the server. Try again in a minute.'
+            : res.error.message;
+        setProfileRefreshError(hint);
+        return;
+      }
+      const now = Date.now();
+      setProfileLastRefreshedAt(now);
+      const rating =
+        typeof res.data.profile.rating === 'number' ? res.data.profile.rating : null;
+      const aim =
+        typeof res.data.profile.aimRating === 'number' ? res.data.profile.aimRating : null;
+      setProfileLastRating(rating);
+      setProfileLastAim(aim);
+      void setMeta('coach_profile_refreshed_at', now);
+      void setMeta('coach_profile_refreshed_rating', rating);
+      void setMeta('coach_profile_refreshed_aim', aim);
+    } finally {
+      setProfileRefreshing(false);
+    }
+  }, [coachUser, profileRefreshing]);
+
+  // Restore the last successful profile-refresh note after a reload.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [at, rating, aim] = await Promise.all([
+          getMeta<number>('coach_profile_refreshed_at'),
+          getMeta<number>('coach_profile_refreshed_rating'),
+          getMeta<number>('coach_profile_refreshed_aim'),
+        ]);
+        if (!cancelled) {
+          if (typeof at === 'number' && at > 0) setProfileLastRefreshedAt(at);
+          if (typeof rating === 'number') setProfileLastRating(rating);
+          if (typeof aim === 'number') setProfileLastAim(aim);
+        }
+      } catch {
+        // Meta read failure: the note just stays empty.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const runCloudSync = useCallback(
     async (user: User) => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
@@ -1089,6 +1187,10 @@ export default function App() {
           cloudGamesCount: knownCloudGameIdsRef.current.size,
           cloudAnalysesCount: knownCloudAnalysisIdsRef.current.size,
         }));
+        // Swap the known-ids figures for the true Supabase counts (the
+        // known-ids sets are still what push dedup uses — only the
+        // displayed numbers change).
+        void refreshCloudCounts();
       } catch (err) {
         setCloudStatus((prev) => ({
           ...prev,
@@ -1097,7 +1199,7 @@ export default function App() {
         }));
       }
     },
-    [formatCloudError, hydrateFromDb, pushOrQueue, saveKnownCloudCache],
+    [formatCloudError, hydrateFromDb, pushOrQueue, refreshCloudCounts, saveKnownCloudCache],
   );
 
   // Pull & merge once when user signs in (cached locally after first pull to save Firestore reads)
@@ -4498,6 +4600,12 @@ export default function App() {
             games={gameResults}
             thoughtNotes={thoughts}
             playerContext={playerContext}
+            profileRefreshing={profileRefreshing}
+            profileRefreshError={profileRefreshError}
+            profileLastRefreshedAt={profileLastRefreshedAt}
+            profileLastRating={profileLastRating}
+            profileLastAim={profileLastAim}
+            onRefreshCoachProfile={() => void handleRefreshCoachProfile()}
             onSendChat={(text, ctx) => void handleSendChat(text, ctx)}
             onAskPosition={(fen, q, ctx) => void handleAskPosition(fen, q, ctx)}
             onCancel={handleCancelChat}
@@ -4538,6 +4646,7 @@ export default function App() {
             onSignInGoogle={handleSignInGoogle}
             onSignOut={handleSignOut}
             onSyncCloudNow={handleSyncCloudNow}
+            onRefreshCloudCounts={refreshCloudCounts}
             onStartArchiveSync={handleStartArchiveSync}
             onPauseArchiveSync={handlePauseArchiveSync}
             onResetArchiveCursor={handleResetArchiveCursor}
