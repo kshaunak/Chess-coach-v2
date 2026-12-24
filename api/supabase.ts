@@ -1,0 +1,575 @@
+/**
+ * Vercel serverless endpoint for the Supabase game store (`/api/supabase`).
+ *
+ * Firebase-authenticated (same `requireAuth` gate as api/coach.ts). The
+ * Firebase uid from the verified token is enforced on EVERY action: reads
+ * are always scoped `user_id=eq.<uid>`, and writes always force
+ * `user_id = uid` — a client can never touch another user's rows, whatever
+ * it puts in the body.
+ *
+ * Actions (POST, `{ action, ... }` — exact names the client slice expects):
+ * - delta:          `{ since | sinceIso, offset? }` → game ids changed
+ *                   since then (games + analyses, paginated, max 500/call),
+ *                   plus the aggregates version and serverNow. Never
+ *                   returns all games. No deletions are reported yet
+ *                   (`deletedGameIds: []` — there is no tombstone concept).
+ * - fetch-games:    `{ ids | gameIds: string[] }` (max 500) → those games
+ *                   + their analyses. Without ids, lists most recent
+ *                   (limit/offset).
+ * - fetch-recent:   `{ limit?, offset? }` → most recent games + analyses,
+ *                   default limit 100, max 500.
+ * - push-game:      `{ game }` → upsert one game row (minimal shape check).
+ * - push-analysis:  `{ analysis }` → upsert one analysis row (minimal
+ *                   shape check). Analysis is produced in the browser and
+ *                   uploaded here; the server never re-analyses.
+ * - aggregates:     → `{ aggregates: row | null, serverNow }`.
+ * - player-profile: → `{ playerProfile: doc | null, serverNow }` (the
+ *                   profile JSONB document, not the DB row wrapper).
+ *
+ * Row mapping: the DB schema (supabase/migrations/001_game_store.sql)
+ * stores games in columns (`played_at`, `user_rating`, `user_color`,
+ * `opening_eco`, ...) and analyses as extracted columns
+ * (`blunders`, `mistakes`, `missed_wins`, `key_moments`, `evals`) — NOT
+ * as a full GameAnalysisResult JSON blob. This endpoint therefore maps
+ * rows to the client-facing shapes on the way out (game rows get
+ * `end_time` in epoch seconds, `player_rating`, `player_color`,
+ * `eco_code`, `username`; analysis rows are rebuilt into partial
+ * GameAnalysisResult objects whose `flaggedMoves` come from
+ * `key_moments`) and maps client payloads to columns on the way in.
+ * Full per-ply evals stay local-only and are never stored here.
+ *
+ * The browser never calls Supabase directly; this endpoint (via
+ * api/supabaseAdmin.ts) is the only path to PostgREST.
+ */
+import { requireAuth, type AuthRequestLike, type AuthResponseLike } from './auth.ts';
+import { sbGet, sbUpsert } from './supabaseAdmin.ts';
+
+interface HttpRequestLike extends AuthRequestLike {
+  method?: string;
+  body?: unknown;
+}
+
+interface HttpResponseLike extends AuthResponseLike {
+  status(code: number): HttpResponseLike;
+  json(payload: unknown): void;
+}
+
+const DELTA_MAX = 500;
+const RECENT_DEFAULT_LIMIT = 100;
+const RECENT_MAX_LIMIT = 500;
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+function clampLimit(raw: unknown, def: number, max: number): number {
+  const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.floor(raw) : def;
+  return Math.min(Math.max(n, 1), max);
+}
+
+function clampOffset(raw: unknown): number {
+  const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.floor(raw) : 0;
+  return Math.max(n, 0);
+}
+
+function pick(row: Record<string, unknown>, ...keys: string[]): unknown {
+  for (const key of keys) {
+    if (row[key] !== undefined && row[key] !== null) return row[key];
+  }
+  return undefined;
+}
+
+function asString(v: unknown): string | null {
+  return typeof v === 'string' && v.trim().length > 0 ? v : null;
+}
+
+function asNumber(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function epochSec(v: unknown): number {
+  if (typeof v === 'number' && Number.isFinite(v)) return Math.floor(v);
+  if (typeof v === 'string' && v) {
+    const ms = Date.parse(v);
+    if (Number.isFinite(ms)) return Math.floor(ms / 1000);
+  }
+  return 0;
+}
+
+function isoFromEpochSec(sec: number): string | null {
+  return sec > 0 ? new Date(sec * 1000).toISOString() : null;
+}
+
+/** Mirrors `isMissedWinCp` in src/utils/moveNotation.ts (same thresholds). */
+function isMissedWin(move: { evalBeforeCp: number; evalAfterCp: number }): boolean {
+  return (
+    move.evalBeforeCp >= 200 &&
+    move.evalAfterCp < 100 &&
+    move.evalAfterCp > -200 &&
+    move.evalBeforeCp - move.evalAfterCp >= 150
+  );
+}
+
+// --- DB row -> client shape -------------------------------------------------
+
+function gameRowToClient(row: Record<string, unknown>): Record<string, unknown> {
+  const id = typeof row.id === 'string' ? row.id : '';
+  const color = row.user_color === 'black' ? 'black' : 'white';
+  const username =
+    color === 'white'
+      ? (asString(row.white_username) ?? '')
+      : (asString(row.black_username) ?? '');
+  const endTime = epochSec(row.played_at);
+  return {
+    gameId: id,
+    id,
+    username,
+    url: '',
+    date: endTime > 0 ? new Date(endTime * 1000).toISOString().slice(0, 10) : '',
+    endTime,
+    end_time: endTime,
+    timeClass: asString(row.time_class) ?? 'rapid',
+    time_class: asString(row.time_class) ?? 'rapid',
+    timeControl: asString(row.time_control) ?? undefined,
+    playerColor: color,
+    player_color: color,
+    playerRating: asNumber(row.user_rating) ?? 0,
+    player_rating: asNumber(row.user_rating) ?? 0,
+    opponent: asString(row.opponent) ?? '',
+    opponentRating: asNumber(row.opponent_rating) ?? 0,
+    opponent_rating: asNumber(row.opponent_rating) ?? 0,
+    result:
+      row.result === 'win' || row.result === 'loss' ? row.result : 'draw',
+    opening: asString(row.opening) ?? '',
+    ecoCode: asString(row.opening_eco) ?? '',
+    eco_code: asString(row.opening_eco) ?? '',
+    pgn: typeof row.pgn === 'string' ? row.pgn : '',
+  };
+}
+
+interface KeyMoment {
+  ply?: unknown;
+  san?: unknown;
+  eval_before?: unknown;
+  eval_after?: unknown;
+  label?: unknown;
+}
+
+/** Rebuild a partial GameAnalysisResult from a stored analysis row + its game row. */
+function analysisRowToClient(
+  row: Record<string, unknown>,
+  game: Record<string, unknown> | null,
+): Record<string, unknown> {
+  const gameId = typeof row.game_id === 'string' ? row.game_id : '';
+  const gameClient = game ? gameRowToClient(game) : null;
+  const keyMoments = Array.isArray(row.key_moments)
+    ? (row.key_moments as KeyMoment[])
+    : [];
+  const flaggedMoves = keyMoments.map((km) => {
+    const ply = typeof km.ply === 'number' ? km.ply : 0;
+    const evalBeforeCp = typeof km.eval_before === 'number' ? km.eval_before : 0;
+    const evalAfterCp = typeof km.eval_after === 'number' ? km.eval_after : 0;
+    const classification =
+      typeof km.label === 'string' && km.label ? km.label : 'mistake';
+    return {
+      gameId,
+      ply,
+      moveNumber: Math.floor(ply / 2) + 1,
+      playedMoveSan: typeof km.san === 'string' ? km.san : '',
+      evalBeforeCp,
+      evalAfterCp,
+      evalDrop: evalBeforeCp - evalAfterCp,
+      classification,
+      playerColor: gameClient?.playerColor ?? 'white',
+    };
+  });
+  const analysedAt =
+    typeof row.analysed_at === 'string' ? Date.parse(row.analysed_at) : NaN;
+  return {
+    gameId,
+    username: (gameClient?.username as string | undefined) ?? '',
+    url: '',
+    date: (gameClient?.date as string | undefined) ?? '',
+    endTime: (gameClient?.endTime as number | undefined) ?? 0,
+    timeClass: (gameClient?.timeClass as string | undefined) ?? 'rapid',
+    playerColor: (gameClient?.playerColor as string | undefined) ?? 'white',
+    playerRating: (gameClient?.playerRating as number | undefined) ?? 0,
+    opponent: (gameClient?.opponent as string | undefined) ?? '',
+    opponentRating: (gameClient?.opponentRating as number | undefined) ?? 0,
+    result: (gameClient?.result as string | undefined) ?? 'draw',
+    opening: (gameClient?.opening as string | undefined) ?? '',
+    ecoCode: (gameClient?.ecoCode as string | undefined) ?? undefined,
+    depth: 12,
+    totalPlayerMoves: 0,
+    analyzedMoves: 0,
+    skippedMoves: 0,
+    flaggedMoves,
+    analyzedAt: Number.isFinite(analysedAt) ? analysedAt : Date.now(),
+  };
+}
+
+async function fetchAnalysesForGameIds(
+  uid: string,
+  gameIds: string[],
+  gamesById: Map<string, Record<string, unknown>>,
+): Promise<Array<Record<string, unknown>>> {
+  if (gameIds.length === 0) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < gameIds.length; i += 100) {
+    const chunk = gameIds.slice(i, i + 100);
+    const list = chunk.map((id) => encodeURIComponent(id)).join(',');
+    const rows = await sbGet(
+      'analyses',
+      `user_id=eq.${encodeURIComponent(uid)}&game_id=in.(${list})&select=*&limit=100`,
+    );
+    for (const row of rows) {
+      out.push(analysisRowToClient(row, gamesById.get(String(row.game_id)) ?? null));
+    }
+  }
+  return out;
+}
+
+// --- Client payload -> DB columns -------------------------------------------
+
+/** Normalise a client-supplied game (StoredGameRecord) to a games row. */
+function toGameRow(uid: string, raw: unknown): Record<string, unknown> | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(pick(raw, 'gameId', 'id'));
+  const endTime = asNumber(pick(raw, 'endTime', 'end_time')) ?? epochSec(raw.played_at);
+  if (!id || endTime <= 0) return null;
+  const result = asString(pick(raw, 'result'));
+  const color = asString(pick(raw, 'playerColor', 'player_color'));
+  const playerColor = color === 'black' ? 'black' : 'white';
+  const username = asString(pick(raw, 'username')) ?? '';
+  const opponent = asString(pick(raw, 'opponent')) ?? '';
+  const initialClockSec = asNumber(pick(raw, 'initialClockSec', 'initial_clock_sec'));
+  const incrementSec = asNumber(pick(raw, 'incrementSec', 'increment_sec'));
+  const timeControl =
+    asString(pick(raw, 'timeControl', 'time_control')) ??
+    (initialClockSec !== null
+      ? `${initialClockSec}${incrementSec !== null ? `+${incrementSec}` : ''}`
+      : null);
+  return {
+    user_id: uid,
+    id,
+    played_at: isoFromEpochSec(endTime),
+    opponent,
+    opponent_rating: asNumber(pick(raw, 'opponentRating', 'opponent_rating')) ?? 0,
+    user_rating: asNumber(pick(raw, 'playerRating', 'player_rating')) ?? 0,
+    result: result === 'win' || result === 'loss' || result === 'draw' ? result : 'draw',
+    time_class: asString(pick(raw, 'timeClass', 'time_class')) ?? 'rapid',
+    time_control: timeControl,
+    opening: asString(pick(raw, 'opening')) ?? '',
+    opening_eco: asString(pick(raw, 'ecoCode', 'eco_code')) ?? '',
+    pgn: typeof raw.pgn === 'string' ? raw.pgn : null,
+    white_username: playerColor === 'white' ? username : opponent,
+    black_username: playerColor === 'white' ? opponent : username,
+    user_color: playerColor,
+    termination: null,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+/**
+ * Map a client-supplied analysis (full GameAnalysisResult) to an analyses
+ * row. Only the compact summary the schema stores: counts, key moments
+ * (flagged moves only) and analysed_at. Full per-ply evals stay local.
+ */
+function toAnalysisRow(uid: string, raw: unknown): Record<string, unknown> | null {
+  if (!isRecord(raw)) return null;
+  const gameId = asString(pick(raw, 'gameId', 'game_id', 'id'));
+  if (!gameId) return null;
+  if (raw.flaggedMoves !== undefined && !Array.isArray(raw.flaggedMoves)) return null;
+  const flagged = Array.isArray(raw.flaggedMoves) ? raw.flaggedMoves : [];
+  let blunders = 0;
+  let mistakes = 0;
+  let missedWins = 0;
+  let bestMoveMissed: string | null = null;
+  const keyMoments = [];
+  for (const m of flagged) {
+    if (!isRecord(m)) continue;
+    const classification = typeof m.classification === 'string' ? m.classification : '';
+    if (classification === 'blunder') blunders += 1;
+    else if (classification === 'mistake') mistakes += 1;
+    const evalBeforeCp = asNumber(m.evalBeforeCp) ?? 0;
+    const evalAfterCp = asNumber(m.evalAfterCp) ?? 0;
+    if (isMissedWin({ evalBeforeCp, evalAfterCp })) {
+      missedWins += 1;
+      if (bestMoveMissed === null && typeof m.bestMoveSan === 'string') {
+        bestMoveMissed = m.bestMoveSan;
+      }
+    }
+    keyMoments.push({
+      ply: asNumber(m.ply) ?? 0,
+      san: typeof m.playedMoveSan === 'string' ? m.playedMoveSan : '',
+      eval_before: evalBeforeCp,
+      eval_after: evalAfterCp,
+      label: classification,
+    });
+  }
+  const analysedAt = asNumber(raw.analyzedAt);
+  return {
+    user_id: uid,
+    game_id: gameId,
+    accuracy: null,
+    blunders,
+    mistakes,
+    missed_wins: missedWins,
+    best_move_missed: bestMoveMissed,
+    key_moments: keyMoments,
+    evals: null,
+    analysed_at: analysedAt ? new Date(analysedAt).toISOString() : new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+}
+
+/** Minimal games row derivable from an analysis alone (used when the analysis arrives before its game). */
+function minimalGameRowFromAnalysis(
+  uid: string,
+  raw: Record<string, unknown>,
+): Record<string, unknown> | null {
+  const gameId = asString(pick(raw, 'gameId', 'game_id', 'id'));
+  const endTime = asNumber(pick(raw, 'endTime', 'end_time'));
+  if (!gameId || endTime === null || endTime <= 0) return null;
+  const playerColor = raw.playerColor === 'black' ? 'black' : 'white';
+  const username = asString(raw.username) ?? '';
+  const opponent = asString(raw.opponent) ?? '';
+  const result = asString(raw.result);
+  return {
+    user_id: uid,
+    id: gameId,
+    played_at: isoFromEpochSec(endTime),
+    opponent,
+    opponent_rating: asNumber(pick(raw, 'opponentRating', 'opponent_rating')) ?? 0,
+    user_rating: asNumber(pick(raw, 'playerRating', 'player_rating')) ?? 0,
+    result: result === 'win' || result === 'loss' || result === 'draw' ? result : 'draw',
+    time_class: asString(pick(raw, 'timeClass', 'time_class')) ?? 'rapid',
+    time_control: null,
+    opening: asString(raw.opening) ?? '',
+    opening_eco: asString(pick(raw, 'ecoCode', 'eco_code')) ?? '',
+    pgn: null,
+    white_username: playerColor === 'white' ? username : opponent,
+    black_username: playerColor === 'white' ? opponent : username,
+    user_color: playerColor,
+    termination: null,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+function aggregatesRowToClient(row: Record<string, unknown>): Record<string, unknown> {
+  const updatedAt = typeof row.updated_at === 'string' ? row.updated_at : null;
+  return {
+    version: typeof row.version === 'number' ? row.version : 0,
+    updatedAt,
+    updated_at: updatedAt,
+    rating_current: row.rating_current ?? null,
+    ratingCurrent: row.rating_current ?? null,
+    rating_trend: row.rating_trend ?? [],
+    ratingTrend: row.rating_trend ?? [],
+    aim_rating: row.aim_rating ?? null,
+    aimRating: row.aim_rating ?? null,
+    aim_horizon_weeks: row.aim_horizon_weeks ?? null,
+    aimHorizonWeeks: row.aim_horizon_weeks ?? null,
+    openings: row.openings ?? [],
+    top_leaks: row.top_leaks ?? [],
+    topLeaks: row.top_leaks ?? [],
+    time_pressure: row.time_pressure ?? {},
+    timePressure: row.time_pressure ?? {},
+    missed_win_rate: row.missed_win_rate ?? null,
+    missedWinRate: row.missed_win_rate ?? null,
+    games_analysed: row.games_analysed ?? 0,
+    gamesAnalysed: row.games_analysed ?? 0,
+  };
+}
+
+export default async function handler(
+  req: HttpRequestLike,
+  res: HttpResponseLike,
+): Promise<void> {
+  if (req.method !== 'POST') {
+    res.status(405).json({ error: 'Method not allowed. Use POST.' });
+    return;
+  }
+
+  const uid = await requireAuth(req, res);
+  if (!uid) return;
+
+  const body = isRecord(req.body) ? req.body : {};
+  const action = typeof body.action === 'string' ? body.action : '';
+  const serverNow = new Date().toISOString();
+
+  try {
+    if (action === 'delta') {
+      const sinceRaw = pick(body, 'since', 'sinceIso');
+      const sinceIso = typeof sinceRaw === 'string' ? sinceRaw : '';
+      // First sync passes null (or the epoch) — both mean "everything".
+      const since = sinceIso ? Date.parse(sinceIso) : 0;
+      if (!Number.isFinite(since)) {
+        res.status(400).json({ error: 'delta requires a valid since/sinceIso timestamp.' });
+        return;
+      }
+      const offset = clampOffset(body.offset);
+      const sinceParam = encodeURIComponent(new Date(since).toISOString());
+      const gameRows = await sbGet(
+        'games',
+        `user_id=eq.${encodeURIComponent(uid)}&updated_at=gt.${sinceParam}` +
+          `&select=id&order=updated_at.asc&limit=${DELTA_MAX}&offset=${offset}`,
+      );
+      const analysisRows = await sbGet(
+        'analyses',
+        `user_id=eq.${encodeURIComponent(uid)}&updated_at=gt.${sinceParam}` +
+          `&select=game_id&order=updated_at.asc&limit=${DELTA_MAX}&offset=${offset}`,
+      );
+      const changedGameIds = gameRows
+        .map((r) => r.id)
+        .filter((v): v is string => typeof v === 'string');
+      const changedAnalysisIds = analysisRows
+        .map((r) => r.game_id)
+        .filter((v): v is string => typeof v === 'string');
+      const changedIds = [...new Set([...changedGameIds, ...changedAnalysisIds])];
+      const aggRows = await sbGet(
+        'aggregates',
+        `user_id=eq.${encodeURIComponent(uid)}&select=version&limit=1`,
+      );
+      const aggregatesVersion =
+        aggRows.length > 0 && typeof aggRows[0].version === 'number'
+          ? aggRows[0].version
+          : 0;
+      res.status(200).json({
+        changedIds,
+        changedGameIds,
+        changedAnalysisIds,
+        deletedGameIds: [],
+        aggregatesVersion,
+        serverNow,
+        hasMore: gameRows.length === DELTA_MAX || analysisRows.length === DELTA_MAX,
+        nextOffset: offset + DELTA_MAX,
+      });
+      return;
+    }
+
+    if (action === 'fetch-games') {
+      const rawIds = Array.isArray(body.ids)
+        ? body.ids
+        : Array.isArray(body.gameIds)
+          ? body.gameIds
+          : [];
+      const ids = rawIds
+        .filter((v): v is string => typeof v === 'string')
+        .slice(0, RECENT_MAX_LIMIT);
+      let games: Array<Record<string, unknown>>;
+      if (ids.length > 0) {
+        const list = ids.map((id) => encodeURIComponent(id)).join(',');
+        games = await sbGet(
+          'games',
+          `user_id=eq.${encodeURIComponent(uid)}&id=in.(${list})&select=*&order=played_at.desc&limit=${RECENT_MAX_LIMIT}`,
+        );
+      } else {
+        const limit = clampLimit(body.limit, RECENT_DEFAULT_LIMIT, RECENT_MAX_LIMIT);
+        const offset = clampOffset(body.offset);
+        games = await sbGet(
+          'games',
+          `user_id=eq.${encodeURIComponent(uid)}&select=*&order=played_at.desc&limit=${limit}&offset=${offset}`,
+        );
+      }
+      const gamesById = new Map<string, Record<string, unknown>>();
+      for (const g of games) {
+        if (typeof g.id === 'string') gamesById.set(g.id, g);
+      }
+      const gameIds = [...gamesById.keys()];
+      const analyses = await fetchAnalysesForGameIds(uid, gameIds, gamesById);
+      res.status(200).json({
+        games: games.map(gameRowToClient),
+        analyses,
+        serverNow,
+      });
+      return;
+    }
+
+    if (action === 'fetch-recent') {
+      const limit = clampLimit(body.limit, RECENT_DEFAULT_LIMIT, RECENT_MAX_LIMIT);
+      const offset = clampOffset(body.offset);
+      const games = await sbGet(
+        'games',
+        `user_id=eq.${encodeURIComponent(uid)}&select=*&order=played_at.desc&limit=${limit}&offset=${offset}`,
+      );
+      const gamesById = new Map<string, Record<string, unknown>>();
+      for (const g of games) {
+        if (typeof g.id === 'string') gamesById.set(g.id, g);
+      }
+      const gameIds = [...gamesById.keys()];
+      const analyses = await fetchAnalysesForGameIds(uid, gameIds, gamesById);
+      res.status(200).json({
+        games: games.map(gameRowToClient),
+        analyses,
+        serverNow,
+      });
+      return;
+    }
+
+    if (action === 'push-game') {
+      const row = toGameRow(uid, body.game);
+      if (!row) {
+        res.status(400).json({
+          error: 'Invalid game: a gameId (or id) string and an endTime (or end_time) number are required.',
+        });
+        return;
+      }
+      await sbUpsert('games', [row], 'user_id,id');
+      res.status(200).json({ ok: true, id: row.id, serverNow });
+      return;
+    }
+
+    if (action === 'push-analysis') {
+      const row = toAnalysisRow(uid, body.analysis);
+      if (!row) {
+        res.status(400).json({
+          error: 'Invalid analysis: a gameId string is required and flaggedMoves must be an array when present.',
+        });
+        return;
+      }
+      // analyses has a FK to games — make sure the game row exists first.
+      // Only a minimal row is inserted when missing, so an existing game's
+      // PGN/opening is never overwritten by the analysis payload.
+      const existing = await sbGet(
+        'games',
+        `user_id=eq.${encodeURIComponent(uid)}&id=eq.${encodeURIComponent(String(row.game_id))}&select=id&limit=1`,
+      );
+      if (existing.length === 0 && isRecord(body.analysis)) {
+        const minimal = minimalGameRowFromAnalysis(uid, body.analysis);
+        if (minimal) await sbUpsert('games', [minimal], 'user_id,id');
+      }
+      await sbUpsert('analyses', [row], 'user_id,game_id');
+      res.status(200).json({ ok: true, gameId: row.game_id, serverNow });
+      return;
+    }
+
+    if (action === 'aggregates') {
+      const rows = await sbGet(
+        'aggregates',
+        `user_id=eq.${encodeURIComponent(uid)}&select=*&limit=1`,
+      );
+      res.status(200).json({
+        aggregates: rows.length > 0 ? aggregatesRowToClient(rows[0]) : null,
+        serverNow,
+      });
+      return;
+    }
+
+    if (action === 'player-profile') {
+      const rows = await sbGet(
+        'player_profiles',
+        `user_id=eq.${encodeURIComponent(uid)}&select=profile,updated_at&limit=1`,
+      );
+      const doc =
+        rows.length > 0 && isRecord(rows[0].profile) ? rows[0].profile : null;
+      res.status(200).json({ playerProfile: doc, serverNow });
+      return;
+    }
+
+    res.status(400).json({ error: `Unknown supabase action: ${String(action)}` });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unexpected server error.';
+    res.status(500).json({ error: message });
+  }
+}

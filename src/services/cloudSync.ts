@@ -13,7 +13,6 @@ import {
   startAfter,
   updateDoc,
   where,
-  writeBatch,
   type DocumentData,
   type FieldValue,
   type Query,
@@ -21,7 +20,14 @@ import {
   type QuerySnapshot,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase.ts';
-import { deleteMeta, getGameRecord, getMeta, setMeta } from './db.ts';
+import { deleteMeta, getMeta, setMeta } from './db.ts';
+// Games and analyses live in Supabase now; the browser reaches it only
+// through the Vercel proxy (see supabaseSync.ts). Firestore keeps only the
+// small collections: settings, plans, notes, puzzles, snapshots, progress.
+import {
+  pushAnalysis as pushAnalysisToSupabase,
+  pushGame as pushGameToSupabase,
+} from './supabaseSync.ts';
 import type {
   GameAnalysisResult,
   LichessThemeStat,
@@ -146,89 +152,39 @@ function clampStr(val: string | undefined, maxLen: number): string {
   return val.length > maxLen ? val.slice(0, maxLen) : val;
 }
 
-function gameDocPayload(uid: string, game: StoredGameRecord, isUpdate: boolean): Record<string, unknown> {
-  const gameId = safeDocId(game.gameId);
-  if (isUpdate) {
-    return stripUndefined({
-      ownerId: uid,
-      gameId,
-      username: clampStr(game.username, 64),
-      url: clampStr(game.url, 300),
-      date: clampStr(game.date, 32),
-      endTime: game.endTime,
-      timeClass: clampStr(game.timeClass, 32),
-      playerColor: game.playerColor,
-      playerRating: game.playerRating,
-      opponent: clampStr(game.opponent, 64),
-      opponentRating: game.opponentRating,
-      result: game.result,
-      opening: clampStr(game.opening, 200),
-      ecoCode: clampStr(game.ecoCode, 16),
-      pgn: clampStr(game.pgn, 40000),
-      initialClockSec: game.initialClockSec,
-      incrementSec: game.incrementSec,
-      storedAt: game.storedAt,
-      updatedAt: serverTimestamp(),
-    });
+// --- Games and analyses: Supabase (via supabaseSync.ts) ---
+//
+// The Firestore game/analysis doc payloads, the PGN 40,000-char clamp and
+// the Firestore quota-pause handling used to live here. They are gone:
+// Postgres stores the full PGN, and the Supabase pushes below are upserts
+// keyed by gameId, so re-pushing the same record overwrites the same row
+// and can never duplicate it. The `uid` parameter is kept only so callers
+// (App.tsx, offlineOutbox.ts) do not change; the Vercel proxy
+// authenticates the request with the Firebase ID token, so the Supabase
+// push functions take just the record; they return a result object
+// ({ok, data} / {ok:false, error}) and never throw, so the wrappers below
+// throw on !ok to preserve the old propagate-for-retry contract.
+//
+// Errors propagate (nothing is swallowed here) so pushOrQueue / the outbox
+// can enqueue the record for retry, exactly as a Firestore failure did.
+// supabaseSync.pushGame/pushAnalysis return result objects and never throw,
+// so the wrappers below throw on !ok to preserve that contract.
+async function throwIfSupabaseFailed(
+  res: { ok: boolean; error?: { message: string } },
+  what: string,
+): Promise<void> {
+  if (!res.ok) {
+    throw new Error(
+      `Supabase ${what} failed: ${res.error?.message ?? 'unknown error'}`,
+    );
   }
-  return stripUndefined({
-    ownerId: uid,
-    gameId,
-    username: clampStr(game.username, 64),
-    url: clampStr(game.url, 300),
-    date: clampStr(game.date, 32),
-    endTime: game.endTime,
-    timeClass: clampStr(game.timeClass, 32),
-    playerColor: game.playerColor,
-    playerRating: game.playerRating,
-    opponent: clampStr(game.opponent, 64),
-    opponentRating: game.opponentRating,
-    result: game.result,
-    opening: clampStr(game.opening, 200),
-    ecoCode: clampStr(game.ecoCode, 16),
-    pgn: clampStr(game.pgn, 40000),
-    initialClockSec: game.initialClockSec,
-    incrementSec: game.incrementSec,
-    storedAt: game.storedAt,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
 }
 
-function analysisDocPayload(uid: string, result: GameAnalysisResult): Record<string, unknown> {
-  const gameId = safeDocId(result.gameId);
-  return stripUndefined({
-    ownerId: uid,
-    gameId,
-    username: clampStr(result.username, 64),
-    url: clampStr(result.url, 300),
-    date: clampStr(result.date, 32),
-    endTime: result.endTime,
-    timeClass: clampStr(result.timeClass, 32),
-    playerColor: result.playerColor,
-    playerRating: result.playerRating,
-    opponent: clampStr(result.opponent, 64),
-    opponentRating: result.opponentRating,
-    result: result.result,
-    opening: clampStr(result.opening, 200),
-    ecoCode: result.ecoCode ? clampStr(result.ecoCode, 16) : undefined,
-    depth: result.depth,
-    totalPlayerMoves: result.totalPlayerMoves,
-    analyzedMoves: result.analyzedMoves,
-    skippedMoves: result.skippedMoves,
-    timePressureMoves: result.timePressureMoves,
-    impulseMoves: result.impulseMoves,
-    scrambleMoves: result.scrambleMoves,
-    peakEvalCp: result.peakEvalCp,
-    hadWinningAdvantage: result.hadWinningAdvantage,
-    evalAfterMove10Cp: result.evalAfterMove10Cp,
-    openingDrops: Array.isArray(result.openingDrops) ? result.openingDrops.slice(0, 40) : undefined,
-    openingMoves: Array.isArray(result.openingMoves) ? result.openingMoves.slice(0, 40) : undefined,
-    flaggedMoves: Array.isArray(result.flaggedMoves) ? result.flaggedMoves.slice(0, 150) : [],
-    analyzedAt: result.analyzedAt,
-  });
+export async function pushGameToCloud(_uid: string, game: StoredGameRecord): Promise<void> {
+  await throwIfSupabaseFailed(await pushGameToSupabase(game), 'game push');
 }
 
+/** Uids whose settings doc is known to exist (avoids a read before every write). */
 const settingsDocExistsUids = new Set<string>();
 
 export async function loadCloudSettings(uid: string): Promise<CloudUserSettings | null> {
@@ -289,40 +245,7 @@ export async function saveCloudSettings(
     }
     settingsDocExistsUids.add(uid);
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
-export async function pushGameToCloud(uid: string, game: StoredGameRecord): Promise<void> {
-  const gameId = safeDocId(game.gameId);
-  const path = `users/${uid}/games/${gameId}`;
-  const ref = doc(db, 'users', uid, 'games', gameId);
-  try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      // Slice E — PGN truncation must never overwrite a fuller copy: the
-      // cloud doc stores at most 40,000 chars (Firestore rules cap `pgn` at
-      // 40,000), so a short local PGN must not clobber a longer cloud one.
-      // Keep whichever PGN is longer; the same guard runs on the pull side.
-      const existingPgn = typeof snap.data().pgn === 'string' ? (snap.data().pgn as string) : '';
-      const localPgn = clampStr(game.pgn, 40000);
-      const pgn = existingPgn.length > localPgn.length ? existingPgn : localPgn;
-      await updateDoc(
-        ref,
-        stripUndefined({
-          opening: clampStr(game.opening, 200),
-          ecoCode: clampStr(game.ecoCode, 16),
-          pgn,
-          initialClockSec: game.initialClockSec,
-          incrementSec: game.incrementSec,
-          storedAt: game.storedAt,
-          updatedAt: serverTimestamp(),
-        }),
-      );
-    } else {
-      await setDoc(ref, gameDocPayload(uid, game, false));
-    }
-  } catch (error) {
+    noteFirestoreQuotaError(error);
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -333,7 +256,9 @@ let quotaWritesPausedUntilMs = 0;
  * Slice E — a quota-paused push resolves WITHOUT writing (the batch/single
  * push functions return early instead of throwing), so callers cannot tell
  * success from a silent skip by awaiting alone. App's push-or-queue helper
- * checks this after a push resolves and enqueues the record when paused.
+ * checks this after a Firestore push resolves and enqueues the record when
+ * paused. This pause is Firestore-only: Supabase game/analysis pushes
+ * never read or set it, and App skips the check for them.
  */
 export function isCloudWritesPaused(): boolean {
   return Date.now() < quotaWritesPausedUntilMs;
@@ -344,127 +269,55 @@ function isQuotaError(err: unknown): boolean {
   return /quota|resource[-_]exhausted/i.test(msg);
 }
 
-async function commitBatchWithTimeout(
-  batch: ReturnType<typeof writeBatch>,
-  timeoutMs = 8000,
-): Promise<void> {
-  if (Date.now() < quotaWritesPausedUntilMs) {
-    throw new Error('Firestore daily quota temporarily paused; saved locally in IndexedDB.');
-  }
-  let timer: number | null = null;
-  try {
-    await Promise.race([
-      batch.commit(),
-      new Promise<never>((_resolve, reject) => {
-        timer = window.setTimeout(() => {
-          reject(new Error('Firestore batch commit timed out; saved locally in IndexedDB.'));
-        }, timeoutMs);
-      }),
-    ]);
-  } catch (err) {
-    if (isQuotaError(err)) {
-      quotaWritesPausedUntilMs = Date.now() + 10 * 60 * 1000;
-    }
-    throw err;
-  } finally {
-    if (timer !== null) {
-      window.clearTimeout(timer);
-    }
+/** Arms the 10-minute Firestore write pause when a write hit the quota. */
+function noteFirestoreQuotaError(error: unknown): void {
+  if (isQuotaError(error)) {
+    quotaWritesPausedUntilMs = Date.now() + 10 * 60 * 1000;
   }
 }
 
-/** Batch-creates new archived games (skips IDs already in knownGameIds to save writes & protect createdAt). */
+/** Batch-creates new archived games (skips IDs already in knownGameIds). */
 export async function pushNewGamesBatchToCloud(
-  uid: string,
+  _uid: string,
   games: StoredGameRecord[],
   knownGameIds: Set<string>,
 ): Promise<number> {
-  if (Date.now() < quotaWritesPausedUntilMs) return 0;
   const fresh = games.filter((g) => !knownGameIds.has(safeDocId(g.gameId)));
   if (fresh.length === 0) return 0;
 
+  // No bulk endpoint in supabaseSync.ts: one upsert per fresh game, in
+  // order. A failure throws (records already pushed stay in knownGameIds,
+  // so the next sync's collectUnsyncedLocal skips them and retries the rest).
   let written = 0;
-  const CHUNK = 200;
-  const path = `users/${uid}/games`;
-  try {
-    for (let i = 0; i < fresh.length; i += CHUNK) {
-      const slice = fresh.slice(i, i + CHUNK);
-      const batch = writeBatch(db);
-      for (const game of slice) {
-        const gameId = safeDocId(game.gameId);
-        const ref = doc(db, 'users', uid, 'games', gameId);
-        batch.set(ref, gameDocPayload(uid, game, false));
-      }
-      await commitBatchWithTimeout(batch);
-      for (const game of slice) {
-        knownGameIds.add(safeDocId(game.gameId));
-      }
-      written += slice.length;
-    }
-    return written;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+  for (const game of fresh) {
+    await throwIfSupabaseFailed(await pushGameToSupabase(game), 'game push');
+    knownGameIds.add(safeDocId(game.gameId));
+    written += 1;
   }
+  return written;
 }
 
-export async function pushAnalysisToCloud(uid: string, result: GameAnalysisResult): Promise<void> {
-  if (Date.now() < quotaWritesPausedUntilMs) return;
-  const gameId = safeDocId(result.gameId);
-  const path = `users/${uid}/analyses/${gameId}`;
-  const ref = doc(db, 'users', uid, 'analyses', gameId);
-  try {
-    const snap = await getDoc(ref);
-    const body = analysisDocPayload(uid, result);
-    if (snap.exists()) {
-      const { ownerId: _o, gameId: _g, username: _u, url: _url, date: _d, endTime: _e, timeClass: _tc, playerColor: _pc, playerRating: _pr, opponent: _op, opponentRating: _or, result: _r, ...updatable } = body;
-      await updateDoc(ref, { ...updatable, updatedAt: serverTimestamp() });
-    } else {
-      await setDoc(ref, { ...body, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
-    }
-  } catch (error) {
-    if (isQuotaError(error)) {
-      quotaWritesPausedUntilMs = Date.now() + 10 * 60 * 1000;
-    }
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+export async function pushAnalysisToCloud(_uid: string, result: GameAnalysisResult): Promise<void> {
+  await throwIfSupabaseFailed(await pushAnalysisToSupabase(result), 'analysis push');
 }
 
-/** Batch-creates newly analyzed games (skips knownAnalysisIds, no per-doc read). */
+/** Batch-creates newly analyzed games (skips knownAnalysisIds). */
 export async function pushNewAnalysesBatchToCloud(
-  uid: string,
+  _uid: string,
   results: GameAnalysisResult[],
   knownAnalysisIds: Set<string>,
 ): Promise<number> {
-  if (Date.now() < quotaWritesPausedUntilMs) return 0;
   const fresh = results.filter((r) => !knownAnalysisIds.has(safeDocId(r.gameId)));
   if (fresh.length === 0) return 0;
 
+  // One upsert per fresh analysis, in order (see pushNewGamesBatchToCloud).
   let written = 0;
-  const CHUNK = 50;
-  const path = `users/${uid}/analyses`;
-  try {
-    for (let i = 0; i < fresh.length; i += CHUNK) {
-      const slice = fresh.slice(i, i + CHUNK);
-      const batch = writeBatch(db);
-      for (const res of slice) {
-        const gameId = safeDocId(res.gameId);
-        const ref = doc(db, 'users', uid, 'analyses', gameId);
-        batch.set(ref, {
-          ...analysisDocPayload(uid, res),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      await commitBatchWithTimeout(batch);
-      for (const res of slice) {
-        knownAnalysisIds.add(safeDocId(res.gameId));
-      }
-      written += slice.length;
-    }
-    return written;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+  for (const res of fresh) {
+    await throwIfSupabaseFailed(await pushAnalysisToSupabase(res), 'analysis push');
+    knownAnalysisIds.add(safeDocId(res.gameId));
+    written += 1;
   }
+  return written;
 }
 
 export async function pushNoteToCloud(
@@ -507,6 +360,7 @@ export async function pushNoteToCloud(
       });
     }
   } catch (error) {
+    noteFirestoreQuotaError(error);
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -545,6 +399,7 @@ export async function pushPuzzleProgressToCloud(uid: string, rec: PuzzleProgress
       });
     }
   } catch (error) {
+    noteFirestoreQuotaError(error);
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -582,6 +437,7 @@ export async function pushSnapshotToCloud(uid: string, snapshot: ProgressSnapsho
       });
     }
   } catch (error) {
+    noteFirestoreQuotaError(error);
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -612,6 +468,7 @@ export async function pushPlanToCloud(uid: string, plan: WeeklyPlan): Promise<vo
       });
     }
   } catch (error) {
+    noteFirestoreQuotaError(error);
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -638,6 +495,7 @@ export async function pushTrainingProgressToCloud(
       });
     }
   } catch (error) {
+    noteFirestoreQuotaError(error);
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -689,10 +547,21 @@ function maxUpdatedAtMillis(
   return max;
 }
 
-/** One-time or count-checked bounded pull of user data from Firestore. */
+/**
+ * One-time or count-checked bounded pull of the SMALL Firestore collections
+ * (settings, notes, puzzles, snapshots, plans, progress) for this user.
+ *
+ * Games and analyses are NOT pulled here anymore: they live in Supabase
+ * Postgres and come in through the delta sync in App.tsx (deltaSync +
+ * fetchGames / fetchRecentGames in supabaseSync.ts). The returned
+ * `games` / `analyses` / `knownGameIds` / `knownAnalysisIds` /
+ * `truncatedPgnGameIds` fields stay in PulledCloudData for shape
+ * compatibility but are always empty. The `knownCache` parameter is kept
+ * for the same reason and is ignored.
+ */
 export async function pullAllCloudData(
   uid: string,
-  knownCache?: { gameIds: Set<string>; analysisIds: Set<string> },
+  _knownCache?: { gameIds: Set<string>; analysisIds: Set<string> },
 ): Promise<PulledCloudData> {
   const settings = await loadCloudSettings(uid);
 
@@ -755,8 +624,8 @@ export async function pullAllCloudData(
   // --- Slice E: count-gated pull + cap honesty + clear-marker handling. ---
   // Server counts are cheap aggregate reads. A collection whose count is
   // unchanged since the last successful pull is skipped entirely, so a
-  // "Sync now" with nothing new in the cloud costs ~7 count reads instead
-  // of re-reading ~17,000 docs at 8,500-game scale. When a count grew, that
+  // "Sync now" with nothing new in the cloud costs ~5 count reads instead
+  // of re-reading every small-collection doc. When a count grew, that
   // collection falls back to the capped paged pull below.
   //
   // Count alone cannot see a same-count edit (a note edited on another
@@ -776,7 +645,7 @@ export async function pullAllCloudData(
   // purpose; the pull must not resurrect it (harvest path below).
   const clearMarkerActive = clearedAt > 0 && clearedAt > cachedLastSyncAt;
 
-  const countSubs = ['games', 'analyses', 'notes', 'puzzles', 'snapshots', 'plans', 'progress'] as const;
+  const countSubs = ['notes', 'puzzles', 'snapshots', 'plans', 'progress'] as const;
   const cloudCountsArr = await Promise.all(countSubs.map((sub) => countScoped(sub)));
   const cloudCounts: Record<string, number> = {};
   countSubs.forEach((sub, i) => {
@@ -820,15 +689,6 @@ export async function pullAllCloudData(
     return typeof cached === 'number' && cloudCounts[sub] === cached && watermarkOk(sub);
   };
 
-  // Back-compat with the previous skip signal: knownCache id sets. Like the
-  // count gate, it is only trusted when the watermark also agrees — a
-  // same-count edit must not hide behind a matching id-set size.
-  let skipGamesPull = shouldSkip('games');
-  let skipAnalysesPull = shouldSkip('analyses');
-  if (knownCache && (knownCache.gameIds.size > 0 || knownCache.analysisIds.size > 0)) {
-    if (cloudCounts.games <= knownCache.gameIds.size && watermarkOk('games')) skipGamesPull = true;
-    if (cloudCounts.analyses <= knownCache.analysisIds.size && watermarkOk('analyses')) skipAnalysesPull = true;
-  }
   const skipNotesPull = shouldSkip('notes');
   const skipPuzzlesPull = shouldSkip('puzzles');
   const skipSnapshotsPull = shouldSkip('snapshots');
@@ -836,22 +696,14 @@ export async function pullAllCloudData(
   const skipProgressPull = shouldSkip('progress');
 
   const skippedCollections: string[] = [];
-  if (skipGamesPull) skippedCollections.push('games');
-  if (skipAnalysesPull) skippedCollections.push('analyses');
   if (skipNotesPull) skippedCollections.push('notes');
   if (skipPuzzlesPull) skippedCollections.push('puzzles');
   if (skipSnapshotsPull) skippedCollections.push('snapshots');
   if (skipPlansPull) skippedCollections.push('plans');
   if (skipProgressPull) skippedCollections.push('progress');
 
-  const [gamesDocs, analysesDocs, notesDocs, puzzlesDocs, snapshotsSnap, plansSnap, progressSnap] =
+  const [notesDocs, puzzlesDocs, snapshotsSnap, plansSnap, progressSnap] =
     await Promise.all([
-      skipGamesPull
-        ? Promise.resolve([] as QueryDocumentSnapshot<DocumentData>[])
-        : listPaginated('games', CLOUD_PULL_PAGE_SIZE, CLOUD_PULL_MAX_PAGES.games),
-      skipAnalysesPull
-        ? Promise.resolve([] as QueryDocumentSnapshot<DocumentData>[])
-        : listPaginated('analyses', CLOUD_PULL_PAGE_SIZE, CLOUD_PULL_MAX_PAGES.analyses),
       skipNotesPull
         ? Promise.resolve([] as QueryDocumentSnapshot<DocumentData>[])
         : listPaginated('notes', CLOUD_PULL_PAGE_SIZE, CLOUD_PULL_MAX_PAGES.notes),
@@ -869,8 +721,8 @@ export async function pullAllCloudData(
   // never silently treated as complete — and its count is NOT persisted, so
   // the next sync retries the pull instead of skipping forever.
   const pulledCounts: Record<string, number> = {
-    games: gamesDocs.length,
-    analyses: analysesDocs.length,
+    games: 0,
+    analyses: 0,
     notes: notesDocs.length,
     puzzles: puzzlesDocs.length,
     snapshots: snapshotsSnap?.size ?? 0,
@@ -878,12 +730,8 @@ export async function pullAllCloudData(
     progress: progressSnap?.size ?? 0,
   };
   const capHit: PulledCloudData['capHit'] = {
-    games:
-      gamesDocs.length >= CLOUD_PULL_PAGE_SIZE * CLOUD_PULL_MAX_PAGES.games &&
-      cloudCounts.games > gamesDocs.length,
-    analyses:
-      analysesDocs.length >= CLOUD_PULL_PAGE_SIZE * CLOUD_PULL_MAX_PAGES.analyses &&
-      cloudCounts.analyses > analysesDocs.length,
+    games: false,
+    analyses: false,
     notes:
       notesDocs.length >= CLOUD_PULL_PAGE_SIZE * CLOUD_PULL_MAX_PAGES.notes &&
       cloudCounts.notes > notesDocs.length,
@@ -894,20 +742,14 @@ export async function pullAllCloudData(
 
   let resurrectionBlocked = false;
   if (clearMarkerActive) {
-    // "Clear local data" happened since the last sync: harvest cloud doc ids
-    // WITHOUT re-downloading bodies, so the cleared library is not
-    // resurrected. The parsing loops below keep only the ids (knownGameIds /
-    // knownAnalysisIds) and drop every body, so the next sync count-gates
-    // and skips; the cloud copy stays intact as a backup and other devices
-    // are unaffected (the marker is per-device).
-    // Cost: one capped read to learn the ids — cheaper than re-downloading
-    // bodies, and unavoidable without a projection query (the web SDK has
-    // none) or a cloud tombstone (blocked by firestore.rules — see
-    // docs/sync-honesty.md). If the harvest itself hits the cap, the tail
-    // past 12,500 docs is unknown and can still resurrect on a later sync.
+    // "Clear local data" happened since the last sync: the parsing loops
+    // below drop every body, so the cleared notes/puzzles/snapshots/plans
+    // are not resurrected; the cloud copies stay intact as backups and
+    // other devices are unaffected (the marker is per-device). Games and
+    // analyses are no longer pulled from Firestore at all — their
+    // clear-local behaviour lives with the Supabase delta sync in App.tsx
+    // / supabaseSync.ts (last-sync cursor), not here.
     resurrectionBlocked = true;
-    pulledCounts.games = 0;
-    pulledCounts.analyses = 0;
     pulledCounts.notes = 0;
     pulledCounts.puzzles = 0;
     pulledCounts.snapshots = 0;
@@ -918,98 +760,15 @@ export async function pullAllCloudData(
     await setMeta('cloud_cleared_at', 0);
   }
 
+  // Games and analyses come from the Supabase delta sync (App.tsx), not
+  // from Firestore — see the function header. These stay empty so the
+  // returned shape is unchanged for callers.
   const games: StoredGameRecord[] = [];
-  const knownGameIds = skipGamesPull && knownCache ? new Set<string>(knownCache.gameIds) : new Set<string>();
-  for (const d of gamesDocs) {
-    const v = d.data() as Record<string, unknown>;
-    const gameId = String(v.gameId ?? d.id);
-    knownGameIds.add(gameId);
-    // Clear-marker harvest: ids only, bodies dropped (see above).
-    if (clearMarkerActive) continue;
-    games.push({
-      gameId,
-      username: String(v.username ?? ''),
-      url: String(v.url ?? ''),
-      date: String(v.date ?? ''),
-      endTime: Number(v.endTime ?? 0),
-      timeClass: String(v.timeClass ?? 'rapid'),
-      playerColor: v.playerColor === 'black' ? 'black' : 'white',
-      playerRating: Number(v.playerRating ?? 0),
-      opponent: String(v.opponent ?? ''),
-      opponentRating: Number(v.opponentRating ?? 0),
-      result: v.result === 'win' || v.result === 'loss' ? v.result : 'draw',
-      opening: String(v.opening ?? ''),
-      ecoCode: String(v.ecoCode ?? ''),
-      pgn: String(v.pgn ?? ''),
-      initialClockSec: typeof v.initialClockSec === 'number' ? v.initialClockSec : undefined,
-      incrementSec: typeof v.incrementSec === 'number' ? v.incrementSec : undefined,
-      storedAt: Number(v.storedAt ?? Date.now()),
-    });
-  }
-  games.sort((a, b) => b.endTime - a.endTime);
-
-  // Slice E — PGN truncation must not overwrite a fuller local copy: cloud
-  // PGNs are clamped at 40,000 chars on upload, so a cloud PGN sitting
-  // exactly at the clamp may be a truncated copy of a longer local PGN.
-  // When that happens, keep the longer local PGN in the pulled record so
-  // the merge in App.tsx does not downgrade the local library. (The push
-  // side has the mirror guard in pushGameToCloud.)
-  const truncatedPgnGameIds: string[] = [];
-  for (const g of games) {
-    if (g.pgn.length >= CLOUD_PGN_CLAMP_CHARS) {
-      truncatedPgnGameIds.push(g.gameId);
-      try {
-        const local = await getGameRecord(g.gameId);
-        if (local && local.pgn.length > g.pgn.length) {
-          g.pgn = local.pgn;
-        }
-      } catch {
-        // Local read failure: keep the cloud PGN rather than failing the pull.
-      }
-    }
-  }
-
   const analyses: GameAnalysisResult[] = [];
-  const knownAnalysisIds =
-    skipAnalysesPull && knownCache ? new Set<string>(knownCache.analysisIds) : new Set<string>();
-  for (const d of analysesDocs) {
-    const v = d.data() as Record<string, unknown>;
-    const gameId = String(v.gameId ?? d.id);
-    knownAnalysisIds.add(gameId);
-    // Clear-marker harvest: ids only, bodies dropped (see above).
-    if (clearMarkerActive) continue;
-    analyses.push({
-      gameId,
-      username: String(v.username ?? ''),
-      url: String(v.url ?? ''),
-      date: String(v.date ?? ''),
-      endTime: Number(v.endTime ?? 0),
-      timeClass: String(v.timeClass ?? 'rapid'),
-      playerColor: v.playerColor === 'black' ? 'black' : 'white',
-      playerRating: Number(v.playerRating ?? 0),
-      opponent: String(v.opponent ?? ''),
-      opponentRating: Number(v.opponentRating ?? 0),
-      result: v.result === 'win' || v.result === 'loss' ? v.result : 'draw',
-      opening: String(v.opening ?? ''),
-      ecoCode: typeof v.ecoCode === 'string' ? v.ecoCode : undefined,
-      depth: Number(v.depth ?? 12),
-      totalPlayerMoves: Number(v.totalPlayerMoves ?? 0),
-      analyzedMoves: Number(v.analyzedMoves ?? 0),
-      skippedMoves: Number(v.skippedMoves ?? 0),
-      timePressureMoves: typeof v.timePressureMoves === 'number' ? v.timePressureMoves : undefined,
-      impulseMoves: typeof v.impulseMoves === 'number' ? v.impulseMoves : undefined,
-      scrambleMoves: typeof v.scrambleMoves === 'number' ? v.scrambleMoves : undefined,
-      peakEvalCp: typeof v.peakEvalCp === 'number' ? v.peakEvalCp : undefined,
-      hadWinningAdvantage: typeof v.hadWinningAdvantage === 'boolean' ? v.hadWinningAdvantage : undefined,
-      evalAfterMove10Cp: typeof v.evalAfterMove10Cp === 'number' ? v.evalAfterMove10Cp : undefined,
-      openingDrops: Array.isArray(v.openingDrops) ? (v.openingDrops as GameAnalysisResult['openingDrops']) : undefined,
-      openingMoves: Array.isArray(v.openingMoves) ? (v.openingMoves as GameAnalysisResult['openingMoves']) : undefined,
-      flaggedMoves: Array.isArray(v.flaggedMoves) ? (v.flaggedMoves as GameAnalysisResult['flaggedMoves']) : [],
-      analyzedAt: Number(v.analyzedAt ?? Date.now()),
-      fromCache: true,
-    });
-  }
-  analyses.sort((a, b) => b.endTime - a.endTime);
+  const knownGameIds = new Set<string>();
+  const knownAnalysisIds = new Set<string>();
+  const truncatedPgnGameIds: string[] = [];
+
 
   const explanations: Record<string, MoveExplanation> = {};
   const tags: Record<string, MoveTagRecord> = {};
@@ -1111,7 +870,7 @@ export async function pullAllCloudData(
   // that hit its cap is NOT persisted: its count would make the next sync
   // skip a pull that is known-incomplete, silently losing the tail.
   const countsToPersist: Record<string, number> = { ...cloudCounts };
-  for (const sub of ['games', 'analyses', 'notes', 'puzzles'] as const) {
+  for (const sub of ['notes', 'puzzles'] as const) {
     if (capHit[sub]) delete countsToPersist[sub];
   }
   await setMeta('cloud_known_counts', countsToPersist);
@@ -1124,8 +883,6 @@ export async function pullAllCloudData(
   // whichever is greatest — so it only ever moves forward.
   const watermarksToPersist: Record<string, number> = { ...cachedWatermarks };
   const pulledDocMax: Record<string, number> = {
-    games: maxUpdatedAtMillis(gamesDocs),
-    analyses: maxUpdatedAtMillis(analysesDocs),
     notes: maxUpdatedAtMillis(notesDocs),
     puzzles: maxUpdatedAtMillis(puzzlesDocs),
     snapshots: maxUpdatedAtMillis(snapshotsSnap?.docs ?? []),
@@ -1133,8 +890,6 @@ export async function pullAllCloudData(
     progress: maxUpdatedAtMillis(progressSnap?.docs ?? []),
   };
   const skippedBySub: Record<string, boolean> = {
-    games: skipGamesPull,
-    analyses: skipAnalysesPull,
     notes: skipNotesPull,
     puzzles: skipPuzzlesPull,
     snapshots: skipSnapshotsPull,
@@ -1194,7 +949,7 @@ export async function pullAllCloudData(
   };
 }
 
-/** Uploads any local-only records to Firestore so existing IndexedDB history is backed up immediately. */
+/** Uploads any local-only records to the cloud so existing IndexedDB history is backed up immediately: games/analyses go to Supabase (via the batch push functions above), Lichess stats stay on Firestore. */
 export async function pushLocalSnapshotToCloud(
   uid: string,
   payload: {

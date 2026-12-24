@@ -50,6 +50,22 @@ import {
   queueThoughtForSync,
   queueTrainingProgressForSync,
 } from './services/offlineOutbox.ts';
+// Games and analyses live in Supabase Postgres now; the browser reaches it
+// only through the Vercel proxy. Real supabaseSync.ts API (result objects,
+// ISO timestamps — see src/services/supabaseSync.ts):
+//   deltaSync(sinceIso: string | null): Promise<SupabaseSyncResult<DeltaSyncData>>
+//   fetchGames(ids: string[]): Promise<SupabaseSyncResult<FetchedGamesData>>
+//   fetchRecentGames(limit?): Promise<SupabaseSyncResult<FetchedGamesData>>
+//     — last ~3 months only, never the whole library
+//   ensureThreeMonthCache(): Promise<SupabaseSyncResult<PruneResult>>
+//   pushGame(game) / pushAnalysis(result): Promise<SupabaseSyncResult<...>> (via cloudSync.ts)
+// Last-sync cursor lives in IndexedDB meta (db.ts), not in supabaseSync.ts.
+import {
+  deltaSync,
+  ensureThreeMonthCache,
+  fetchGames,
+  fetchRecentGames,
+} from './services/supabaseSync.ts';
 import { StockfishEngineWorker } from './services/engineWorker.ts';
 import {
   ANALYSIS_DEPTH,
@@ -78,6 +94,7 @@ import {
   getGameIds,
   getGameRecord,
   getLastActivity,
+  getLastSupabaseSyncAt,
   getMeta,
   getTagsForGames,
   getThoughtPatterns,
@@ -100,6 +117,7 @@ import {
   saveTagRecords,
   saveThoughtNote,
   saveThoughtPatterns,
+  setLastSupabaseSyncAt,
   setMeta,
   toGameHeader,
   touchLastActivity,
@@ -620,12 +638,16 @@ export default function App() {
 
   // Slice E — push-or-queue: every cloud push in this file goes through
   // here so a record is never silently dropped. Offline → enqueue straight
-  // away. Online push failure → enqueue for retry. A push that resolves
-  // while Firestore writes are quota-paused resolves WITHOUT writing, so
-  // that is treated as a failure too (see isCloudWritesPaused). Queued
-  // items are flushed by runCloudSync and by OfflineIndicator (on
-  // reconnect / mount / manual Retry); every outbox push is an upsert on
-  // the same Firestore doc id, so a retry can never duplicate a record.
+  // away. Online push failure → enqueue for retry. A Firestore push that
+  // resolves while Firestore writes are quota-paused resolves WITHOUT
+  // writing, so that is treated as a failure too (see isCloudWritesPaused).
+  // Supabase game/analysis pushes never touch the Firestore quota pause,
+  // so their call sites pass skipQuotaPauseCheck=true — otherwise a
+  // Firestore pause would needlessly re-queue a Supabase write that
+  // already succeeded. Queued items are flushed by runCloudSync and by
+  // OfflineIndicator (on reconnect / mount / manual Retry); every outbox
+  // push is an upsert on the same id, so a retry can never duplicate a
+  // record.
   // Returns the underlying promise so callers that need to await (e.g.
   // runCloudSync) can; fire-and-forget callers just `void` it.
   const pushOrQueue = useCallback(
@@ -633,6 +655,7 @@ export default function App() {
       push: () => Promise<unknown>,
       enqueue: () => Promise<unknown>,
       onSuccess?: () => void,
+      skipQuotaPauseCheck = false,
     ): Promise<void> => {
       if (!coachUser) return Promise.resolve();
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -642,7 +665,7 @@ export default function App() {
       }
       return push()
         .then(() => {
-          if (isCloudWritesPaused()) {
+          if (!skipQuotaPauseCheck && isCloudWritesPaused()) {
             return enqueue()
               .then(() => {})
               .catch(() => {});
@@ -773,7 +796,10 @@ export default function App() {
       setCloudStatus((prev) => ({ ...prev, syncing: true, error: null }));
       // Flush anything queued while offline (or by a failed push) before
       // reconciling: a flushed game/analysis is marked known below, so the
-      // bulk upload right after does not re-push it.
+      // bulk upload right after does not re-push it. Game/analysis items
+      // flush through the re-routed cloudSync push functions, i.e. to
+      // Supabase now; notes/plans/puzzles/snapshots/settings still go to
+      // Firestore.
       try {
         const flushed = await processOutbox(user.uid);
         for (const item of flushed.succeededItems) {
@@ -818,56 +844,87 @@ export default function App() {
         return { games, analyses };
       };
       try {
-        const [syncedUid, cachedGameIds, cachedAnalysisIds, cachedLastSyncAt] = await Promise.all([
+        const [syncedUid, cachedGameIds, cachedAnalysisIds] = await Promise.all([
           getMeta<string>('cloud_synced_uid'),
           getMeta<string[]>('cloud_known_game_ids'),
           getMeta<string[]>('cloud_known_analysis_ids'),
-          getMeta<number>('cloud_last_sync_at'),
         ]);
 
-        const canUseIncrementalFastPath =
+        if (
           syncedUid === user.uid &&
           Array.isArray(cachedGameIds) &&
-          Array.isArray(cachedAnalysisIds);
-
-        if (canUseIncrementalFastPath) {
+          Array.isArray(cachedAnalysisIds)
+        ) {
           knownCloudGameIdsRef.current = new Set(cachedGameIds);
           knownCloudAnalysisIdsRef.current = new Set(cachedAnalysisIds);
-
-          const { games: localGames, analyses: localAnalyses } =
-            await collectUnsyncedLocal();
-          const uploadResult = await pushLocalSnapshotToCloud(user.uid, {
-            games: localGames,
-            analyses: localAnalyses,
-            knownGameIds: knownCloudGameIdsRef.current,
-            knownAnalysisIds: knownCloudAnalysisIdsRef.current,
-          });
-          const now = Date.now();
-          if (uploadResult.gamesUploaded > 0 || uploadResult.analysesUploaded > 0) {
-            await saveKnownCloudCache(user.uid, now);
-          }
-          setCloudStatus((prev) => ({
-            ...prev,
-            syncing: false,
-            lastSyncAt: cachedLastSyncAt ?? now,
-            error: null,
-            cloudGamesCount: knownCloudGameIdsRef.current.size,
-            cloudAnalysesCount: knownCloudAnalysisIdsRef.current.size,
-          }));
-          return;
         }
 
-        const pulled = await pullAllCloudData(
-          user.uid,
-          syncedUid === user.uid && Array.isArray(cachedGameIds) && Array.isArray(cachedAnalysisIds)
-            ? {
-                gameIds: new Set(cachedGameIds),
-                analysisIds: new Set(cachedAnalysisIds),
+        // --- Games & analyses: Supabase delta sync (replaces the old
+        // Firestore full pull). Only records changed since the last sync
+        // are fetched, by id — never the whole library. Supabase calls
+        // fail soft here (warn + carry on with local data and the Firestore
+        // small-collections pull below) so a proxy outage never blocks
+        // opening the app. ---
+        const lastSupabaseSyncAt = await getLastSupabaseSyncAt();
+        if (lastSupabaseSyncAt == null) {
+          // First run with no last-sync timestamp: fill the last ~3 months
+          // only. Older games already in IndexedDB stay local and are
+          // uploaded by pushLocalSnapshotToCloud below if the cloud lacks
+          // them; nothing here ever pulls all 8,500 games.
+          const recent = await fetchRecentGames();
+          if (recent.ok) {
+            for (const g of recent.data.games) {
+              await saveGameRecord(g);
+              knownCloudGameIdsRef.current.add(safeDocId(g.gameId));
+            }
+            for (const a of recent.data.analyses) {
+              await saveAnalysisResult(a);
+              knownCloudAnalysisIdsRef.current.add(safeDocId(a.gameId));
+            }
+            await setLastSupabaseSyncAt(new Date().toISOString());
+          } else {
+            console.warn(
+              '[ChessCoach] Supabase first-run cache fill failed, continuing with local data:',
+              recent.error,
+            );
+          }
+        } else {
+          const delta = await deltaSync(lastSupabaseSyncAt);
+          if (delta.ok) {
+            if (delta.data.changedGameIds.length > 0) {
+              const fetched = await fetchGames(delta.data.changedGameIds);
+              if (fetched.ok) {
+                for (const g of fetched.data.games) {
+                  await saveGameRecord(g);
+                  knownCloudGameIdsRef.current.add(safeDocId(g.gameId));
+                }
+                for (const a of fetched.data.analyses) {
+                  await saveAnalysisResult(a);
+                  knownCloudAnalysisIdsRef.current.add(safeDocId(a.gameId));
+                }
+              } else {
+                console.warn(
+                  '[ChessCoach] Supabase delta backfill failed, continuing with local data:',
+                  fetched.error,
+                );
               }
-            : undefined,
-        );
-        knownCloudGameIdsRef.current = new Set(pulled.knownGameIds);
-        knownCloudAnalysisIdsRef.current = new Set(pulled.knownAnalysisIds);
+            }
+            // deltaSync already persisted the new cursor; set it again
+            // explicitly so a later code path never reads a stale one.
+            await setLastSupabaseSyncAt(delta.data.serverNow);
+          } else {
+            console.warn(
+              '[ChessCoach] Supabase delta sync failed, continuing with local data:',
+              delta.error,
+            );
+          }
+        }
+        await ensureThreeMonthCache();
+
+        // --- Small stuff: Firestore pull (settings, plans, notes,
+        // puzzles, snapshots, progress). Games/analyses are NOT pulled
+        // here anymore — pullAllCloudData returns them empty. ---
+        const pulled = await pullAllCloudData(user.uid);
 
         suppressCloudEchoRef.current = true;
         try {
@@ -902,9 +959,8 @@ export default function App() {
             }
           }
 
-          // Merge cloud records into IndexedDB
-          for (const g of pulled.games) await saveGameRecord(g);
-          for (const a of pulled.analyses) await saveAnalysisResult(a);
+          // Merge cloud records into IndexedDB (games/analyses already
+          // merged above from the Supabase delta).
           for (const [k, exp] of Object.entries(pulled.explanations)) {
             const splitIdx = k.lastIndexOf('_');
             if (splitIdx > 0) {
@@ -1100,9 +1156,9 @@ export default function App() {
 
   const handleSyncCloudNow = useCallback(async () => {
     if (!coachUser) return;
-    // Incremental path: the fast path when this device has synced before,
-    // otherwise the count-gated pull in pullAllCloudData (count + updatedAt
-    // watermark — no forced full re-read).
+    // Supabase delta sync for games/analyses (see runCloudSync) plus the
+    // count-gated Firestore pull of the small collections — no forced
+    // full re-read of either store.
     await runCloudSync(coachUser);
   }, [coachUser, runCloudSync]);
 
@@ -1558,6 +1614,7 @@ export default function App() {
               setCloudStatus((prev) => ({ ...prev, cloudGamesCount: knownCloudGameIdsRef.current.size }));
               void saveKnownCloudCache(coachUser.uid);
             },
+            true,
           );
           pushOrQueue(
             () => pushAnalysisToCloud(coachUser.uid, result),
@@ -1567,6 +1624,7 @@ export default function App() {
               setCloudStatus((prev) => ({ ...prev, cloudAnalysesCount: knownCloudAnalysisIdsRef.current.size }));
               void saveKnownCloudCache(coachUser.uid);
             },
+            true,
           );
         }
         if (pendingFullEval) {
@@ -1768,7 +1826,7 @@ export default function App() {
       const flushCloudBuffer = () => {
         if (!coachUser || cloudBuffer.length === 0) return;
         const toPush = cloudBuffer.splice(0, cloudBuffer.length);
-        // Fire-and-forget so Firestore quota/backoff never blocks Stockfish analysis.
+        // Fire-and-forget so a slow cloud upload never blocks Stockfish analysis.
         // A failed batch is queued per-analysis: the next runCloudSync would
         // re-push them anyway via collectUnsyncedLocal, but the outbox also
         // retries them on reconnect without waiting for a sync.
@@ -1787,6 +1845,7 @@ export default function App() {
             }));
             void saveKnownCloudCache(coachUser.uid);
           },
+          true,
         );
       };
 
@@ -2079,6 +2138,7 @@ export default function App() {
             }));
             void saveKnownCloudCache(coachUser.uid);
           },
+          true,
         );
       }
 
@@ -2194,6 +2254,7 @@ export default function App() {
                 }));
                 void saveKnownCloudCache(coachUser.uid);
               },
+              true,
             );
           }
         }
@@ -2406,24 +2467,20 @@ export default function App() {
           });
           if (coachUser) {
             try {
+              // Supabase upsert: either it writes or it throws — there is
+              // no Firestore-style quota pause that resolves without writing.
               await pushNewGamesBatchToCloud(
                 coachUser.uid,
                 batchRecords,
                 knownCloudGameIdsRef.current,
               );
-              if (isCloudWritesPaused()) {
-                // Quota-paused batch resolves without writing: queue the
-                // records so they retry instead of looking synced.
-                await Promise.all(batchRecords.map((r) => queueGameForSync(r))).catch(() => {});
-              } else {
-                setCloudStatus((prev) => ({
-                  ...prev,
-                  cloudGamesCount: knownCloudGameIdsRef.current.size,
-                }));
-                void saveKnownCloudCache(coachUser.uid);
-              }
+              setCloudStatus((prev) => ({
+                ...prev,
+                cloudGamesCount: knownCloudGameIdsRef.current.size,
+              }));
+              void saveKnownCloudCache(coachUser.uid);
             } catch {
-              // Non-fatal if Firestore quota is temporarily exceeded; local archive continues.
+              // Non-fatal if the cloud upload fails; local archive continues.
               // Queue the batch so the games retry on reconnect instead of
               // waiting for the next full sync reconciliation.
               await Promise.all(batchRecords.map((r) => queueGameForSync(r))).catch(() => {});
@@ -2610,6 +2667,7 @@ export default function App() {
             }));
             void saveKnownCloudCache(coachUser.uid);
           },
+          true,
         );
       }
     }

@@ -29,7 +29,9 @@ import {
   serverSystemInstruction,
   validateFocusLeak,
   validateSystemInstruction,
+  type ValidatedPlayerContext,
 } from './playerContext.ts';
+import { getPlayerProfile } from './playerProfile.ts';
 
 interface HttpRequestLike extends AuthRequestLike, RateLimitRequestLike {
   method?: string;
@@ -85,6 +87,17 @@ export default async function handler(
   // generateWithFallback, which replaces the generic default
   // SYSTEM_INSTRUCTION entirely for that call. When no playerContext was
   // supplied, the option is left undefined and the default applies.
+  //
+  // Supabase player profile (server layer): the compact stored profile
+  // (rating/aim, repertoire, top leaks — see api/playerProfile.ts) is
+  // tried FIRST as the coach context. When it carries a rating/time class
+  // it replaces the client-supplied playerContext for the system
+  // instruction, and it stands in for a missing client-supplied `profile`
+  // in the prompts below. When it is absent (no games synced yet) or
+  // carries no rating, the existing client-supplied playerContext path
+  // runs exactly as before. A Supabase failure never fails the coach call
+  // — getPlayerProfile falls back to the stored row, then null.
+  const supabaseProfile = await getPlayerProfile(uid).catch(() => null);
   const ctxResult = parsePlayerContext(body.playerContext);
   if (ctxResult === undefined) {
     res.status(400).json({
@@ -93,8 +106,27 @@ export default async function handler(
     });
     return;
   }
-  const ctx = ctxResult;
+  const clientCtx = ctxResult;
+  let ctx: ValidatedPlayerContext | null = clientCtx;
+  if (supabaseProfile) {
+    const fromProfile: ValidatedPlayerContext = {};
+    if (typeof supabaseProfile.rating === 'number') {
+      fromProfile.rating = supabaseProfile.rating;
+    }
+    if (typeof supabaseProfile.timeClass === 'string' && supabaseProfile.timeClass) {
+      fromProfile.timeClass = supabaseProfile.timeClass;
+    }
+    // Prefer the stored profile when it actually knows the player; the
+    // client's username (when supplied) still fills the remaining slot.
+    if (fromProfile.rating !== undefined || fromProfile.timeClass !== undefined) {
+      ctx = { ...fromProfile, ...(clientCtx?.username ? { username: clientCtx.username } : {}) };
+    }
+  }
   validateSystemInstruction(body.systemInstruction, ctx);
+  // Coach data profile for the prompts: client-supplied first, Supabase
+  // stored profile as the fallback when the client sent none.
+  const coachProfile =
+    body.profile && typeof body.profile === 'object' ? body.profile : supabaseProfile;
 
   // Personalised system instruction for every action below: replaces the
   // generic default entirely when a player context was supplied; undefined
@@ -148,7 +180,7 @@ export default async function handler(
     }
 
     if (action === 'coach_summary') {
-      const profile = body.profile;
+      const profile = coachProfile;
       if (!profile || typeof profile !== 'object') {
         res.status(400).json({ error: 'Profile data is required.' });
         return;
@@ -187,7 +219,7 @@ export default async function handler(
         'Return ONLY valid JSON matching the schema.',
         'Data:',
         JSON.stringify({
-          profile: body.profile,
+          profile: coachProfile,
           trend: body.trend,
           lastWeekPlan: body.lastWeekPlan,
           lastWeekCompletionPct: body.lastWeekCompletionPct,
@@ -284,7 +316,7 @@ export default async function handler(
         'If the player asks about a specific board position without Stockfish lines provided, tell them to paste a FEN or click "Ask about this position" so Stockfish can evaluate it first.',
         'Context:',
         JSON.stringify({
-          profile: body.profile,
+          profile: coachProfile,
           trendSummary: body.trendSummary,
           currentPlan: body.currentPlan,
           recentExplainedMistakes: body.recentExplainedMistakes,

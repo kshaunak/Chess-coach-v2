@@ -297,3 +297,46 @@ Run in this order; every step must pass before calling a deploy done.
   are uploaded to GitHub separately by the user, not pushed by the
   connector. A deploy from a checkout missing them will build but fail
   the engine/PWA smoke tests (§5, test 2).
+
+## 9. Supabase game store (persistent games + analyses)
+
+Full detail: `docs/supabase-game-store.md`. Schema:
+`supabase/migrations/001_game_store.sql`. This section is only the
+deploy-time steps.
+
+- **Migration is manual — Vercel never runs it.** Before the first deploy
+  that ships the Supabase proxy (`api/supabase.ts`), paste
+  `supabase/migrations/001_game_store.sql` into the Supabase SQL editor
+  (Dashboard → SQL Editor → New query) and run it. It creates `games`,
+  `analyses`, `aggregates`, `player_profiles`, the indexes, the
+  `updated_at` triggers, and enables RLS on all four tables with **no**
+  policies (deny-by-default; only the service-role key bypasses RLS).
+  Re-running it is safe (idempotent). A Vercel rollback does **not** undo
+  this migration — and it does not need to: the tables are additive and
+  hold no data the old Firestore path depends on. Dropping them would
+  delete synced games, so there is no automatic rollback; a bad migration
+  is fixed with a new migration, not a revert.
+- **Env vars (Vercel → Project → Settings → Environment Variables,
+  Production):** `SUPABASE_URL` =
+  `https://xipelfiinrlbvlohcqfn.supabase.co`,
+  `SUPABASE_ANON_KEY` (public anon key), and
+  `SUPABASE_SERVICE_ROLE_KEY` (**server only** — never commit it, never
+  prefix it `VITE_`/`NEXT_PUBLIC_`; it bypasses RLS). Set all three, then
+  redeploy — env changes alone do not redeploy (§2, §4.4). Without the
+  service-role key the proxy cannot read or write the game store.
+- **Cron (daily Chess.com import):** once daily, early morning IST
+  (recommended: ~05:30 UTC / 11:00 IST — exact time is set when the cron
+  entry is added to `vercel.json`; there is no cron entry yet, so the
+  import does not run until that entry lands). The cron endpoint is
+  server-to-server (service-role key, no user token) and only imports
+  new archive games — it does not analyse them. Note the Hobby-plan
+  limit: Vercel Cron on Hobby allows daily crons; more frequent
+  schedules need Pro.
+- **Verify after enabling:** after the migration + env vars + redeploy,
+  confirm in the Supabase Table Editor that the four tables exist with
+  RLS enabled and no policies, then in the app import/sync one game and
+  confirm a row appears in `games` for that Firebase uid. If the proxy
+  returns 500, check first that `SUPABASE_SERVICE_ROLE_KEY` is set for
+  Production (not Preview only) and that the migration was actually run
+  — PostgREST cannot create tables, so a missing table is a manual-step
+  miss, not a code bug.

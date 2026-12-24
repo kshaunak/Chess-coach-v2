@@ -995,6 +995,10 @@ export const SYNC_STATE_META_KEYS = [
   'cloud_known_counts',
   'cloud_cleared_at',
   'cloud_pull_cap_hit',
+  // Supabase sync state (see the Supabase section at the end of this file):
+  // the last successful delta-sync timestamp. Like the cloud keys above it
+  // is never imported from a backup and never trusted after one.
+  'supabase_last_sync_at',
 ] as const;
 
 /** Hard caps: a backup larger than this is rejected before parsing/writing. */
@@ -1214,4 +1218,146 @@ export async function clearAllData(): Promise<void> {
   // whitelist has no cleared-at field, so the rules would reject it (see
   // docs/sync-honesty.md for the exact rule change that would enable it).
   await db.put('meta', { key: 'cloud_cleared_at', value: Date.now() });
+}
+
+// ---------------------------------------------------------------------------
+// Supabase sync state + 3-month local cache (Supabase persistent game store).
+// ADDITIVE ONLY: nothing above is changed. The local library keeps only the
+// last ~90 days of games; older games live in Supabase Postgres and are
+// fetched on demand through the /api/supabase proxy (see
+// src/services/supabaseSync.ts). The browser never talks to Supabase
+// directly and never holds a Supabase key.
+// ---------------------------------------------------------------------------
+
+/** Meta key for the last successful Supabase delta-sync timestamp (ISO string). */
+export const SUPABASE_LAST_SYNC_META_KEY = 'supabase_last_sync_at';
+
+/** Last successful Supabase delta sync, as the server's `serverNow` ISO string, or null if never synced. */
+export async function getLastSupabaseSyncAt(): Promise<string | null> {
+  return getMeta<string>(SUPABASE_LAST_SYNC_META_KEY);
+}
+
+/** Persist the last successful Supabase delta-sync timestamp (ISO string). */
+export async function setLastSupabaseSyncAt(iso: string): Promise<void> {
+  await setMeta(SUPABASE_LAST_SYNC_META_KEY, iso);
+}
+
+export interface PruneResult {
+  games: number;
+  analyses: number;
+  explanations: number;
+  tags: number;
+  thoughts: number;
+  /** Per-game full-eval meta rows (`full_eval_<gameId>`) removed. */
+  fullEvals: number;
+}
+
+/**
+ * Collect the ids of records in `games` or `analyses` whose `endTime` is
+ * older than `cutoffSec`. Walks the `by-endTime` key cursor, so no record
+ * bodies (and no PGNs) are loaded while scanning.
+ */
+async function collectIdsOlderThan(
+  db: IDBPDatabase<ChessCoachDB>,
+  store: 'games' | 'analyses',
+  cutoffSec: number,
+): Promise<string[]> {
+  const tx = db.transaction(store, 'readonly');
+  const ids: string[] = [];
+  let cursor = await tx.store
+    .index('by-endTime')
+    .openKeyCursor(IDBKeyRange.upperBound(cutoffSec, true));
+  while (cursor) {
+    // `endTime` is epoch seconds; a missing/zero endTime cannot be dated,
+    // so those records are never pruned.
+    const endTime = typeof cursor.key === 'number' ? cursor.key : 0;
+    if (endTime > 0) ids.push(String(cursor.primaryKey));
+    cursor = await cursor.continue();
+  }
+  await tx.done;
+  return ids;
+}
+
+/**
+ * Delete games (and their analyses, explanations, tags, thoughts and
+ * per-game full evals) whose `endTime` is older than `cutoffIso`.
+ *
+ * `endTime` is stored in epoch SECONDS (Chess.com `end_time`), so the ISO
+ * cutoff is converted to seconds for the comparison. Records with a missing
+ * or zero `endTime` cannot be dated and are never pruned. There is no
+ * pin/keep concept in the app, so pruning is purely by date.
+ *
+ * Analyses are pruned by their own `endTime` too, so an orphan analysis
+ * whose game record is already gone is still removed. Puzzles, snapshots,
+ * plans, chat and the offline outbox are NOT per-game library data and are
+ * left untouched.
+ */
+export async function pruneGamesOlderThan(cutoffIso: string): Promise<PruneResult> {
+  const cutoffMs = Date.parse(cutoffIso);
+  if (!Number.isFinite(cutoffMs)) {
+    throw new Error(`pruneGamesOlderThan: invalid cutoff ISO date: ${cutoffIso}`);
+  }
+  const cutoffSec = Math.floor(cutoffMs / 1000);
+  const db = await getDb();
+
+  const oldGameIds = await collectIdsOlderThan(db, 'games', cutoffSec);
+  const oldAnalysisIds = await collectIdsOlderThan(db, 'analyses', cutoffSec);
+  const gameIds = new Set<string>([...oldGameIds, ...oldAnalysisIds]);
+  const empty: PruneResult = {
+    games: 0,
+    analyses: 0,
+    explanations: 0,
+    tags: 0,
+    thoughts: 0,
+    fullEvals: 0,
+  };
+  if (gameIds.size === 0) return empty;
+
+  // Move-level records and per-game full evals for the pruned games.
+  const explanationKeys: string[] = [];
+  const tagKeys: string[] = [];
+  const thoughtKeys: string[] = [];
+  for (const gameId of gameIds) {
+    const expKeys = await db.getAllKeysFromIndex('explanations', 'by-gameId', gameId);
+    const tgKeys = await db.getAllKeysFromIndex('tags', 'by-gameId', gameId);
+    const thKeys = await db.getAllKeysFromIndex('thoughts', 'by-gameId', gameId);
+    explanationKeys.push(...expKeys.map(String));
+    tagKeys.push(...tgKeys.map(String));
+    thoughtKeys.push(...thKeys.map(String));
+  }
+  const metaKeys = await db.getAllKeys('meta');
+  const fullEvalKeys = metaKeys
+    .map(String)
+    .filter((k) => k.startsWith('full_eval_') && gameIds.has(k.slice('full_eval_'.length)));
+
+  const tx = db.transaction(
+    ['games', 'analyses', 'explanations', 'tags', 'thoughts', 'meta'],
+    'readwrite',
+  );
+  for (const gameId of gameIds) {
+    await tx.objectStore('games').delete(gameId);
+    await tx.objectStore('analyses').delete(gameId);
+  }
+  for (const key of explanationKeys) {
+    await tx.objectStore('explanations').delete(key);
+  }
+  for (const key of tagKeys) {
+    await tx.objectStore('tags').delete(key);
+  }
+  for (const key of thoughtKeys) {
+    await tx.objectStore('thoughts').delete(key);
+  }
+  for (const key of fullEvalKeys) {
+    await tx.objectStore('meta').delete(key);
+  }
+  await tx.done;
+
+  return {
+    games: oldGameIds.length,
+    analyses: oldAnalysisIds.length,
+    explanations: explanationKeys.length,
+    tags: tagKeys.length,
+    thoughts: thoughtKeys.length,
+    fullEvals: fullEvalKeys.length,
+  };
 }

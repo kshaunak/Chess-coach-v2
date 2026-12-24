@@ -1,5 +1,12 @@
 # Data backend: Firestore vs Supabase
 
+> **SUPERSEDED (24 Dec 2026):** the Firestore free-tier quota *did* bite — syncing
+> 8,500+ games exhausted the daily read/write quota. Games and analyses have
+> moved to Supabase Postgres; see `docs/supabase-game-store.md`. Firestore now
+> keeps only small things (settings, plans, notes, puzzles, snapshots,
+> progress). The analysis below is kept for the record of why the original
+> decision was made.
+
 **Question:** Do we need Supabase instead of Firestore for ChessCoach?
 **Short answer:** No — not now. Stay on Firestore + IndexedDB. Revisit only if a
 specific Firestore limit (quota, cost, or a cross-user query need) actually bites.
