@@ -211,6 +211,7 @@ import type {
   AnalysisProgress,
   AppTab,
   ChatMessage,
+  ChessComRatings,
   ChessComRawGame,
   CoachSummaryRecord,
   EvaluatedMove,
@@ -284,6 +285,12 @@ interface ErrorBannerState {
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('review');
   const [username, setUsername] = useState(DEFAULT_USERNAME);
+  // Live Chess.com ratings (rapid/blitz/bullet/daily) for the current
+  // username, fetched from api.chess.com on load / username change. This
+  // is the coach's highest-priority rating source: snapshots and analysed
+  // games go stale (they once told the coach blitz was 967 when the live
+  // rating was 1144). Null until fetched, or when no real username is set.
+  const [liveRatings, setLiveRatings] = useState<ChessComRatings | null>(null);
   const [analysisScope, setAnalysisScope] = useState<AnalysisScope>(DEFAULT_ANALYSIS_SCOPE);
   const [gameResults, setGameResults] = useState<GameAnalysisResult[]>([]);
   const [storedGames, setStoredGames] = useState<Record<string, StoredGameHeader>>({});
@@ -1189,22 +1196,23 @@ export default function App() {
   );
 
   // Slice B: one coach context for every Gemini-backed coach call, derived
-  // from data App already has — the latest snapshot's Chess.com ratings
-  // (App holds no separate explicit-ratings state; ratings are fetched into
-  // snapshots after each analysis run), then the most recent analysed
+  // from data App already has — live Chess.com ratings first (fetched on
+  // load / username change; see the live-ratings effect below), then the
+  // latest snapshot's Chess.com ratings, then the most recent analysed
   // game's rating. No rating is hard-coded here; the 1100 fallback lives
   // only inside buildSystemInstruction when nothing is known anywhere.
   // Uses the already-loaded paged games/snapshots — never loads all games.
   const playerContext = useMemo<PlayerCoachContext>(
     () =>
       derivePlayerCoachContext({
+        ratings: liveRatings,
         snapshots,
         games: gameResults,
         preferredTimeClass: profileTimeClass === 'all' ? null : profileTimeClass,
         username:
           username.toUpperCase() === DEFAULT_USERNAME ? null : username,
       }),
-    [gameResults, profileTimeClass, snapshots, username],
+    [gameResults, liveRatings, profileTimeClass, snapshots, username],
   );
 
   const weakThemes = useMemo(
@@ -2273,6 +2281,37 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [autoSyncEnabled, checkForNewGames, username]);
+
+  // Live Chess.com ratings for the coach: fetch on load and whenever the
+  // username changes (hydration sets the real username after first paint,
+  // which re-runs this effect). Non-blocking — the fetch runs in the
+  // background and the app loads without it. Fails silently to the
+  // existing fallbacks (latest snapshot, then most recent analysed game)
+  // if Chess.com is unreachable or returns no usable rating.
+  useEffect(() => {
+    if (!username || username.toUpperCase() === DEFAULT_USERNAME) {
+      setLiveRatings(null);
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    void fetchChessComPlayerStats(username.trim(), controller.signal)
+      .then((ratings) => {
+        if (cancelled) return;
+        // Only adopt a response carrying at least one real rating; an
+        // empty {} means the endpoint returned nothing usable.
+        if (Object.values(ratings).some((v) => typeof v === 'number' && v > 0)) {
+          setLiveRatings(ratings);
+        }
+      })
+      .catch(() => {
+        // Silent: coach falls back to snapshot / most recent game ratings.
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [username]);
 
   // Resumable All-Time History Archive importer (3x parallel monthly fetches + mobile auto-resume)
   const handlePauseArchiveSync = useCallback(() => {
