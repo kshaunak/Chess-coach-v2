@@ -1224,6 +1224,21 @@ export async function clearAllData(): Promise<void> {
 /** Meta key for the last successful Supabase delta-sync timestamp (ISO string). */
 export const SUPABASE_LAST_SYNC_META_KEY = 'supabase_last_sync_at';
 
+/** Pinned games: ids the user explicitly saved for offline access. */
+export const PINNED_GAMES_META_KEY = 'pinned_game_ids';
+
+/** Ids of games pinned for offline access (empty array when none). */
+export async function getPinnedGameIds(): Promise<string[]> {
+  const stored = await getMeta<unknown>(PINNED_GAMES_META_KEY);
+  if (!Array.isArray(stored)) return [];
+  return stored.filter((v): v is string => typeof v === 'string' && v.length > 0);
+}
+
+export async function setPinnedGameIds(ids: string[]): Promise<void> {
+  const deduped = [...new Set(ids.filter((id) => typeof id === 'string' && id.length > 0))];
+  await setMeta(PINNED_GAMES_META_KEY, deduped);
+}
+
 /** Last successful Supabase delta sync, as the server's `serverNow` ISO string, or null if never synced. */
 export async function getLastSupabaseSyncAt(): Promise<string | null> {
   return getMeta<string>(SUPABASE_LAST_SYNC_META_KEY);
@@ -1276,15 +1291,20 @@ async function collectIdsOlderThan(
  *
  * `endTime` is stored in epoch SECONDS (Chess.com `end_time`), so the ISO
  * cutoff is converted to seconds for the comparison. Records with a missing
- * or zero `endTime` cannot be dated and are never pruned. There is no
- * pin/keep concept in the app, so pruning is purely by date.
+ * or zero `endTime` cannot be dated and are never pruned. Games in
+ * `excludeIds` (the user's pinned offline games) are never pruned, even
+ * when they are older than the cutoff — a pin is a promise that the game
+ * stays on the device.
  *
  * Analyses are pruned by their own `endTime` too, so an orphan analysis
  * whose game record is already gone is still removed. Puzzles, snapshots,
  * plans, chat and the offline outbox are NOT per-game library data and are
  * left untouched.
  */
-export async function pruneGamesOlderThan(cutoffIso: string): Promise<PruneResult> {
+export async function pruneGamesOlderThan(
+  cutoffIso: string,
+  excludeIds: ReadonlySet<string> = new Set(),
+): Promise<PruneResult> {
   const cutoffMs = Date.parse(cutoffIso);
   if (!Number.isFinite(cutoffMs)) {
     throw new Error(`pruneGamesOlderThan: invalid cutoff ISO date: ${cutoffIso}`);
@@ -1295,6 +1315,8 @@ export async function pruneGamesOlderThan(cutoffIso: string): Promise<PruneResul
   const oldGameIds = await collectIdsOlderThan(db, 'games', cutoffSec);
   const oldAnalysisIds = await collectIdsOlderThan(db, 'analyses', cutoffSec);
   const gameIds = new Set<string>([...oldGameIds, ...oldAnalysisIds]);
+  // Pinned games stay on the device whatever their date.
+  for (const id of excludeIds) gameIds.delete(id);
   const empty: PruneResult = {
     games: 0,
     analyses: 0,

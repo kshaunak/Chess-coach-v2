@@ -1,8 +1,13 @@
 import { auth } from '../firebase.ts';
 import type { GameAnalysisResult, StoredGameRecord } from '../types/chess.ts';
 import {
+  getMeta,
+  getPinnedGameIds,
   pruneGamesOlderThan,
+  saveAnalysisResult,
+  saveGameRecord,
   setLastSupabaseSyncAt,
+  setMeta,
   type PruneResult,
 } from './db.ts';
 
@@ -58,6 +63,15 @@ import {
  *                   first (max 500/page). Used by the Supabase-backed
  *                   batch analysis: page the ids, fetch the PGNs with
  *                   fetch-games, analyse in the browser, upload.
+ *   search-games  { opponent?, from?, to?, timeClass?, result?,
+ *                   opening?, sort?: 'newest'|'oldest', limit?, offset? }
+ *                   -> { games: ArchiveSearchHit[], hasMore: boolean,
+ *                        nextOffset: number, serverNow: string }
+ *                   One page (max 50) of game HEADER rows matching the
+ *                   filters, each with `hasAnalysis`; never PGNs. Used by
+ *                   Review's "Search archive": the full library is
+ *                   searchable even though only the local cache window
+ *                   is stored on the device.
  *   fetch-recent  { limit?: number, offset?: number } -> { games, analyses,
  *                                                serverNow } (newest first;
  *                                                default limit 100, max 500)
@@ -80,6 +94,11 @@ export const SUPABASE_PROXY_URL = '/api/supabase';
 export const PROXY_TIMEOUT_MS = 30_000;
 /** Local cache window: the app keeps only the last ~3 months of games. */
 export const THREE_MONTH_CACHE_DAYS = 90;
+/** Offline cache window choices (days) offered in Settings. */
+export const OFFLINE_WINDOW_DAYS_OPTIONS = [90, 180, 365] as const;
+export const DEFAULT_OFFLINE_WINDOW_DAYS = 90;
+/** IndexedDB meta key for the chosen offline window (days). */
+export const OFFLINE_WINDOW_DAYS_META_KEY = 'offline_window_days';
 /** fetchGames splits large id lists into proxy calls of at most this size (the server caps `ids` at 500). */
 export const FETCH_GAMES_CHUNK_SIZE = 500;
 /** First-sync delta watermark: the server requires a valid `sinceIso`, so "no previous sync" means the epoch. */
@@ -89,6 +108,7 @@ export type SupabaseProxyAction =
   | 'delta'
   | 'fetch-games'
   | 'unanalyzed-ids'
+  | 'search-games'
   | 'fetch-recent'
   | 'push-game'
   | 'push-analysis'
@@ -152,6 +172,43 @@ export interface FetchedGamesData {
 export interface UnanalyzedIdsData {
   gameIds: string[];
   total: number;
+  hasMore: boolean;
+  nextOffset: number;
+}
+
+/** Filters for archive search (all optional; no filter = whole library). */
+export interface ArchiveSearchFilters {
+  opponent?: string;
+  /** Inclusive start date, `YYYY-MM-DD`. */
+  from?: string;
+  /** Inclusive end date, `YYYY-MM-DD`. */
+  to?: string;
+  timeClass?: string;
+  result?: string;
+  /** Matched against the opening name and the ECO code. */
+  opening?: string;
+  sort?: 'newest' | 'oldest';
+}
+
+/** One archive search hit: a game header only — never a PGN. */
+export interface ArchiveSearchHit {
+  gameId: string;
+  playedAt: string | null;
+  endTime: number;
+  date: string;
+  opponent: string;
+  opponentRating: number;
+  userRating: number;
+  result: 'win' | 'loss' | 'draw';
+  timeClass: string;
+  opening: string;
+  ecoCode: string;
+  hasAnalysis: boolean;
+}
+
+/** One page of archive search hits. */
+export interface ArchiveSearchData {
+  games: ArchiveSearchHit[];
   hasMore: boolean;
   nextOffset: number;
 }
@@ -465,9 +522,10 @@ function parseFetchedGames(body: Record<string, unknown>, label: string): Fetche
  * removed locally by delta sync until the server slice adds that.
  *
  * On success the last-sync timestamp is persisted (from the server's
- * `serverNow`) and the local cache is trimmed to the last ~3 months
- * (best-effort, in the background — a prune failure never fails the sync).
- * On failure nothing is persisted and no local data is touched.
+ * `serverNow`) and the local cache is trimmed to the user's chosen
+ * offline window (best-effort, in the background — a prune failure never
+ * fails the sync). On failure nothing is persisted and no local data is
+ * touched.
  */
 export async function deltaSync(
   sinceIso: string | null,
@@ -511,9 +569,9 @@ export async function deltaSync(
   } catch (err) {
     console.warn('[ChessCoach] Supabase sync: could not persist last-sync timestamp:', err);
   }
-  // Best-effort background trim; ensureThreeMonthCache never throws, so
+  // Best-effort background trim; ensureLocalCache never throws, so
   // this cannot turn a successful sync into a failure.
-  void ensureThreeMonthCache();
+  void ensureLocalCache();
   return succeed(data);
 }
 
@@ -573,19 +631,90 @@ export async function fetchUnanalyzedGameIds(
 
 /**
  * The most recent games + analyses, newest first — used for the initial
- * 3-month cache fill. `limit` is clamped to 1..500 (the server's max;
- * default 500).
+ * cache fill. `limit` is clamped to 1..500 (the server's max;
+ * default 500). `offset` pages through older games.
  */
 export async function fetchRecentGames(
   limit = 500,
+  offset = 0,
   signal?: AbortSignal,
 ): Promise<SupabaseSyncResult<FetchedGamesData>> {
   const safeLimit = Number.isFinite(limit)
     ? Math.min(Math.max(Math.floor(limit), 1), 500)
     : 500;
-  const res = await callProxy('fetch-recent', { limit: safeLimit }, signal);
+  const safeOffset = Number.isFinite(offset) ? Math.max(Math.floor(offset), 0) : 0;
+  const res = await callProxy(
+    'fetch-recent',
+    { limit: safeLimit, offset: safeOffset },
+    signal,
+  );
   if (!res.ok) return res;
   return succeed(parseFetchedGames(res.data, 'fetch-recent'));
+}
+
+/** Parse one archive search hit defensively; malformed rows are dropped. */
+function asArchiveSearchHit(value: unknown): ArchiveSearchHit | null {
+  if (!isRecord(value)) return null;
+  const gameId = pickString(value, 'gameId', 'id');
+  if (!gameId) return null;
+  const result = pickString(value, 'result');
+  return {
+    gameId,
+    playedAt: typeof value.playedAt === 'string' ? value.playedAt : null,
+    endTime: pickNumber(value, 'endTime'),
+    date: pickString(value, 'date'),
+    opponent: pickString(value, 'opponent'),
+    opponentRating: pickNumber(value, 'opponentRating'),
+    userRating: pickNumber(value, 'userRating'),
+    result: result === 'win' || result === 'loss' ? result : 'draw',
+    timeClass: pickString(value, 'timeClass') || 'rapid',
+    opening: pickString(value, 'opening'),
+    ecoCode: pickString(value, 'ecoCode'),
+    hasAnalysis: value.hasAnalysis === true,
+  };
+}
+
+/**
+ * Search the full Supabase archive (all 8,318 games), not just the local
+ * cache. Headers only — the server never returns PGNs for this action, so
+ * a search can never download the whole library. `limit` is clamped to
+ * 1..50 (the server's max; default 20). Pass `offset` = the previous
+ * page's `nextOffset` while `hasMore` is true.
+ */
+export async function searchArchiveGames(
+  filters: ArchiveSearchFilters,
+  limit = 20,
+  offset = 0,
+  signal?: AbortSignal,
+): Promise<SupabaseSyncResult<ArchiveSearchData>> {
+  const safeLimit = Number.isFinite(limit)
+    ? Math.min(Math.max(Math.floor(limit), 1), 50)
+    : 20;
+  const safeOffset = Number.isFinite(offset) ? Math.max(Math.floor(offset), 0) : 0;
+  const payload: Record<string, unknown> = { limit: safeLimit, offset: safeOffset };
+  if (filters.opponent?.trim()) payload.opponent = filters.opponent.trim();
+  if (filters.from?.trim()) payload.from = filters.from.trim();
+  if (filters.to?.trim()) payload.to = filters.to.trim();
+  if (filters.timeClass) payload.timeClass = filters.timeClass;
+  if (filters.result) payload.result = filters.result;
+  if (filters.opening?.trim()) payload.opening = filters.opening.trim();
+  if (filters.sort) payload.sort = filters.sort;
+  const res = await callProxy('search-games', payload, signal);
+  if (!res.ok) return res;
+  const games: ArchiveSearchHit[] = [];
+  if (Array.isArray(res.data.games)) {
+    for (const item of res.data.games) {
+      const hit = asArchiveSearchHit(item);
+      if (hit) games.push(hit);
+      else console.warn('[ChessCoach] Supabase sync: dropped a malformed archive search hit');
+    }
+  }
+  return succeed({
+    games,
+    hasMore: res.data.hasMore === true,
+    nextOffset:
+      typeof res.data.nextOffset === 'number' ? res.data.nextOffset : safeOffset + games.length,
+  });
 }
 
 /**
@@ -671,19 +800,55 @@ export async function getPlayerProfile(
   return succeed(doc as PlayerProfileData);
 }
 
-// --- Local 3-month cache ---------------------------------------------------
+// --- Local cache window + offline pins -------------------------------------
+//
+// The device keeps a rolling window of recent games for offline access
+// (a flight, no signal) — it does NOT keep the whole library: 8,318 games
+// with PGNs and full evals would be slow to hydrate and heavy on storage,
+// especially on a phone. The window is a user choice (Settings): 3 months
+// (default), 6 months or 12 months. Pinned games are exempt from pruning
+// whatever their date, so a few chosen old games stay available offline
+// without widening the whole window.
+
+/** The user's chosen offline window, in days (90 when never set/invalid). */
+export async function getOfflineWindowDays(): Promise<number> {
+  try {
+    const stored = await getMeta<unknown>(OFFLINE_WINDOW_DAYS_META_KEY);
+    if (
+      typeof stored === 'number' &&
+      (OFFLINE_WINDOW_DAYS_OPTIONS as readonly number[]).includes(stored)
+    ) {
+      return stored;
+    }
+  } catch {
+    // Fall through to the default.
+  }
+  return DEFAULT_OFFLINE_WINDOW_DAYS;
+}
+
+export async function setOfflineWindowDays(days: number): Promise<void> {
+  const safe = (OFFLINE_WINDOW_DAYS_OPTIONS as readonly number[]).includes(days)
+    ? days
+    : DEFAULT_OFFLINE_WINDOW_DAYS;
+  await setMeta(OFFLINE_WINDOW_DAYS_META_KEY, safe);
+}
 
 /**
- * Trim the local library to the last ~3 months (90 days) of games, using
- * db.ts's pruneGamesOlderThan. Called automatically (best-effort, in the
- * background) after a successful deltaSync, and exported so a caller can
- * run it standalone (e.g. on first cache fill). Never throws: a prune
- * failure is returned as `{ ok: false, error }` with code `local`.
+ * Trim the local library to the chosen offline window (default: the
+ * stored choice, 90 days when unset), keeping pinned games whatever their
+ * date. Called automatically (best-effort, in the background) after a
+ * successful deltaSync, and exported so a caller can run it standalone
+ * (e.g. after the user narrows the window). Never throws: a prune failure
+ * is returned as `{ ok: false, error }` with code `local`.
  */
-export async function ensureThreeMonthCache(): Promise<SupabaseSyncResult<PruneResult>> {
+export async function ensureLocalCache(
+  days?: number,
+): Promise<SupabaseSyncResult<PruneResult>> {
   try {
-    const cutoff = new Date(Date.now() - THREE_MONTH_CACHE_DAYS * 86_400_000).toISOString();
-    const pruned = await pruneGamesOlderThan(cutoff);
+    const windowDays = days ?? (await getOfflineWindowDays());
+    const cutoff = new Date(Date.now() - windowDays * 86_400_000).toISOString();
+    const pinned = new Set(await getPinnedGameIds());
+    const pruned = await pruneGamesOlderThan(cutoff, pinned);
     return succeed(pruned);
   } catch (err) {
     console.warn('[ChessCoach] Supabase cache prune failed:', err);
@@ -692,4 +857,74 @@ export async function ensureThreeMonthCache(): Promise<SupabaseSyncResult<PruneR
       err instanceof Error ? err.message : 'Could not prune the local game cache.',
     );
   }
+}
+
+/**
+ * Trim the local library to the last ~3 months (90 days) of games.
+ * Kept for existing callers; new code should use ensureLocalCache(),
+ * which honours the user's chosen offline window and pinned games.
+ */
+export async function ensureThreeMonthCache(): Promise<SupabaseSyncResult<PruneResult>> {
+  return ensureLocalCache(THREE_MONTH_CACHE_DAYS);
+}
+
+/**
+ * Fill the local cache out to the chosen offline window by paging the
+ * most-recent games from Supabase until the oldest fetched game is older
+ * than the window (or the library runs out), saving each page's games and
+ * analyses to IndexedDB. Used on first sync and when the user widens the
+ * window. Stops on the first failed page and returns what was saved so
+ * far — a partial fill is still useful, and the next sync's delta covers
+ * anything newer that arrived meanwhile.
+ */
+export async function fillCacheWindow(
+  days?: number,
+  signal?: AbortSignal,
+): Promise<
+  SupabaseSyncResult<{
+    games: number;
+    analyses: number;
+    gameIds: string[];
+    analysisIds: string[];
+  }>
+> {
+  const windowDays = days ?? (await getOfflineWindowDays());
+  const cutoffSec = Math.floor((Date.now() - windowDays * 86_400_000) / 1000);
+  let savedGames = 0;
+  let savedAnalyses = 0;
+  const gameIds: string[] = [];
+  const analysisIds: string[] = [];
+  let offset = 0;
+  for (;;) {
+    if (signal?.aborted) {
+      return fail('cancelled', 'Offline cache fill was cancelled.');
+    }
+    const page = await fetchRecentGames(500, offset, signal);
+    if (!page.ok) {
+      // A partial fill is still useful — report what was saved.
+      if (savedGames + savedAnalyses > 0) {
+        return succeed({ games: savedGames, analyses: savedAnalyses, gameIds, analysisIds });
+      }
+      return page;
+    }
+    const games = page.data.games;
+    if (games.length === 0) break;
+    let oldestEndTime = Number.POSITIVE_INFINITY;
+    for (const g of games) {
+      await saveGameRecord(g);
+      savedGames += 1;
+      gameIds.push(g.gameId);
+      if (g.endTime > 0 && g.endTime < oldestEndTime) oldestEndTime = g.endTime;
+    }
+    for (const a of page.data.analyses) {
+      await saveAnalysisResult(a);
+      savedAnalyses += 1;
+      analysisIds.push(a.gameId);
+    }
+    offset += games.length;
+    // Oldest game on this page is already outside the window: the cache
+    // now reaches back far enough; stop paging.
+    if (oldestEndTime <= cutoffSec || games.length < 500) break;
+  }
+  return succeed({ games: savedGames, analyses: savedAnalyses, gameIds, analysisIds });
 }

@@ -55,18 +55,29 @@ import {
 // ISO timestamps — see src/services/supabaseSync.ts):
 //   deltaSync(sinceIso: string | null): Promise<SupabaseSyncResult<DeltaSyncData>>
 //   fetchGames(ids: string[]): Promise<SupabaseSyncResult<FetchedGamesData>>
-//   fetchRecentGames(limit?): Promise<SupabaseSyncResult<FetchedGamesData>>
-//     — last ~3 months only, never the whole library
-//   ensureThreeMonthCache(): Promise<SupabaseSyncResult<PruneResult>>
+//   fetchRecentGames(limit?, offset?): Promise<SupabaseSyncResult<FetchedGamesData>>
+//     — newest first, pages through older games; the cache fill uses it
+//   ensureLocalCache(days?): Promise<SupabaseSyncResult<PruneResult>>
+//     — trims the local library to the user's chosen offline window,
+//       keeping pinned games; ensureThreeMonthCache() is the 90-day alias
+//   fillCacheWindow(days?): Promise<SupabaseSyncResult<{games, analyses}>>
+//     — pages fetch-recent until the local cache reaches the window
+//   searchArchiveGames(filters, limit?, offset?)
+//     — headers-only search of the whole Supabase library
 //   pushGame(game) / pushAnalysis(result): Promise<SupabaseSyncResult<...>> (via cloudSync.ts)
 // Last-sync cursor lives in IndexedDB meta (db.ts), not in supabaseSync.ts.
 import {
+  DEFAULT_OFFLINE_WINDOW_DAYS,
   deltaSync,
-  ensureThreeMonthCache,
+  ensureLocalCache,
   fetchGames,
-  fetchRecentGames,
+  fillCacheWindow,
+  getOfflineWindowDays,
+  setOfflineWindowDays,
   fetchUnanalyzedGameIds,
 } from './services/supabaseSync.ts';
+import type { ArchiveSearchHit } from './services/supabaseSync.ts';
+import { ArchiveSearchPanel } from './components/ArchiveSearchPanel.tsx';
 import { StockfishEngineWorker } from './services/engineWorker.ts';
 import {
   DEFAULT_BATCH_WORKER_CHOICE,
@@ -104,6 +115,7 @@ import {
   getLastActivity,
   getLastSupabaseSyncAt,
   getMeta,
+  getPinnedGameIds,
   getTagsForGames,
   getThoughtPatterns,
   getThoughtsForGames,
@@ -127,6 +139,7 @@ import {
   saveThoughtPatterns,
   setLastSupabaseSyncAt,
   setMeta,
+  setPinnedGameIds,
   toGameHeader,
   touchLastActivity,
 } from './services/db.ts';
@@ -401,6 +414,16 @@ export default function App() {
   const [totalAnalysesCount, setTotalAnalysesCount] = useState(0);
   // Supabase games with no Stockfish analysis yet; null while unknown.
   const [supabaseUnanalyzedCount, setSupabaseUnanalyzedCount] = useState<number | null>(null);
+  // Offline balance: the local cache keeps a rolling window of recent
+  // games (default 90 days) for offline use; pinned games are exempt
+  // from pruning whatever their date. Device preference, not cloud.
+  const [offlineWindowDays, setOfflineWindowDaysState] = useState<number>(
+    DEFAULT_OFFLINE_WINDOW_DAYS,
+  );
+  const [pinnedGameIds, setPinnedGameIdsState] = useState<ReadonlySet<string>>(new Set());
+  const [cacheWindowBusy, setCacheWindowBusy] = useState(false);
+  // Archive search: gameId currently being fetched/analysed for opening.
+  const [archiveOpeningGameId, setArchiveOpeningGameId] = useState<string | null>(null);
   const [libraryPagesLoaded, setLibraryPagesLoaded] = useState(0);
   const [isLoadingMoreGames, setIsLoadingMoreGames] = useState(false);
 
@@ -638,6 +661,11 @@ export default function App() {
 
   useEffect(() => {
     void hydrateFromDb();
+    // Offline balance preferences (device-local, not cloud-synced).
+    void getOfflineWindowDays().then(setOfflineWindowDaysState).catch(() => {});
+    void getPinnedGameIds()
+      .then((ids) => setPinnedGameIdsState(new Set(ids)))
+      .catch(() => {});
     const unsub = geminiQueue.subscribe(setQueueState);
     const unsubAuth = onAuthStateChanged(auth, (user) => {
       setCoachUser(user);
@@ -898,25 +926,28 @@ export default function App() {
         // opening the app. ---
         const lastSupabaseSyncAt = await getLastSupabaseSyncAt();
         if (lastSupabaseSyncAt == null) {
-          // First run with no last-sync timestamp: fill the last ~3 months
-          // only. Older games already in IndexedDB stay local and are
+          // First run with no last-sync timestamp: fill the local cache
+          // out to the user's chosen offline window (default 90 days).
+          // Older games already in IndexedDB stay local and are
           // uploaded by pushLocalSnapshotToCloud below if the cloud lacks
           // them; nothing here ever pulls all 8,500 games.
-          const recent = await fetchRecentGames();
-          if (recent.ok) {
-            for (const g of recent.data.games) {
-              await saveGameRecord(g);
-              knownCloudGameIdsRef.current.add(safeDocId(g.gameId));
+          const windowDays = await getOfflineWindowDays();
+          const filled = await fillCacheWindow(windowDays);
+          if (filled.ok) {
+            // These games came FROM the cloud, so they are already known
+            // there — mark them, or the next sync's collectUnsyncedLocal
+            // would try to push them all back up again.
+            for (const id of filled.data.gameIds) {
+              knownCloudGameIdsRef.current.add(safeDocId(id));
             }
-            for (const a of recent.data.analyses) {
-              await saveAnalysisResult(a);
-              knownCloudAnalysisIdsRef.current.add(safeDocId(a.gameId));
+            for (const id of filled.data.analysisIds) {
+              knownCloudAnalysisIdsRef.current.add(safeDocId(id));
             }
             await setLastSupabaseSyncAt(new Date().toISOString());
           } else {
             console.warn(
               '[ChessCoach] Supabase first-run cache fill failed, continuing with local data:',
-              recent.error,
+              filled.error,
             );
           }
         } else {
@@ -950,7 +981,7 @@ export default function App() {
             );
           }
         }
-        await ensureThreeMonthCache();
+        await ensureLocalCache();
 
         // --- Small stuff: Firestore pull (settings, plans, notes,
         // puzzles, snapshots, progress). Games/analyses are NOT pulled
@@ -2349,6 +2380,262 @@ export default function App() {
       }
     },
     [coachUser, isAnalyzing, refreshSupabaseUnanalyzedCount, runBatchAnalysis],
+  );
+
+  // Archive search (Review tab): open any game from the full Supabase
+  // library, not just the locally cached window. The game + analysis are
+  // fetched one at a time via fetchGames and cached locally for the
+  // session; a game outside the offline window is pruned on the next sync
+  // unless it is pinned. A game with no analysis yet is analysed on the
+  // spot with the single engine (same path as handleReviewLastGame).
+  const handleOpenArchiveGame = useCallback(
+    async (gameId: string) => {
+      if (archiveOpeningGameId !== null || isAnalyzing) return;
+      if (gameResults.some((g) => g.gameId === gameId)) {
+        setActiveTab('review');
+        setReviewMode('games');
+        setRequestedReviewGameId(gameId);
+        return;
+      }
+      setArchiveOpeningGameId(gameId);
+      setActiveTab('review');
+      setReviewMode('games');
+      setError(null);
+      let controller: AbortController | null = null;
+      try {
+        const fetched = await fetchGames([gameId]);
+        if (!fetched.ok) throw new Error(fetched.error.message);
+        const rec = fetched.data.games.find((g) => g.gameId === gameId) ?? null;
+        if (!rec || !rec.pgn) {
+          throw new Error('That game could not be loaded from the archive.');
+        }
+        const analysis =
+          fetched.data.analyses.find((a) => a.gameId === gameId) ?? null;
+        await saveGameRecord(rec);
+        setStoredGames((prev) => ({ ...prev, [rec.gameId]: toGameHeader(rec) }));
+        if (analysis) {
+          await saveAnalysisResult(analysis);
+          setGameResults((prev) => {
+            const map = new Map(prev.map((g) => [g.gameId, g]));
+            map.set(analysis.gameId, analysis);
+            return Array.from(map.values()).sort((a, b) => b.endTime - a.endTime);
+          });
+          const counts = await getCounts();
+          setTotalGamesCount(counts.games);
+          setTotalAnalysesCount(counts.analyses);
+          setRequestedReviewGameId(gameId);
+          return;
+        }
+
+        // No analysis yet: analyse this one game in the browser now.
+        controller = new AbortController();
+        abortControllerRef.current = controller;
+        setProgress({
+          ...IDLE_PROGRESS,
+          phase: 'initializing_engine',
+          message: `Loading Stockfish for game vs ${rec.opponent}...`,
+          totalGames: 1,
+          percent: 5,
+        });
+        const playerSide = {
+          username: rec.username,
+          rating: rec.playerRating,
+          result: rec.result === 'win' ? 'win' : rec.result === 'draw' ? 'agreed' : 'resigned',
+        };
+        const oppSide = {
+          username: rec.opponent,
+          rating: rec.opponentRating,
+          result: rec.result === 'win' ? 'resigned' : rec.result === 'draw' ? 'agreed' : 'win',
+        };
+        const synthRaw: ChessComRawGame = {
+          url: rec.url,
+          pgn: rec.pgn,
+          end_time: rec.endTime,
+          time_class: rec.timeClass,
+          rules: 'chess',
+          eco: rec.ecoCode,
+          white: rec.playerColor === 'white' ? playerSide : oppSide,
+          black: rec.playerColor === 'black' ? playerSide : oppSide,
+        };
+        const parsed = parseGameForAnalysis(synthRaw, rec.username);
+        if (!parsed) throw new Error('That game could not be parsed for analysis.');
+        parsed.gameId = rec.gameId;
+        if (!engineRef.current) {
+          engineRef.current = new StockfishEngineWorker();
+        }
+        await engineRef.current.init();
+        let pendingFullEval: GameFullEvalRecord | null = null;
+        const result = await analyzeParsedGame(parsed, engineRef.current, controller.signal, {
+          onMoveProgress: (moveIndex, totalMovesInGame, san) => {
+            const frac = totalMovesInGame > 0 ? (moveIndex - 1) / totalMovesInGame : 0;
+            setProgress({
+              phase: 'analyzing',
+              message: `Analyzing archived game: move ${moveIndex}/${totalMovesInGame} (${san})`,
+              currentGameIndex: 1,
+              totalGames: 1,
+              currentGameOpponent: parsed.opponent,
+              currentMoveIndex: moveIndex,
+              totalMovesInGame,
+              completedSteps: moveIndex - 1,
+              totalSteps: totalMovesInGame,
+              percent: Math.min(99, 5 + frac * 95),
+              cachedCount: 0,
+            });
+          },
+          onFullEvalReady: (fe) => {
+            pendingFullEval = fe;
+          },
+        });
+        await saveAnalysisResult(result);
+        if (pendingFullEval) {
+          try {
+            await saveGameFullEval(pendingFullEval);
+            setFullEvalVersion((v) => v + 1);
+          } catch {
+            // Non-fatal if browser storage quota is nearly full
+          }
+        }
+        if (coachUser) {
+          pushOrQueue(
+            () => pushAnalysisToCloud(coachUser.uid, result),
+            () => queueAnalysisForSync(result),
+            () => {
+              knownCloudAnalysisIdsRef.current.add(safeDocId(result.gameId));
+              setCloudStatus((prev) => ({
+                ...prev,
+                cloudAnalysesCount: knownCloudAnalysisIdsRef.current.size,
+              }));
+              void saveKnownCloudCache(coachUser.uid);
+            },
+            true,
+          );
+        }
+        setGameResults((prev) => {
+          const map = new Map(prev.map((g) => [g.gameId, g]));
+          map.set(result.gameId, result);
+          return Array.from(map.values()).sort((a, b) => b.endTime - a.endTime);
+        });
+        const counts = await getCounts();
+        setTotalGamesCount(counts.games);
+        setTotalAnalysesCount(counts.analyses);
+        setRequestedReviewGameId(result.gameId);
+        markActivity();
+        setProgress({
+          ...IDLE_PROGRESS,
+          phase: 'done',
+          message: `Game vs ${rec.opponent} ready in Game Review.`,
+          totalGames: 1,
+          currentGameIndex: 1,
+          percent: 100,
+        });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setProgress((prev) => ({
+            ...prev,
+            phase: 'cancelled',
+            message: 'Opening the game was cancelled.',
+          }));
+          return;
+        }
+        setError({
+          title: 'Could not open that game',
+          message: err instanceof Error ? err.message : 'Unexpected error.',
+        });
+        setProgress(IDLE_PROGRESS);
+      } finally {
+        setArchiveOpeningGameId(null);
+        if (controller && abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+      }
+    },
+    [
+      archiveOpeningGameId,
+      coachUser,
+      gameResults,
+      isAnalyzing,
+      markActivity,
+      pushOrQueue,
+      saveKnownCloudCache,
+    ],
+  );
+
+  // Offline pins: a pinned game stays on the device whatever its date.
+  // Pinning a game that is not cached yet fetches + stores it (game and
+  // analysis) so the pin actually keeps something offline; the pin itself
+  // is recorded even if that fetch fails, and the game loads on open.
+  const handleToggleArchivePin = useCallback(
+    async (hit: ArchiveSearchHit) => {
+      const next = new Set(pinnedGameIds);
+      if (next.has(hit.gameId)) {
+        next.delete(hit.gameId);
+      } else {
+        next.add(hit.gameId);
+        try {
+          const rec = await getGameRecord(hit.gameId);
+          if (!rec) {
+            const fetched = await fetchGames([hit.gameId]);
+            if (fetched.ok) {
+              const game = fetched.data.games.find((g) => g.gameId === hit.gameId);
+              if (game) {
+                await saveGameRecord(game);
+                setStoredGames((prev) => ({ ...prev, [game.gameId]: toGameHeader(game) }));
+              }
+              const analysis = fetched.data.analyses.find((a) => a.gameId === hit.gameId);
+              if (analysis) {
+                await saveAnalysisResult(analysis);
+                setGameResults((prev) => {
+                  const map = new Map(prev.map((g) => [g.gameId, g]));
+                  map.set(analysis.gameId, analysis);
+                  return Array.from(map.values()).sort((a, b) => b.endTime - a.endTime);
+                });
+              }
+              const counts = await getCounts();
+              setTotalGamesCount(counts.games);
+              setTotalAnalysesCount(counts.analyses);
+            }
+          }
+        } catch {
+          // Pin still applies; the game will be fetched when opened.
+        }
+      }
+      setPinnedGameIdsState(next);
+      await setPinnedGameIds([...next]);
+    },
+    [pinnedGameIds],
+  );
+
+  const handleClearPinnedGames = useCallback(async () => {
+    setPinnedGameIdsState(new Set());
+    await setPinnedGameIds([]);
+    await ensureLocalCache();
+  }, []);
+
+  // Offline window choice (Settings): widening pulls the extra months
+  // down first, then the cache is trimmed to the new window; narrowing
+  // just trims. Page offsets shift when the library grows, so the loaded
+  // page counter resets and "Load more" starts from the top again
+  // (merging is deduped by gameId).
+  const handleOfflineWindowChange = useCallback(
+    async (days: number) => {
+      if (days === offlineWindowDays || cacheWindowBusy) return;
+      setOfflineWindowDaysState(days);
+      await setOfflineWindowDays(days);
+      setCacheWindowBusy(true);
+      try {
+        if (days > offlineWindowDays) {
+          await fillCacheWindow(days);
+        }
+        await ensureLocalCache(days);
+        setLibraryPagesLoaded(0);
+        const counts = await getCounts();
+        setTotalGamesCount(counts.games);
+        setTotalAnalysesCount(counts.analyses);
+      } finally {
+        setCacheWindowBusy(false);
+      }
+    },
+    [cacheWindowBusy, offlineWindowDays],
   );
 
   // Instant post-game flow: jump straight to the latest newly synced game in Game Review
@@ -3969,6 +4256,19 @@ export default function App() {
               />
             )}
 
+            {/* Archive search: the full Supabase library, not just the
+                locally cached window. Above the By game / Mistakes toggle
+                so it is the first thing in Review. */}
+            <ArchiveSearchPanel
+              isSignedIn={coachUser !== null}
+              isOnline={typeof navigator === 'undefined' ? true : navigator.onLine}
+              totalGamesCount={Math.max(cloudStatus.cloudGamesCount, totalGamesCount)}
+              pinnedIds={pinnedGameIds}
+              openingGameId={archiveOpeningGameId}
+              onTogglePin={(hit) => void handleToggleArchivePin(hit)}
+              onOpenGame={(gameId) => void handleOpenArchiveGame(gameId)}
+            />
+
             {/* Review view toggle */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div
@@ -4243,6 +4543,11 @@ export default function App() {
             onResetArchiveCursor={handleResetArchiveCursor}
             batchWorkerChoice={batchWorkerChoice}
             onBatchWorkerChoiceChange={handleBatchWorkerChoiceChange}
+            offlineWindowDays={offlineWindowDays}
+            onOfflineWindowChange={(days) => void handleOfflineWindowChange(days)}
+            offlineWindowBusy={cacheWindowBusy}
+            pinnedGamesCount={pinnedGameIds.size}
+            onClearPinnedGames={() => void handleClearPinnedGames()}
             onAnalyzeArchivedBatch={handleAnalyzeArchivedBatch}
             onAnalyzeSupabaseBatch={handleAnalyzeSupabaseBatch}
             onExportData={handleExportData}

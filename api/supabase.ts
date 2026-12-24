@@ -25,6 +25,15 @@
  *                   uploads the analyses. The server computes the
  *                   difference from id-only pages, so no PGN is ever
  *                   returned by this action.
+ * - search-games:   `{ opponent?, from?, to?, timeClass?, result?,
+ *                   opening?, sort?: 'newest'|'oldest', limit?, offset? }`
+ *                   → one page (max 50) of game HEADER rows matching the
+ *                   filters, plus `hasAnalysis` per row and `hasMore` /
+ *                   `nextOffset`. Headers only — never PGNs. Used by the
+ *                   Review tab's "Search archive" (the full 8,318-game
+ *                   library is searchable even though only ~150 games are
+ *                   cached locally). Tapping a result fetches that one
+ *                   game + analysis with fetch-games.
  * - fetch-recent:   `{ limit?, offset? }` → most recent games + analyses,
  *                   default limit 100, max 500.
  * - push-game:      `{ game }` → upsert one game row (minimal shape check).
@@ -66,6 +75,36 @@ interface HttpResponseLike extends AuthResponseLike {
 const DELTA_MAX = 500;
 const RECENT_DEFAULT_LIMIT = 100;
 const RECENT_MAX_LIMIT = 500;
+const SEARCH_DEFAULT_LIMIT = 20;
+const SEARCH_MAX_LIMIT = 50;
+const VALID_TIME_CLASSES = ['bullet', 'blitz', 'rapid', 'daily'];
+const VALID_RESULTS = ['win', 'loss', 'draw'];
+
+/**
+ * Strip PostgREST pattern metacharacters from a user search term so a
+ * search string can never change the shape of the query (a literal `%`,
+ * `_`, `*`, backslash, comma or paren in a name is dropped, not
+ * interpreted). Terms are also capped at 64 chars.
+ */
+function sanitizeSearchTerm(raw: unknown, maxLen = 64): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[%_*\\,()]/g, '').trim().slice(0, maxLen);
+}
+
+/**
+ * Parse a search date (`YYYY-MM-DD` or any ISO string the client sends)
+ * to an ISO timestamp: start of day, or end of day when `endOfDay` is
+ * true (so a `to` date is inclusive). Returns null for empty/invalid input.
+ */
+function parseSearchDate(raw: unknown, endOfDay: boolean): string | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const s = raw.trim();
+  const ms = /^\d{4}-\d{2}-\d{2}$/.test(s)
+    ? Date.parse(`${s}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}Z`)
+    : Date.parse(s);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
@@ -533,6 +572,103 @@ export default async function handler(
         total: unanalyzed.length,
         hasMore: offset + page.length < unanalyzed.length,
         nextOffset: offset + page.length,
+        serverNow,
+      });
+      return;
+    }
+
+    if (action === 'search-games') {
+      // Archive search: headers only, paginated, never PGNs. Every
+      // filter is ANDed; opponent/opening are case-insensitive partial
+      // matches. The `or=` opening clause searches both the opening
+      // name and the ECO code.
+      const opponent = sanitizeSearchTerm(body.opponent);
+      const opening = sanitizeSearchTerm(body.opening);
+      const timeClass = asString(body.timeClass);
+      const result = asString(body.result);
+      const sort = asString(body.sort) ?? 'newest';
+      if (timeClass !== null && !VALID_TIME_CLASSES.includes(timeClass)) {
+        res.status(400).json({ error: 'search-games: timeClass must be bullet, blitz, rapid or daily.' });
+        return;
+      }
+      if (result !== null && !VALID_RESULTS.includes(result)) {
+        res.status(400).json({ error: 'search-games: result must be win, loss or draw.' });
+        return;
+      }
+      if (sort !== 'newest' && sort !== 'oldest') {
+        res.status(400).json({ error: "search-games: sort must be 'newest' or 'oldest'." });
+        return;
+      }
+      const fromRaw = pick(body, 'from', 'dateFrom');
+      const toRaw = pick(body, 'to', 'dateTo');
+      const fromIso = parseSearchDate(fromRaw, false);
+      const toIso = parseSearchDate(toRaw, true);
+      if (fromRaw !== undefined && fromIso === null) {
+        res.status(400).json({ error: 'search-games: from must be a valid date (YYYY-MM-DD).' });
+        return;
+      }
+      if (toRaw !== undefined && toIso === null) {
+        res.status(400).json({ error: 'search-games: to must be a valid date (YYYY-MM-DD).' });
+        return;
+      }
+      const limit = clampLimit(body.limit, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT);
+      const offset = clampOffset(body.offset);
+      const parts = [`user_id=eq.${encodeURIComponent(uid)}`];
+      if (opponent) {
+        parts.push(`opponent=ilike.*${encodeURIComponent(opponent)}*`);
+      }
+      if (fromIso) parts.push(`played_at=gte.${encodeURIComponent(fromIso)}`);
+      if (toIso) parts.push(`played_at=lte.${encodeURIComponent(toIso)}`);
+      if (timeClass) parts.push(`time_class=eq.${encodeURIComponent(timeClass)}`);
+      if (result) parts.push(`result=eq.${encodeURIComponent(result)}`);
+      if (opening) {
+        parts.push(
+          `or=(opening.ilike.*${encodeURIComponent(opening)}*,opening_eco.ilike.${encodeURIComponent(opening)}*)`,
+        );
+      }
+      const order = sort === 'oldest' ? 'played_at.asc' : 'played_at.desc';
+      const rows = await sbGet(
+        'games',
+        `${parts.join('&')}&select=id,played_at,opponent,opponent_rating,user_rating,result,time_class,opening,opening_eco&order=${order}&limit=${limit}&offset=${offset}`,
+      );
+      // Whether each returned game has an analysis row (id-only lookup).
+      const ids = rows
+        .map((r) => r.id)
+        .filter((v): v is string => typeof v === 'string' && v.length > 0);
+      const analysed = new Set<string>();
+      if (ids.length > 0) {
+        const list = ids.map((id) => encodeURIComponent(id)).join(',');
+        const arows = await sbGet(
+          'analyses',
+          `user_id=eq.${encodeURIComponent(uid)}&game_id=in.(${list})&select=game_id&limit=${SEARCH_MAX_LIMIT}`,
+        );
+        for (const r of arows) {
+          if (typeof r.game_id === 'string') analysed.add(r.game_id);
+        }
+      }
+      const games = rows.map((row) => {
+        const id = typeof row.id === 'string' ? row.id : '';
+        const endTime = epochSec(row.played_at);
+        return {
+          gameId: id,
+          id,
+          playedAt: typeof row.played_at === 'string' ? row.played_at : null,
+          endTime,
+          date: endTime > 0 ? new Date(endTime * 1000).toISOString().slice(0, 10) : '',
+          opponent: asString(row.opponent) ?? '',
+          opponentRating: asNumber(row.opponent_rating) ?? 0,
+          userRating: asNumber(row.user_rating) ?? 0,
+          result: row.result === 'win' || row.result === 'loss' ? row.result : 'draw',
+          timeClass: asString(row.time_class) ?? 'rapid',
+          opening: asString(row.opening) ?? '',
+          ecoCode: asString(row.opening_eco) ?? '',
+          hasAnalysis: analysed.has(id),
+        };
+      });
+      res.status(200).json({
+        games,
+        hasMore: rows.length === limit,
+        nextOffset: offset + rows.length,
         serverNow,
       });
       return;

@@ -83,6 +83,14 @@ interface SettingsTabProps {
   onResetArchiveCursor: () => Promise<void>;
   batchWorkerChoice: BatchWorkerChoice;
   onBatchWorkerChoiceChange: (value: BatchWorkerChoice) => void;
+  /** Offline cache window in days (90 / 180 / 365) — see supabaseSync. */
+  offlineWindowDays: number;
+  onOfflineWindowChange: (days: number) => void;
+  /** True while a window widening is downloading the extra months. */
+  offlineWindowBusy: boolean;
+  /** Games pinned for offline access (exempt from pruning). */
+  pinnedGamesCount: number;
+  onClearPinnedGames: () => void;
   onAnalyzeArchivedBatch: (batchLimit: number | null) => Promise<void>;
   onAnalyzeSupabaseBatch: (batchLimit: number | null) => Promise<void>;
   onExportData: () => Promise<void>;
@@ -144,6 +152,11 @@ export function SettingsTab({
   onResetArchiveCursor,
   batchWorkerChoice,
   onBatchWorkerChoiceChange,
+  offlineWindowDays,
+  onOfflineWindowChange,
+  offlineWindowBusy,
+  pinnedGamesCount,
+  onClearPinnedGames,
   onAnalyzeArchivedBatch,
   onAnalyzeSupabaseBatch,
   onExportData,
@@ -499,6 +512,49 @@ export function SettingsTab({
               free for the UI, max 6). Lower it to 1–2 if the laptop gets hot or feels
               slow — it only changes how many games run at once, never the analysis itself.
             </p>
+          </div>
+
+          {/* Offline access: how much of the library this device keeps
+              for flights / no signal. The full library always lives in
+              Supabase and is searchable from Review; the window only
+              decides what is stored locally. Pinned games (saved from
+              Review search results) are exempt from pruning whatever
+              their date. Widening downloads the extra months once. */}
+          <div className="rounded-lg bg-[#FAF9F7] border border-[#E5E5E0] px-3 py-2.5 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-[#14171A]">Offline access</span>
+              <select
+                aria-label="Offline games window"
+                value={String(offlineWindowDays)}
+                disabled={offlineWindowBusy}
+                onChange={(e) => onOfflineWindowChange(Number(e.target.value))}
+                className="h-7 px-2 rounded-md bg-white border border-[#D1D5DB] text-xs text-[#14171A] disabled:opacity-50"
+              >
+                <option value="90">Last 3 months</option>
+                <option value="180">Last 6 months</option>
+                <option value="365">Last 12 months</option>
+              </select>
+            </div>
+            <p className="text-[11px] text-[#6B7280]">
+              {offlineWindowBusy
+                ? 'Downloading the extra months for offline use…'
+                : 'Only games in this window are stored on this device. A wider window means more storage and a slower first sync — the archive search in Review still reaches every game while you are online.'}
+            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[#374151] tabular-nums">
+                <strong>{pinnedGamesCount}</strong>{' '}
+                {pinnedGamesCount === 1 ? 'game' : 'games'} pinned for offline access
+              </span>
+              {pinnedGamesCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void onClearPinnedGames()}
+                  className="px-2 py-1 text-[11px] font-medium text-[#6B7280] hover:text-[#14171A] cursor-pointer"
+                >
+                  Clear pins
+                </button>
+              )}
+            </div>
           </div>
 
           {unanalyzedArchivedCount > 0 && (

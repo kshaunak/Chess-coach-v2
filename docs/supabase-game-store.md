@@ -206,6 +206,63 @@ How Shaunak runs it:
    analysing. Stop anytime and resume later from the same box — nothing
    is lost and nothing is analysed twice.
 
+## Searching the archive + the offline balance
+
+The Review tab's "By game" list only ever shows games stored locally —
+the rolling offline window (below). Everything older is still in
+Supabase, and **Review → Search archive** is the path to it.
+
+**How search works**
+
+- Server: `POST /api/supabase` action `search-games`
+  (`api/supabase.ts`), Firebase-authenticated and uid-scoped like every
+  other action. Filters: opponent (case-insensitive partial match), date
+  from/to, time class, result, opening name or ECO code; sort newest- or
+  oldest-first; paginated, max 50 headers per page. It returns game
+  headers only (id, date, opponent, ratings, result, time class,
+  opening) plus a `hasAnalysis` flag per row — **never PGNs** — so a
+  search can never download the whole library.
+- Client: `searchArchiveGames()` in `src/services/supabaseSync.ts`, and
+  `src/components/ArchiveSearchPanel.tsx` in Review (debounced 400 ms,
+  online-only with a clear "needs internet" state when offline). Tapping
+  a result fetches that one game + its analysis with the existing
+  `fetch-games` proxy (`App.handleOpenArchiveGame`) and opens it in the
+  review board exactly like a local game. A result with no analysis is
+  analysed on the spot in the browser (single engine, same path as
+  "review last game") and the finished analysis is uploaded to Supabase.
+- Example: to find the first game ever played, open Review → Search
+  archive → sort **Oldest first** (or type the opponent and a 2015 date
+  range). The first row is 14 Oct 2015 vs saptarshipatnaik; tapping it
+  opens the board with its analysis.
+
+**The offline balance (window + pins)**
+
+The device does not keep the whole library: 8,318 games with PGNs and
+full evals would be slow to hydrate and heavy on storage, especially on
+a phone. Instead it keeps a rolling window for offline use (a flight, no
+signal), and the archive search covers everything else while online:
+
+- **Offline window** — Settings → Offline access: Last 3 months
+  (default), 6 months, or 12 months. Widening the window pages
+  `fetch-recent` down from Supabase until the cache reaches back that
+  far (`fillCacheWindow` in `src/services/supabaseSync.ts`); narrowing
+  just prunes. The delta sync trims to the chosen window after every
+  sync (`ensureLocalCache`). Cost of a wider window: more IndexedDB
+  storage and a slower first sync — the default stays 3 months so
+  nothing gets heavier unless Shaunak changes it.
+- **Pins** — any game (from search results) can be pinned with "Save
+  offline". Pinned ids live in IndexedDB meta (`pinned_game_ids`,
+  `src/services/db.ts`) and `pruneGamesOlderThan` skips them whatever
+  their date, so a few chosen old games stay available offline without
+  widening the whole window. Pinning a game that is not cached yet
+  fetches + stores it first. Clear all pins from Settings → Offline
+  access; unpinned games outside the window are pruned on the next sync.
+- **On a flight:** the cached window + pinned games open and review
+  fully offline (analysis, drills, coach explanations already saved).
+  Archive search, opening an uncached old game, and the coach chat need
+  internet. Nothing is lost when the cache is pruned — it all
+  re-downloads from Supabase on the next sync.
+
 ## Daily Chess.com cron (brief)
 
 Once a day, a Vercel Cron job fetches the user's new Chess.com archive
