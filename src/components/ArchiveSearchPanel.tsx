@@ -74,11 +74,41 @@ export function ArchiveSearchPanel({
   const [error, setError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
   const requestIdRef = useRef(0);
+  // The filter signature of the last search that completed successfully.
+  // The debounced effect re-runs whenever its deps change — including
+  // when isOnline flips back after a network blip, which re-creates
+  // runSearch — and without this guard it would re-fire an identical
+  // search and briefly replace the shown results with a spinner. Results
+  // stay put until the query itself changes.
+  const lastSearchKeyRef = useRef<string | null>(null);
+  // Abort the in-flight search when a newer one starts, so a stale
+  // response can never land after the current one (the requestId guard
+  // below is the second line of defence).
+  const abortRef = useRef<AbortController | null>(null);
+
+  const searchKey = useCallback(() => {
+    return JSON.stringify({
+      opponent: opponent.trim(),
+      opening: opening.trim(),
+      from,
+      to,
+      timeClass,
+      result,
+      sort,
+    });
+  }, [opponent, opening, from, to, timeClass, result, sort]);
 
   const runSearch = useCallback(
     async (offset: number, append: boolean) => {
       if (!isSignedIn || !isOnline) return;
+      // A re-run with unchanged filters (e.g. the effect firing again
+      // after an online flap) must not disturb the shown results.
+      const key = searchKey();
+      if (!append && offset === 0 && key === lastSearchKeyRef.current) return;
       const requestId = ++requestIdRef.current;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
       if (append) setLoadingMore(true);
       else setLoading(true);
       setError(null);
@@ -94,6 +124,7 @@ export function ArchiveSearchPanel({
         },
         PAGE_SIZE,
         offset,
+        controller.signal,
       );
       // A newer search has superseded this one; drop its results.
       if (requestId !== requestIdRef.current) return;
@@ -103,21 +134,30 @@ export function ArchiveSearchPanel({
         setError(res.error.message);
         return;
       }
+      lastSearchKeyRef.current = key;
       setResults((prev) => (append ? [...prev, ...res.data.games] : res.data.games));
       setHasMore(res.data.hasMore);
       setNextOffset(res.data.nextOffset);
       setHasSearched(true);
     },
-    [isSignedIn, isOnline, opponent, opening, from, to, timeClass, result, sort],
+    [isSignedIn, isOnline, opponent, opening, from, to, timeClass, result, sort, searchKey],
   );
 
   // Debounced search: runs on mount (whole library, newest first) and
   // 400 ms after any filter change.
   useEffect(() => {
-    if (!isSignedIn || !isOnline) {
+    if (!isSignedIn) {
       setResults([]);
       setHasMore(false);
       setHasSearched(false);
+      return;
+    }
+    if (!isOnline) {
+      // Keep the last results on screen while offline: a network flap
+      // must not wipe the list (the search re-fires with the same
+      // filters when the connection returns, and the identical-query
+      // guard in runSearch makes that re-fire a no-op). The offline
+      // note below explains search needs internet.
       return;
     }
     const timer = window.setTimeout(() => {

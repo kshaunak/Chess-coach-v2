@@ -305,6 +305,12 @@ export class StockfishEngineWorker {
       let settled = false;
       let latestExact: ParsedInfoLine | null = null;
       let latestAny: ParsedInfoLine | null = null;
+      // Deepest info line that actually carries a PV. A bound line
+      // (upperbound/lowerbound) has a score but no PV — resolving the
+      // search timer from one manufactures a result with bestMoveUci
+      // null, which the drill enrich reads as "Stockfish could not find
+      // the best move" on first open of a cold worker.
+      let latestWithPv: ParsedInfoLine | null = null;
       const activeWorker = this.worker;
 
       const cleanup = () => {
@@ -346,6 +352,9 @@ export class StockfishEngineWorker {
             if (!parsed.isBound && (!latestExact || parsed.depth >= latestExact.depth)) {
               latestExact = parsed;
             }
+            if (parsed.pv.length > 0 && (!latestWithPv || parsed.depth >= latestWithPv.depth)) {
+              latestWithPv = parsed;
+            }
           }
           return;
         }
@@ -378,7 +387,12 @@ export class StockfishEngineWorker {
         settled = true;
         cleanup();
         this.send('stop');
-        const chosen = latestExact ?? latestAny;
+        // Only salvage a partial result when some info line carried a
+        // PV: without one there is no best move to report, and resolving
+        // with bestMoveUci null would be read downstream as "Stockfish
+        // could not find the best move". A timeout with no PV is a
+        // failure, not a result — callers retry or report it honestly.
+        const chosen = latestWithPv;
         if (chosen) {
           resolve({
             scoreCp: chosen.scoreCp,

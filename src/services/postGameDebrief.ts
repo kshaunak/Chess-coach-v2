@@ -59,7 +59,12 @@ export function buildPostGameDebrief(game: GameAnalysisResult): PostGameDebrief 
   let rememberReason: string | null = null;
   if (moveToRemember) {
     if (isMissedWin(moveToRemember)) {
-      rememberReason = `You had a winning move here and missed it — ${formatMoveLabel(moveToRemember.moveNumber, moveToRemember.playerColor, moveToRemember.bestMoveSan)} wins on the spot.`;
+      // Cloud-loaded moves carry no bestMoveSan (the server stores only
+      // ply/SAN/evals): never render "19... undefined" — drop the move
+      // label when it is missing instead of interpolating it.
+      rememberReason = moveToRemember.bestMoveSan
+        ? `You had a winning move here and missed it — ${formatMoveLabel(moveToRemember.moveNumber, moveToRemember.playerColor, moveToRemember.bestMoveSan)} wins on the spot.`
+        : 'You had a winning move here and missed it.';
     } else if (moveToRemember.classification === 'blunder') {
       rememberReason = `This one move swung the game by ${formatEvalCp(moveToRemember.evalDrop)} — from ${formatEvalCp(moveToRemember.evalBeforeCp)} to ${formatEvalCp(moveToRemember.evalAfterCp)}.`;
     } else {

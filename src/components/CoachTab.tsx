@@ -11,6 +11,7 @@ import {
 } from '../services/archiveSummary.ts';
 import { WeeklyPrescriptionPanel } from './WeeklyPrescriptionPanel.tsx';
 import { TiltCoachPanel } from './TiltCoachPanel.tsx';
+import { MarkdownText } from '../utils/markdown.tsx';
 
 interface CoachTabProps {
   messages: ChatMessage[];
@@ -287,7 +288,11 @@ export function CoachTab({
                     FEN: {msg.fen}
                   </div>
                 )}
-                <div className="whitespace-pre-line">{msg.content}</div>
+                {msg.role === 'assistant' ? (
+                  <MarkdownText text={msg.content} />
+                ) : (
+                  <div className="whitespace-pre-line">{msg.content}</div>
+                )}
                 {msg.engineLines && msg.engineLines.length > 0 && (
                   <div className="pt-2 border-t border-current/15 space-y-1 text-[11px] font-mono">
                     <div className="font-sans font-semibold opacity-80">

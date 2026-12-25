@@ -98,14 +98,23 @@ const VALID_TIME_CLASSES = ['bullet', 'blitz', 'rapid', 'daily'];
 const VALID_RESULTS = ['win', 'loss', 'draw'];
 
 /**
- * Strip PostgREST pattern metacharacters from a user search term so a
- * search string can never change the shape of the query (a literal `%`,
- * `_`, `*`, backslash, comma or paren in a name is dropped, not
- * interpreted). Terms are also capped at 64 chars.
+ * Escape PostgREST/SQL LIKE pattern metacharacters in a user search term so
+ * a search string can never change the shape of the query — a literal `_`
+ * in a username (e.g. "Maman_207134") must match itself, not act as a
+ * single-character wildcard, and a literal `%` must never widen the match.
+ * Backslash is the LIKE escape character, so `\` itself is escaped first.
+ * PostgREST-structural characters (`,`, `(`, `)`, `*`) stay stripped: a
+ * comma or paren would break the `or=` / `in.()` query syntax, and `*` is
+ * PostgREST's own wildcard. Terms are capped at 64 chars before escaping,
+ * so an escape sequence is never cut in half by the cap.
  */
 function sanitizeSearchTerm(raw: unknown, maxLen = 64): string {
   if (typeof raw !== 'string') return '';
-  return raw.replace(/[%_*\\,()]/g, '').trim().slice(0, maxLen);
+  const trimmed = raw.trim().slice(0, maxLen);
+  return trimmed
+    .replace(/\\/g, '\\\\')
+    .replace(/[%_]/g, (ch) => `\\${ch}`)
+    .replace(/[,()*]/g, '');
 }
 
 /**

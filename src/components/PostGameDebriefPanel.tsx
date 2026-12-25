@@ -85,11 +85,17 @@ export function PostGameDebriefPanel({ game, onDrillMove, onGoToTrain }: PostGam
                   {formatEvalCp(turningPoint.evalBeforeCp)} → {formatEvalCp(turningPoint.evalAfterCp)}
                 </p>
                 <p className="text-xs text-white/70 leading-relaxed">
-                  Best was{' '}
-                  <span className="text-white font-medium">
-                    {formatMoveLabel(turningPoint.moveNumber, turningPoint.playerColor, turningPoint.bestMoveSan)}
-                  </span>
-                  .
+                  {turningPoint.bestMoveSan ? (
+                    <>
+                      Best was{' '}
+                      <span className="text-white font-medium">
+                        {formatMoveLabel(turningPoint.moveNumber, turningPoint.playerColor, turningPoint.bestMoveSan)}
+                      </span>
+                      .
+                    </>
+                  ) : (
+                    'The best move is not stored for this game — drill it in Train to find it.'
+                  )}
                 </p>
               </>
             )}
@@ -103,9 +109,15 @@ export function PostGameDebriefPanel({ game, onDrillMove, onGoToTrain }: PostGam
             {moveToRemember && (
               <>
                 <p className="text-sm font-semibold">
-                  {formatMoveLabel(moveToRemember.moveNumber, moveToRemember.playerColor, moveToRemember.playedMoveSan)}
-                  {' → '}
-                  {formatMoveLabel(moveToRemember.moveNumber, moveToRemember.playerColor, moveToRemember.bestMoveSan)}
+                  {moveToRemember.bestMoveSan ? (
+                    <>
+                      {formatMoveLabel(moveToRemember.moveNumber, moveToRemember.playerColor, moveToRemember.playedMoveSan)}
+                      {' → '}
+                      {formatMoveLabel(moveToRemember.moveNumber, moveToRemember.playerColor, moveToRemember.bestMoveSan)}
+                    </>
+                  ) : (
+                    formatMoveLabel(moveToRemember.moveNumber, moveToRemember.playerColor, moveToRemember.playedMoveSan)
+                  )}
                 </p>
                 <p className="text-xs text-white/70 leading-relaxed">{debrief.rememberReason}</p>
               </>

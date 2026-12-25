@@ -527,8 +527,12 @@ export function PersonalLessonsPanel({ archive }: { archive?: ArchiveSummary | n
                       {example.opponent} ({example.gameDate})
                     </div>
                     <p className="text-[#374151] leading-relaxed">
-                      You played <strong>{example.playedMoveSan}</strong> ({formatDropCp(example.evalDrop)}).{' '}
-                      Best was <strong>{example.bestMoveSan}</strong> — the green arrow.
+                      You played <strong>{example.playedMoveSan}</strong> ({formatDropCp(example.evalDrop)}).
+                      {example.bestMoveSan ? (
+                        <>
+                          {' '}Best was <strong>{example.bestMoveSan}</strong> — the green arrow.
+                        </>
+                      ) : null}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 pt-1">

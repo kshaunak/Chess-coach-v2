@@ -16,6 +16,7 @@ import {
   type ArchiveSummary,
 } from '../services/archiveSummary.ts';
 import { isStaleCoachSummary } from '../services/archiveCoachProfile.ts';
+import { MarkdownText } from '../utils/markdown.tsx';
 
 interface ProfileTabProps {
   profile: ProfileAnalytics;
@@ -422,9 +423,11 @@ export function ProfileTab({
           )}
           {coachSummary ? (
             <>
-              <p className="mt-3 text-sm leading-relaxed text-[#1F2937]">
-                {coachSummary.summary.split(/(?<=[.!?])\s+/).slice(0, 2).join(' ')}
-              </p>
+              <div className="mt-3 text-sm leading-relaxed text-[#1F2937]">
+                <MarkdownText
+                  text={coachSummary.summary.split(/(?<=[.!?])\s+/).slice(0, 2).join(' ')}
+                />
+              </div>
               <p className="mt-2 text-xs text-[#5C6470]">
                 Next action: work the one focus above in Train, then follow the weekly plan in Plan.
               </p>
