@@ -1343,24 +1343,59 @@ export function OpeningRepertoireTrainer({
   // The drill cannot start while a leak's fix is still being computed:
   // the board waits for the correction (or its honest "no fix" note)
   // so the run never teaches the old move by accident.
+  // Fresh game vs bot: a free game from the starting position, with no
+  // repertoire line. Null when the bot game belongs to a line (or
+  // there is no bot game). The value is the colour you play.
+  const [freshBotColor, setFreshBotColor] = useState<PlayerColor | null>(null);
+  /** Colour chooser for a fresh game, opened from the top bar. */
+  const [freshChooserOpen, setFreshChooserOpen] = useState(false);
+  /** Synthetic line for a fresh bot game: no moves, no leak — the bot
+      game starts from the starting position and any legal move is
+      accepted. drillLine falls back to it, so the whole bot-game UI
+      (board, eval bar, Restart/End, bot engine) works unchanged;
+      quiz code never sees it, because a fresh game always runs in
+      bot mode. */
+  const freshLine: RepertoireLine | null = useMemo(
+    () =>
+      freshBotColor
+        ? {
+            id: `fresh::${freshBotColor}`,
+            color: freshBotColor,
+            opening: 'Fresh game',
+            moves: [],
+            moveSignature: '',
+            games: 0,
+            scorePct: 0,
+            avgEvalAfter10Cp: null,
+            exampleGameIds: [],
+          }
+        : null,
+    [freshBotColor],
+  );
+
   const drillReady =
     movesStatus === 'ready' &&
     (!activeLine?.leakMove || correction?.status !== 'loading');
   const drillLine = useMemo(
     () =>
-      activeLine && drillReady
+      freshLine ??
+      (activeLine && drillReady
         ? { ...activeLine, moves: drillMoves }
-        : null,
-    [activeLine, drillReady, drillMoves],
+        : null),
+    [freshLine, activeLine, drillReady, drillMoves],
   );
+  // A fresh game needs no line moves: the board is ready immediately,
+  // even while the selected line's moves are still loading.
   const boardState: 'loading' | 'unavailable' | 'correcting' | 'ready' =
-    movesStatus === 'loading'
-      ? 'loading'
-      : movesStatus === 'unavailable'
-        ? 'unavailable'
-        : activeLine?.leakMove && correction?.status === 'loading'
-          ? 'correcting'
-          : 'ready';
+    freshBotColor
+      ? 'ready'
+      : movesStatus === 'loading'
+        ? 'loading'
+        : movesStatus === 'unavailable'
+          ? 'unavailable'
+          : activeLine?.leakMove && correction?.status === 'loading'
+            ? 'correcting'
+            : 'ready';
 
   // Lines whose example-game fetch is currently in flight, by line id.
   // A fetch is never abandoned: the sign-in cloud sync re-creates the
@@ -1548,10 +1583,33 @@ export function OpeningRepertoireTrainer({
       botGameRef.current += 1;
       setBotThinking(false);
       setDrillMode(mode);
+      if (mode === 'quiz') setFreshBotColor(null);
       if (mode === 'bot') resetBotGame();
     },
     [drillMode, resetBotGame],
   );
+
+  /** Start a fresh game vs the bot from the starting position, playing
+      the given colour. No line, no leak, no quiz — just a free game.
+      The bot moves first when you play Black (see the bot effect). */
+  const startFreshBotGame = useCallback(
+    (colour: PlayerColor) => {
+      botGameRef.current += 1;
+      setBotThinking(false);
+      setFreshChooserOpen(false);
+      setFreshBotColor(colour);
+      setDrillMode('bot');
+      resetBotGame();
+    },
+    [resetBotGame],
+  );
+
+  /** Pick a line from the list: a fresh game (if one is running) ends
+      and the line takes over the board. */
+  const handleSelectLine = useCallback((lineId: string) => {
+    setFreshBotColor(null);
+    setSelectedLineId(lineId);
+  }, []);
 
   const handleSetBotElo = useCallback((elo: BotElo) => {
     setBotElo(elo);
@@ -1570,10 +1628,14 @@ export function OpeningRepertoireTrainer({
   }, [drillLine, resetLine]);
 
   // A new line means a new bot game — the old game's moves belong to
-  // the old opening.
+  // the old opening. A fresh game has no line: a selected-line change
+  // behind it (e.g. switching the colour tab) must not wipe the game
+  // in progress. Picking a line clears freshBotColor first
+  // (handleSelectLine), so the reset still runs when a line takes over.
   useEffect(() => {
+    if (freshBotColor) return;
     resetBotGame();
-  }, [selectedLineId, resetBotGame]);
+  }, [selectedLineId, freshBotColor, resetBotGame]);
 
   // Take over an advisor request (first effect): remember it for the
   // session and tell the parent its copy is handled, so a later
@@ -1612,6 +1674,7 @@ export function OpeningRepertoireTrainer({
     setFilter('all');
     setColor(target.color);
     setSelectedLineId(target.id);
+    setFreshBotColor(null);
     setDrillMode('bot');
     resetBotGame();
   }, [activeBotRequest, advisorExistingLine, advisorSyntheticLine, resetBotGame]);
@@ -2101,16 +2164,21 @@ export function OpeningRepertoireTrainer({
 
       playMoveSoundForSan(played.san);
       const ply = botMoves.length + 1;
-      const lineMove = activeLine?.moves[ply - 1];
-      if (lineMove && lineMove.color === drillLine.color) {
-        const isLeakPly = activeLine.leakMove?.ply === ply;
-        const fixSan =
-          isLeakPly && correction?.status === 'ready' ? correction.bestSan : null;
-        const expectedSan = fixSan ?? lineMove.san;
-        setBotOffLine(played.san === expectedSan ? null : { ply, expectedSan });
-      } else {
-        // Past the recorded line: nothing left to be off from.
+      if (freshBotColor) {
+        // A fresh game has no line to be off from.
         setBotOffLine(null);
+      } else {
+        const lineMove = activeLine?.moves[ply - 1];
+        if (lineMove && lineMove.color === drillLine.color) {
+          const isLeakPly = activeLine.leakMove?.ply === ply;
+          const fixSan =
+            isLeakPly && correction?.status === 'ready' ? correction.bestSan : null;
+          const expectedSan = fixSan ?? lineMove.san;
+          setBotOffLine(played.san === expectedSan ? null : { ply, expectedSan });
+        } else {
+          // Past the recorded line: nothing left to be off from.
+          setBotOffLine(null);
+        }
       }
       setBotMoves((prev) => [
         ...prev,
@@ -2136,6 +2204,7 @@ export function OpeningRepertoireTrainer({
       botMoves.length,
       activeLine,
       correction,
+      freshBotColor,
     ],
   );
 
@@ -2222,6 +2291,9 @@ export function OpeningRepertoireTrainer({
 
   const handleShuffleNext = () => {
     if (visibleLines.length === 0) return;
+    // Shuffling means quizzing a line: a fresh game (if one is
+    // running) ends.
+    setFreshBotColor(null);
     if (visibleLines.length === 1) {
       resetLine(visibleLines[0]);
       return;
@@ -2236,7 +2308,7 @@ export function OpeningRepertoireTrainer({
     if (visibleLines.length === 0) return;
     const idx = visibleLines.findIndex((l) => l.id === activeLine?.id);
     const next = visibleLines[(idx + 1) % visibleLines.length];
-    setSelectedLineId(next.id);
+    handleSelectLine(next.id);
     resetLine(next);
   };
 
@@ -2404,8 +2476,55 @@ export function OpeningRepertoireTrainer({
             <Shuffle size={12} />
             Shuffle
           </button>
+          <button
+            type="button"
+            onClick={() => setFreshChooserOpen((v) => !v)}
+            aria-expanded={freshChooserOpen}
+            className="h-8 px-2.5 inline-flex items-center gap-1.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
+          >
+            <Bot size={12} />
+            Fresh game vs bot
+          </button>
         </div>
       </section>
+
+      {/* Fresh game vs bot: a free game from the starting position —
+          no line, no leak. Pick a colour to start; the strength
+          picker in the drill view sets the bot's strength. */}
+      {freshChooserOpen && (
+        <section className="bg-white border border-[#E5E5E0] rounded-xl p-4 flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-[#14171A]">
+            <Bot size={15} />
+            Fresh game vs bot
+          </div>
+          <p className="text-xs text-[#5C6470]">
+            A free game from the starting position — no line, no leak. Pick your colour:
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => startFreshBotGame('white')}
+              className="h-8 px-3.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
+            >
+              Play White
+            </button>
+            <button
+              type="button"
+              onClick={() => startFreshBotGame('black')}
+              className="h-8 px-3.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
+            >
+              Play Black
+            </button>
+            <button
+              type="button"
+              onClick={() => setFreshChooserOpen(false)}
+              className="h-8 px-3 rounded-lg border border-[#D1D5DB] bg-white text-xs font-medium text-[#14171A] hover:bg-[#F3F4F6] cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        </section>
+      )}
 
       {visibleLines.length === 0 ? (
         <section className="bg-white border border-[#E5E5E0] rounded-xl py-12 px-6 text-center">
@@ -2486,15 +2605,26 @@ export function OpeningRepertoireTrainer({
                   <>
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
-                    <h3 className="text-sm font-semibold text-[#14171A]">{activeLine.opening}</h3>
+                    <h3 className="text-sm font-semibold text-[#14171A]">
+                      {freshBotColor ? 'Fresh game vs bot' : activeLine.opening}
+                    </h3>
                     <p className="text-xs text-[#5C6470] mt-0.5 tabular-nums">
-                      {activeLine.ecoCode ? `${activeLine.ecoCode} · ` : ''}
-                      {activeLine.games} {activeLine.games === 1 ? 'game' : 'games'} · {activeLine.scorePct}% score
-                      {activeLine.leakMove
-                        ? ` · Slip @ ${activeLine.leakMove.moveNumber}${activeLine.color === 'white' ? '.' : '...'} ${activeLine.leakMove.san}`
-                        : standingEvalLabel
-                          ? ` · ${standingEvalLabel}`
-                          : ''}
+                      {freshBotColor ? (
+                        <>
+                          A free game from the starting position · you play {freshBotColor} ·
+                          no line, no leak
+                        </>
+                      ) : (
+                        <>
+                          {activeLine.ecoCode ? `${activeLine.ecoCode} · ` : ''}
+                          {activeLine.games} {activeLine.games === 1 ? 'game' : 'games'} · {activeLine.scorePct}% score
+                          {activeLine.leakMove
+                            ? ` · Slip @ ${activeLine.leakMove.moveNumber}${activeLine.color === 'white' ? '.' : '...'} ${activeLine.leakMove.san}`
+                            : standingEvalLabel
+                              ? ` · ${standingEvalLabel}`
+                              : ''}
+                        </>
+                      )}
                     </p>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -2585,7 +2715,7 @@ export function OpeningRepertoireTrainer({
                 {/* The fix for this line's slip, from the on-device engine —
                     shown before the drill starts, so you know what you are
                     being asked to change. */}
-                {activeLine.leakMove && correction?.status === 'ready' && (
+                {!freshBotColor && activeLine.leakMove && correction?.status === 'ready' && (
                   <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-3.5 py-2.5 text-xs text-[#14532D] flex items-start gap-2">
                     <Sparkles size={14} className="shrink-0 mt-0.5" />
                     <div>
@@ -2737,7 +2867,7 @@ export function OpeningRepertoireTrainer({
                     )}
                   </div>
                 )}
-                {activeLine.leakMove && correction?.status === 'unavailable' && (
+                {!freshBotColor && activeLine.leakMove && correction?.status === 'unavailable' && (
                   <div className="rounded-lg bg-[#FFFBEB] border border-[#FDE68A] px-3.5 py-2.5 text-xs text-[#92400E] flex items-start justify-between gap-2">
                     <div>
                       <span className="font-semibold">
@@ -2760,7 +2890,7 @@ export function OpeningRepertoireTrainer({
                     </button>
                   </div>
                 )}
-                {activeLine.leakMove && correction?.status === 'none' && (
+                {!freshBotColor && activeLine.leakMove && correction?.status === 'none' && (
                   <div className="rounded-lg bg-[#F0F9FF] border border-[#BAE6FD] px-3.5 py-2.5 text-xs text-[#0C4A6E]">
                     Stockfish checked{' '}
                     {moveLabel(
@@ -2811,7 +2941,7 @@ export function OpeningRepertoireTrainer({
                       options={{
                         id: 'repertoire-trainer-board',
                         position: boardFen,
-                        boardOrientation: activeLine.color,
+                        boardOrientation: drillLine.color,
                         allowDragging:
                           drillMode === 'bot'
                             ? isBotUserTurn && !botThinking && !botOver
@@ -2960,8 +3090,9 @@ export function OpeningRepertoireTrainer({
                           {formatBotMoves(botMoves) || 'No moves played yet.'}
                         </p>
                         <p className="mt-1 text-[11px] opacity-90">
-                          Restart the game to play the line again, or switch back to Quiz to
-                          drill it as played.
+                          {freshBotColor
+                            ? 'Restart the game to play again, or pick a line from the list to play one of your openings.'
+                            : 'Restart the game to play the line again, or switch back to Quiz to drill it as played.'}
                         </p>
                       </div>
                     </div>
@@ -3067,7 +3198,7 @@ export function OpeningRepertoireTrainer({
                 )}
 
                 {/* Opening plan card when matched */}
-                {activePlan && (
+                {!freshBotColor && activePlan && (
                   <div className="rounded-lg bg-[#FAF9F7] border border-[#E5E5E0] p-3.5 text-xs space-y-1.5">
                     <div className="font-semibold text-[#14171A]">{activePlan.label} — Plan</div>
                     <p className="text-[#374151] leading-relaxed">{activePlan.corePlan}</p>
@@ -3094,7 +3225,7 @@ export function OpeningRepertoireTrainer({
             </div>
             <ul className="divide-y divide-[#EFEFEA] max-h-[600px] overflow-y-auto">
               {visibleLines.map((line) => {
-                const isSelected = line.id === activeLine?.id;
+                const isSelected = !freshBotColor && line.id === activeLine?.id;
                 const lineMastery = mastery[line.id];
                 const isMastered =
                   (lineMastery?.consecutivePerfectRuns ?? 0) >= MASTERED_CONSECUTIVE_RUNS;
@@ -3110,7 +3241,7 @@ export function OpeningRepertoireTrainer({
                   <li key={line.id}>
                     <button
                       type="button"
-                      onClick={() => setSelectedLineId(line.id)}
+                      onClick={() => handleSelectLine(line.id)}
                       className={`w-full text-left px-4 py-3 transition-colors cursor-pointer ${
                         isSelected ? 'bg-[#F0FDF4]' : 'hover:bg-[#FAF9F7]'
                       }`}
