@@ -892,9 +892,8 @@ export function GameReviewPanel({
       };
     }
 
-    const bestSan = activeFlaggedMove
-      ? activeFlaggedMove.bestMoveSan
-      : prevEvalEntry?.bestMoveSan ?? null;
+    const bestSan =
+      activeFlaggedMove?.bestMoveSan ?? prevEvalEntry?.bestMoveSan ?? null;
 
     return buildMoveCommentary({
       san: activePlyObj.san,
@@ -1018,6 +1017,13 @@ export function GameReviewPanel({
 
   // Board arrows (clean by default; revealed on Show / Best / Variation / Solved Retry)
   const boardArrows = useMemo(() => {
+    // Cloud-loaded flagged moves carry no from/to squares (the server
+    // stores only SAN + evals), so bestFrom/bestTo/playedFrom/playedTo
+    // are undefined. react-chessboard's Arrows calls `.match` on each
+    // square and throws during render on an undefined one — that crashed
+    // the whole app when a flagged move was shown. Build the list first,
+    // then filter to arrows whose squares are present.
+    const arrows: Array<{ startSquare: string; endSquare: string; color: string }> = (() => {
     if (isRetryingMistake && retryFeedback?.status !== 'solved') {
       return [];
     }
@@ -1077,7 +1083,18 @@ export function GameReviewPanel({
         ];
       }
     }
-    return [];
+      return [];
+    })();
+    // Final guard: never hand react-chessboard an arrow with a missing
+    // square — its Arrows component calls `.match` on each square and
+    // throws during render.
+    return arrows.filter(
+      (a) =>
+        typeof a.startSquare === 'string' &&
+        a.startSquare.length >= 2 &&
+        typeof a.endSquare === 'string' &&
+        a.endSquare.length >= 2,
+    );
   }, [
     activeEvalEntry,
     activeFlaggedMove,
@@ -1709,6 +1726,14 @@ export function GameReviewPanel({
   const flaggedError = flaggedKey ? explainErrors[flaggedKey] ?? null : null;
   const isExplainingFlagged = Boolean(flaggedKey && explainingKey === flaggedKey);
 
+  // Cloud-loaded flagged moves carry no best move (the server stores only
+  // ply/san/evals/label), so "Best:" rendered blank. The eval graph the
+  // panel already has names the best move from the position before the
+  // mistake — the same source the commentary's "Playing X kept..." line
+  // falls back to — so use it when the move itself has none.
+  const flaggedBestMoveSan =
+    activeFlaggedMove?.bestMoveSan ?? prevEvalEntry?.bestMoveSan ?? null;
+
   const playerIsWhite = selectedGame?.playerColor === 'white';
   const playerAccuracy = playerIsWhite ? whiteAccuracy : blackAccuracy;
   const opponentAccuracy = playerIsWhite ? blackAccuracy : whiteAccuracy;
@@ -2226,7 +2251,7 @@ export function GameReviewPanel({
                           </span>
                         ) : (
                           <span className="text-[11px] text-[#6B6761]">
-                            Best: <strong className="font-mono text-[#262522]">{activeFlaggedMove.bestMoveSan}</strong>
+                            Best: <strong className="font-mono text-[#262522]">{flaggedBestMoveSan ?? '—'}</strong>
                           </span>
                         )}
 

@@ -1586,7 +1586,7 @@ export function TrainTab({
                       onSquareClick: onOwnSquareClick,
                       onPieceDrop: onOwnPieceDrop,
                       squareStyles: ownSquareStyles,
-                      arrows:
+                      arrows: (
                         ownFeedback && ownBoardView === 'before'
                           ? ownFeedback.status === 'best'
                             ? [
@@ -1608,7 +1608,14 @@ export function TrainTab({
                                   color: ownFeedback.status === 'good' ? '#0284C7' : '#DC2626',
                                 },
                               ]
-                          : [],
+                          : []
+                      ).filter(
+                        (a) =>
+                          typeof a.startSquare === 'string' &&
+                          a.startSquare.length >= 2 &&
+                          typeof a.endSquare === 'string' &&
+                          a.endSquare.length >= 2,
+                      ),
                       darkSquareStyle: { backgroundColor: boardTheme.dark },
                       lightSquareStyle: { backgroundColor: boardTheme.light },
                       showNotation: true,

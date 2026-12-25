@@ -279,7 +279,16 @@ export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: Op
         color: drillFeedback.status === 'good' ? '#0284C7' : '#DC2626',
       });
     }
-    return list;
+    // Final guard: never hand react-chessboard an arrow with a missing
+    // square — its Arrows component calls `.match` on each square and
+    // throws during render.
+    return list.filter(
+      (a) =>
+        typeof a.startSquare === 'string' &&
+        a.startSquare.length >= 2 &&
+        typeof a.endSquare === 'string' &&
+        a.endSquare.length >= 2,
+    );
   }, [drillFeedback]);
 
   const expandedRow = useMemo(

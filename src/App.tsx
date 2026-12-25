@@ -234,6 +234,7 @@ import {
   SOUND_CHANGE_EVENT,
 } from './utils/soundEffects.ts';
 import { useWakeLock } from './utils/wakeLock.ts';
+import { enrichCloudFlaggedMove } from './utils/cloudMovePosition.ts';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import type {
@@ -3558,7 +3559,24 @@ export default function App() {
           thoughtText !== undefined
             ? thoughtText
             : thoughts[key]?.note || undefined;
-        const result = await requestMoveExplanation(move, noteToSend, undefined, playerContext);
+        // Cloud-loaded flagged moves carry no FEN and no best move (the
+        // server stores only ply/san/evals/label), so the explain payload
+        // built from one fails server validation with 400 "Invalid
+        // explanation request payload." Rebuild the position from the
+        // game PGN and derive the best move on-device first — the same
+        // enrich the drills and the Review inspector already use.
+        // Locally analysed moves already carry both fields and skip this.
+        let moveToExplain = move;
+        if (!move.fenBefore || !move.bestMoveSan) {
+          if (!engineRef.current) {
+            engineRef.current = new StockfishEngineWorker();
+          }
+          const engine = engineRef.current;
+          moveToExplain = await enrichCloudFlaggedMove(move, (fen, depth) =>
+            engine.evaluatePosition(fen, depth),
+          );
+        }
+        const result = await requestMoveExplanation(moveToExplain, noteToSend, undefined, playerContext);
         await saveExplanationRecord(move.gameId, move.ply, result);
 
         const tagRecord: MoveTagRecord = {
