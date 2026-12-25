@@ -1495,12 +1495,16 @@ export default function App() {
       if (filter === 'tactical' && classifyMoveNature(move) !== 'tactical') return false;
       if (filter === 'positional' && classifyMoveNature(move) !== 'positional') return false;
       if (!query) return true;
+      // Cloud-loaded flagged moves carry no bestMoveSan (the server stores
+      // only ply/san/evals/label), and opening/gameDate can be missing too —
+      // guard every field: an unguarded .toLowerCase() here crashed the app
+      // the moment a user typed in the filter box.
       return (
-        move.opponent.toLowerCase().includes(query) ||
-        move.playedMoveSan.toLowerCase().includes(query) ||
-        move.bestMoveSan.toLowerCase().includes(query) ||
-        move.opening.toLowerCase().includes(query) ||
-        move.gameDate.toLowerCase().includes(query)
+        (move.opponent ?? '').toLowerCase().includes(query) ||
+        (move.playedMoveSan ?? '').toLowerCase().includes(query) ||
+        (move.bestMoveSan ?? '').toLowerCase().includes(query) ||
+        (move.opening ?? '').toLowerCase().includes(query) ||
+        (move.gameDate ?? '').toLowerCase().includes(query)
       );
     });
 
