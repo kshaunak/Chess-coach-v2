@@ -22,6 +22,10 @@ import type {
 } from '../types/chess.ts';
 import type { ArchiveSummary } from '../services/archiveSummary.ts';
 import { fetchGames } from '../services/supabaseSync.ts';
+import {
+  RECOMMENDED_OPENINGS,
+  type RecommendedOpening,
+} from '../services/repertoireAdvisor.ts';
 import { findOpeningPlan } from '../data/openingPlans.ts';
 import {
   legalMoveUci,
@@ -297,6 +301,30 @@ function replaySanLineToOpeningMoves(sans: string[]): ParsedOpeningMove[] {
         ply: i + 1,
         san: move.san,
         fenBefore,
+        fenAfter: chess.fen(),
+      });
+    } catch {
+      break;
+    }
+  }
+  return out;
+}
+
+/** Replay a SAN list from the starting position into bot-game moves
+    (with from/to squares), so an opening tabiya can seed a bot game:
+    the board, the turn and the move list all start from the tabiya. */
+function replaySansToBotMoves(sans: string[]): BotPlayedMove[] {
+  const chess = new Chess();
+  const out: BotPlayedMove[] = [];
+  for (const san of sans) {
+    try {
+      const played = chess.move(san);
+      if (!played) break;
+      out.push({
+        san: played.san,
+        color: played.color === 'w' ? 'white' : 'black',
+        from: played.from,
+        to: played.to,
         fenAfter: chess.fen(),
       });
     } catch {
@@ -1349,29 +1377,45 @@ export function OpeningRepertoireTrainer({
   const [freshBotColor, setFreshBotColor] = useState<PlayerColor | null>(null);
   /** Colour chooser for a fresh game, opened from the top bar. */
   const [freshChooserOpen, setFreshChooserOpen] = useState(false);
+  /** Opening chosen for a fresh bot game (null = free fresh game or
+      line game). The colour played is always the opening's
+      recommended side. */
+  const [freshOpening, setFreshOpening] = useState<RecommendedOpening | null>(null);
   /** Synthetic line for a fresh bot game: no moves, no leak — the bot
       game starts from the starting position and any legal move is
       accepted. drillLine falls back to it, so the whole bot-game UI
       (board, eval bar, Restart/End, bot engine) works unchanged;
       quiz code never sees it, because a fresh game always runs in
-      bot mode. */
-  const freshLine: RepertoireLine | null = useMemo(
-    () =>
-      freshBotColor
-        ? {
-            id: `fresh::${freshBotColor}`,
-            color: freshBotColor,
-            opening: 'Fresh game',
-            moves: [],
-            moveSignature: '',
-            games: 0,
-            scorePct: 0,
-            avgEvalAfter10Cp: null,
-            exampleGameIds: [],
-          }
-        : null,
-    [freshBotColor],
-  );
+      bot mode. An opening game is the same shape, except the line
+      carries the tabiya moves and the game is seeded with them. */
+  const freshLine: RepertoireLine | null = useMemo(() => {
+    if (!freshBotColor) return null;
+    if (freshOpening) {
+      const moves = replaySanLineToOpeningMoves(sansFromMainLine(freshOpening.firstMoves));
+      return {
+        id: `fresh-opening::${freshOpening.id}`,
+        color: freshBotColor,
+        opening: freshOpening.name,
+        moves,
+        moveSignature: formatLineMoves(moves),
+        games: 0,
+        scorePct: 0,
+        avgEvalAfter10Cp: null,
+        exampleGameIds: [],
+      };
+    }
+    return {
+      id: `fresh::${freshBotColor}`,
+      color: freshBotColor,
+      opening: 'Fresh game',
+      moves: [],
+      moveSignature: '',
+      games: 0,
+      scorePct: 0,
+      avgEvalAfter10Cp: null,
+      exampleGameIds: [],
+    };
+  }, [freshBotColor, freshOpening]);
 
   const drillReady =
     movesStatus === 'ready' &&
@@ -1583,7 +1627,10 @@ export function OpeningRepertoireTrainer({
       botGameRef.current += 1;
       setBotThinking(false);
       setDrillMode(mode);
-      if (mode === 'quiz') setFreshBotColor(null);
+      if (mode === 'quiz') {
+        setFreshBotColor(null);
+        setFreshOpening(null);
+      }
       if (mode === 'bot') resetBotGame();
     },
     [drillMode, resetBotGame],
@@ -1597,6 +1644,7 @@ export function OpeningRepertoireTrainer({
       botGameRef.current += 1;
       setBotThinking(false);
       setFreshChooserOpen(false);
+      setFreshOpening(null);
       setFreshBotColor(colour);
       setDrillMode('bot');
       resetBotGame();
@@ -1604,10 +1652,44 @@ export function OpeningRepertoireTrainer({
     [resetBotGame],
   );
 
+  /** Start a bot game from an opening's tabiya: the firstMoves are
+      pre-played on the board and in the move list, you play the
+      recommended side, and the bot moves first from the tabiya —
+      every tabiya ends with the opponent to move (Italian 5 plies
+      and London 3 plies end Black to move; Caro-Kann and QGD/Slav
+      4 plies end White to move), so the bot effect fires as soon
+      as the seeded position is on the board. */
+  const startOpeningBotGame = useCallback(
+    (opening: RecommendedOpening) => {
+      const tabiya = replaySansToBotMoves(sansFromMainLine(opening.firstMoves));
+      if (tabiya.length === 0) return;
+      botGameRef.current += 1;
+      setBotThinking(false);
+      setFreshChooserOpen(false);
+      setFreshOpening(opening);
+      setFreshBotColor(opening.colour);
+      setDrillMode('bot');
+      resetBotGame();
+      setBotMoves(tabiya);
+    },
+    [resetBotGame],
+  );
+
+  /** Restart the current bot game: an opening game restarts from its
+      tabiya (moves re-seeded), a free fresh game from the starting
+      position, a line game from the line's start. */
+  const restartBotGame = useCallback(() => {
+    resetBotGame();
+    if (freshOpening) {
+      setBotMoves(replaySansToBotMoves(sansFromMainLine(freshOpening.firstMoves)));
+    }
+  }, [resetBotGame, freshOpening]);
+
   /** Pick a line from the list: a fresh game (if one is running) ends
       and the line takes over the board. */
   const handleSelectLine = useCallback((lineId: string) => {
     setFreshBotColor(null);
+    setFreshOpening(null);
     setSelectedLineId(lineId);
   }, []);
 
@@ -1675,6 +1757,7 @@ export function OpeningRepertoireTrainer({
     setColor(target.color);
     setSelectedLineId(target.id);
     setFreshBotColor(null);
+    setFreshOpening(null);
     setDrillMode('bot');
     resetBotGame();
   }, [activeBotRequest, advisorExistingLine, advisorSyntheticLine, resetBotGame]);
@@ -2294,6 +2377,7 @@ export function OpeningRepertoireTrainer({
     // Shuffling means quizzing a line: a fresh game (if one is
     // running) ends.
     setFreshBotColor(null);
+    setFreshOpening(null);
     if (visibleLines.length === 1) {
       resetLine(visibleLines[0]);
       return;
@@ -2489,39 +2573,68 @@ export function OpeningRepertoireTrainer({
       </section>
 
       {/* Fresh game vs bot: a free game from the starting position —
-          no line, no leak. Pick a colour to start; the strength
-          picker in the drill view sets the bot's strength. */}
+          no line, no leak — or a bot game from one of the four
+          recommended openings, starting at the opening's tabiya.
+          The strength picker in the drill view sets the bot's
+          strength. */}
       {freshChooserOpen && (
-        <section className="bg-white border border-[#E5E5E0] rounded-xl p-4 flex flex-wrap items-center gap-3">
+        <section className="bg-white border border-[#E5E5E0] rounded-xl p-4 space-y-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-[#14171A]">
             <Bot size={15} />
             Fresh game vs bot
           </div>
-          <p className="text-xs text-[#5C6470]">
-            A free game from the starting position — no line, no leak. Pick your colour:
-          </p>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => startFreshBotGame('white')}
-              className="h-8 px-3.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
-            >
-              Play White
-            </button>
-            <button
-              type="button"
-              onClick={() => startFreshBotGame('black')}
-              className="h-8 px-3.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
-            >
-              Play Black
-            </button>
-            <button
-              type="button"
-              onClick={() => setFreshChooserOpen(false)}
-              className="h-8 px-3 rounded-lg border border-[#D1D5DB] bg-white text-xs font-medium text-[#14171A] hover:bg-[#F3F4F6] cursor-pointer"
-            >
-              Cancel
-            </button>
+          <div>
+            <p className="text-xs font-medium text-[#14171A]">Practice an opening</p>
+            <p className="text-[11px] text-[#5C6470] mt-0.5">
+              Start from the opening&apos;s tabiya — the first moves are already on the
+              board, you play the recommended side, and the bot moves first.
+            </p>
+            <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {RECOMMENDED_OPENINGS.map((opening) => (
+                <button
+                  key={opening.id}
+                  type="button"
+                  onClick={() => startOpeningBotGame(opening)}
+                  className="text-left rounded-lg border border-[#D1D5DB] bg-white px-3 py-2.5 hover:bg-[#F3F4F6] cursor-pointer"
+                >
+                  <span className="block text-xs font-semibold text-[#14171A]">
+                    {opening.name}
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-[#5C6470]">
+                    You play {opening.colour === 'white' ? 'White' : 'Black'} ·{' '}
+                    {opening.firstMoves}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 border-t border-[#EFEFEA] pt-3">
+            <p className="text-xs text-[#5C6470]">
+              Or a free game from the starting position — no line, no leak. Pick your colour:
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => startFreshBotGame('white')}
+                className="h-8 px-3.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
+              >
+                Play White
+              </button>
+              <button
+                type="button"
+                onClick={() => startFreshBotGame('black')}
+                className="h-8 px-3.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
+              >
+                Play Black
+              </button>
+              <button
+                type="button"
+                onClick={() => setFreshChooserOpen(false)}
+                className="h-8 px-3 rounded-lg border border-[#D1D5DB] bg-white text-xs font-medium text-[#14171A] hover:bg-[#F3F4F6] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
           </div>
         </section>
       )}
@@ -2606,10 +2719,19 @@ export function OpeningRepertoireTrainer({
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-semibold text-[#14171A]">
-                      {freshBotColor ? 'Fresh game vs bot' : activeLine.opening}
+                      {freshOpening
+                        ? `${freshOpening.name} — practice vs bot`
+                        : freshBotColor
+                          ? 'Fresh game vs bot'
+                          : activeLine.opening}
                     </h3>
                     <p className="text-xs text-[#5C6470] mt-0.5 tabular-nums">
-                      {freshBotColor ? (
+                      {freshOpening ? (
+                        <>
+                          Practising {freshOpening.name} · you play {freshOpening.colour} ·
+                          from {freshOpening.firstMoves}
+                        </>
+                      ) : freshBotColor ? (
                         <>
                           A free game from the starting position · you play {freshBotColor} ·
                           no line, no leak
@@ -2710,6 +2832,24 @@ export function OpeningRepertoireTrainer({
                     applies to the bot&apos;s next move. The live eval bar still uses
                     full-strength Stockfish.
                   </p>
+                )}
+
+                {/* Opening practice: name, main line and key ideas for
+                    the opening in play, so the aim is visible while
+                    the game runs. */}
+                {freshOpening && (
+                  <div className="rounded-lg bg-[#F0F9FF] border border-[#BAE6FD] px-3.5 py-3 text-xs text-[#0C4A6E] space-y-1.5">
+                    <div className="font-semibold text-[#082F49]">
+                      {freshOpening.name} — what to aim for
+                    </div>
+                    <p className="leading-relaxed">{freshOpening.why}</p>
+                    <p className="font-mono text-[11px] text-[#075985]">
+                      Main line: {freshOpening.mainLine}
+                    </p>
+                    <p className="text-[11px] leading-relaxed">
+                      Practice: {freshOpening.drill}
+                    </p>
+                  </div>
                 )}
 
                 {/* The fix for this line's slip, from the on-device engine —
@@ -2966,7 +3106,7 @@ export function OpeningRepertoireTrainer({
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={resetBotGame}
+                        onClick={restartBotGame}
                         className="h-8 px-3 inline-flex items-center gap-1.5 rounded-lg border border-[#D1D5DB] bg-white text-xs font-medium text-[#14171A] hover:bg-[#F3F4F6] cursor-pointer"
                       >
                         <RotateCcw size={12} />
@@ -3090,9 +3230,11 @@ export function OpeningRepertoireTrainer({
                           {formatBotMoves(botMoves) || 'No moves played yet.'}
                         </p>
                         <p className="mt-1 text-[11px] opacity-90">
-                          {freshBotColor
-                            ? 'Restart the game to play again, or pick a line from the list to play one of your openings.'
-                            : 'Restart the game to play the line again, or switch back to Quiz to drill it as played.'}
+                          {freshOpening
+                            ? `Restart the game to play the ${freshOpening.name} again, or pick a line from the list to play one of your openings.`
+                            : freshBotColor
+                              ? 'Restart the game to play again, or pick a line from the list to play one of your openings.'
+                              : 'Restart the game to play the line again, or switch back to Quiz to drill it as played.'}
                         </p>
                       </div>
                     </div>

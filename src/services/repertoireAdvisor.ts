@@ -268,6 +268,44 @@ const CATALOGUE: CatalogueLine[] = [
   },
 ];
 
+/**
+ * One advisor-recommended opening, for opening practice vs the bot.
+ * The trainer reuses these fields directly — the content lives here,
+ * never copied into the component.
+ */
+export interface RecommendedOpening {
+  id: string;
+  colour: PlayerColour;
+  name: string;
+  /** First moves to learn, e.g. "1. e4 e5 2. Nf3 Nc6 3. Bc4". */
+  firstMoves: string;
+  /** Main line to learn (first ~10 plies), in SAN. */
+  mainLine: string;
+  /** Why this line, for this player. */
+  why: string;
+  /** Exactly one practice drill for this line. */
+  drill: string;
+  theoryLoad: TheoryLoad;
+  character: LineCharacter;
+  /** Exactly one next step for this line. */
+  nextStep: string;
+}
+
+/** The four recommended openings: Italian Game + London System as
+    White, Caro-Kann Defense + Queen's Gambit Declined / Slav as Black. */
+export const RECOMMENDED_OPENINGS: RecommendedOpening[] = CATALOGUE.map((c) => ({
+  id: c.id,
+  colour: c.colour,
+  name: c.name,
+  firstMoves: c.firstMoves,
+  mainLine: c.mainLine,
+  why: c.why,
+  drill: c.drill,
+  theoryLoad: c.theoryLoad,
+  character: c.character,
+  nextStep: c.nextStep,
+}));
+
 function formatEval(evalPawns: number | null | undefined): string {
   if (evalPawns === null || evalPawns === undefined) return 'unknown';
   return evalPawns > 0 ? `+${evalPawns.toFixed(2)}` : evalPawns.toFixed(2);
