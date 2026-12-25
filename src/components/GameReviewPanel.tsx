@@ -96,6 +96,7 @@ import {
   setSoundEnabled,
 } from '../utils/soundEffects.ts';
 import { useBoardTheme } from '../utils/boardTheme.ts';
+import { EvalBar, winProbabilityFromCp } from './EvalBar.tsx';
 import { usePromotionPicker } from './PromotionPicker.tsx';
 import { hasDifferentPromotion, type PromotionPiece } from '../utils/promotion.ts';
 import { MoveBadge } from './MoveBadge.tsx';
@@ -193,11 +194,6 @@ function parseGamePlies(pgn: string): ParsedPly[] {
 
 function clampCp(cp: number): number {
   return Math.max(-MATE_CLAMP_CP, Math.min(MATE_CLAMP_CP, Math.round(cp)));
-}
-
-function winProbabilityFromCp(cp: number): number {
-  const clamped = clampCp(cp);
-  return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
 }
 
 function winProbabilityForEntry(entry: PositionEvalEntry, side: PlayerColor): number {
@@ -331,28 +327,6 @@ function computePlayerPhaseSummary(
       avg >= 82 ? 'Great' : avg >= 66 ? 'Solid' : 'Rough';
     return { phase, label, accuracy: avg, moves: scores.length, verdict };
   });
-}
-
-function formatEvalBarLabel(entry: PositionEvalEntry | null): string {
-  if (!entry) return '0.0';
-  if (entry.isCheckmate) return '#';
-  if (entry.isDraw) return '0.00';
-  if (entry.mateWhite !== null && entry.mateWhite !== 0) {
-    return entry.mateWhite > 0 ? `+M${entry.mateWhite}` : `−M${Math.abs(entry.mateWhite)}`;
-  }
-  const cp = entry.scoreWhiteCp;
-  if (Math.abs(cp) < 5) return '0.00';
-  const pawns = (Math.abs(cp) / 100).toFixed(2);
-  return cp > 0 ? `+${pawns}` : `−${pawns}`;
-}
-
-function getWhiteBarPercent(entry: PositionEvalEntry | null): number {
-  if (!entry) return 50;
-  if (entry.isCheckmate || (entry.mateWhite !== null && entry.mateWhite !== 0)) {
-    return entry.scoreWhiteCp > 0 ? 100 : 0;
-  }
-  if (entry.isDraw) return 50;
-  return Math.max(6, Math.min(94, winProbabilityFromCp(entry.scoreWhiteCp)));
 }
 
 function uciToSan(fen: string, uci: string | null): string | null {
@@ -799,10 +773,6 @@ export function GameReviewPanel({
     if (!flipped) return base;
     return base === 'white' ? 'black' : 'white';
   }, [flipped, selectedGame?.playerColor]);
-
-  const whitePct = getWhiteBarPercent(displayedEvalEntry);
-  const barLabel = formatEvalBarLabel(displayedEvalEntry);
-  const whiteLeading = (displayedEvalEntry?.scoreWhiteCp ?? 0) >= 0;
 
   // Compute Chess.com move classifications (Book, Brilliant !!, Great !, Best, etc.)
   const plyClasses = useMemo(() => {
@@ -2075,26 +2045,18 @@ export function GameReviewPanel({
 
             {/* Horizontal Evaluation Bar matching screenshot */}
             <div className="px-3 pb-2.5">
-              <div
+              <EvalBar
+                orientation="horizontal"
+                scoreWhiteCp={displayedEvalEntry?.scoreWhiteCp ?? null}
+                mateWhite={displayedEvalEntry?.mateWhite ?? null}
+                isCheckmate={displayedEvalEntry?.isCheckmate}
+                isDraw={displayedEvalEntry?.isDraw}
                 title={
                   displayedEvalEntry
                     ? `Stockfish eval (White): ${formatChessComScore(displayedEvalEntry)}`
                     : 'No eval cached yet — tap Settings → Score all moves'
                 }
-                className="relative h-6 w-full rounded-md overflow-hidden bg-[#403D39] select-none"
-              >
-                <div
-                  className="h-full bg-white transition-[width] duration-300 ease-out"
-                  style={{ width: `${whitePct}%` }}
-                />
-                <span
-                  className={`absolute top-1/2 -translate-y-1/2 font-mono font-bold text-xs tabular-nums leading-none ${
-                    whiteLeading ? 'left-2.5 text-[#262522]' : 'right-2.5 text-white'
-                  }`}
-                >
-                  {barLabel}
-                </span>
-              </div>
+              />
             </div>
 
             {/* Coach Avatar + Speech Bubble Card matching screenshot */}

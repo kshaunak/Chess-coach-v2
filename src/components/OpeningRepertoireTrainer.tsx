@@ -25,6 +25,7 @@ import { findOpeningPlan } from '../data/openingPlans.ts';
 import { legalMoveUci, type StockfishEngineWorker } from '../services/engineWorker.ts';
 import { playChessSound, playMoveSoundForSan } from '../utils/soundEffects.ts';
 import { usePromotionPicker } from './PromotionPicker.tsx';
+import { EvalBar } from './EvalBar.tsx';
 import type { PromotionPiece } from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
@@ -101,15 +102,10 @@ const MAX_LINE_PLIES = 24;
 /** Leak search window (plies). */
 const LEAK_SEARCH_PLIES = 24;
 /** A line with no leak drills only its first 8 full moves — a 24-ply
-    recall run is not practical. Leak lines drill from a few plies
-    before the leak instead (see sliceDrillMoves). */
+    recall run is not practical. Leak lines drill the whole line from
+    move 1, so the slip is reached by playing the opening out (see
+    sliceDrillMoves). */
 const MAX_QUIZ_PLIES = 16;
-/** Plies of context kept before a deep leak when the drill jumps in
-    mid-line (2–3 full moves). */
-const DRILL_CONTEXT_PLIES = 5;
-/** A leak at or before this ply drills from the start; deeper leaks
-    jump in DRILL_CONTEXT_PLIES before the slip. */
-const DRILL_FULL_START_MAX_PLY = 10;
 
 /**
  * Move number for a 1-based game ply — the single source of truth for
@@ -579,6 +575,21 @@ export function playerPerspectiveEval(
   };
 }
 
+/** Live eval (player perspective) as White-perspective numbers for
+    the eval bar: flip the sign when you play Black, so the bar and
+    the numeric chip — both fed by the same live eval — can never
+    disagree about the position. */
+export function barEvalWhitePerspective(
+  evalForBoard: { scoreCp: number; mate: number | null },
+  playerColor: PlayerColor,
+): { scoreWhiteCp: number; mateWhite: number | null } {
+  const sign = playerColor === 'white' ? 1 : -1;
+  return {
+    scoreWhiteCp: sign * evalForBoard.scoreCp,
+    mateWhite: evalForBoard.mate !== null ? sign * evalForBoard.mate : null,
+  };
+}
+
 /** One comparable number for an eval: mate dominates, in centipawns. */
 function effectiveCp(scoreCp: number, mate: number | null): number {
   if (mate !== null) return mate > 0 ? 100_000 : -100_000;
@@ -743,39 +754,28 @@ export function deriveRefutationNote(
 export interface DrillSlice {
   moves: ParsedOpeningMove[];
   startFen: string;
-  /** True when the drill jumps in mid-line instead of from move 1. */
+  /** Always false now: every drill starts from move 1 (see
+      sliceDrillMoves). Kept so the slice shape stays stable. */
   startedMidLine: boolean;
-  /** Ply the drill starts at (1 = from the beginning). */
+  /** Ply the drill starts at — always 1. */
   startPly: number;
 }
 
 /**
- * Where a leak line's drill starts. A shallow leak drills from the
- * beginning, as before. A deep leak jumps in DRILL_CONTEXT_PLIES
- * before the slip — replaying 20 plies of memorised moves to reach
- * one mistake is not practice, it is recital. The opening up to the
- * jump-in point is context, not part of the quiz.
+ * Where a leak line's drill starts: always from move 1. The drill
+ * used to jump in a few plies before a deep slip, but playing the
+ * line out from the beginning is how the user learns it — starting
+ * at move 9 for a leak at move 11 is not intuitive, and the lead-in
+ * moves are part of the quiz, not recital to skip. The drill is the
+ * whole line (fix at the leak ply, then the opponent's best reply
+ * and the rest of the line where legal), so the slip is reached by
+ * playing, not by skipping to it.
  */
 export function sliceDrillMoves(
   moves: ParsedOpeningMove[],
-  leak: RepertoireLine['leakMove'] | undefined,
-  contextPlies: number = DRILL_CONTEXT_PLIES,
-  fullStartMaxPly: number = DRILL_FULL_START_MAX_PLY,
+  _leak: RepertoireLine['leakMove'] | undefined,
 ): DrillSlice {
-  if (!leak || leak.ply <= fullStartMaxPly || moves.length === 0) {
-    return { moves, startFen: STARTING_FEN, startedMidLine: false, startPly: 1 };
-  }
-  const startPly = Math.max(1, leak.ply - contextPlies);
-  const startIdx = moves.findIndex((m) => m.ply >= startPly);
-  if (startIdx <= 0) {
-    return { moves, startFen: STARTING_FEN, startedMidLine: false, startPly: 1 };
-  }
-  return {
-    moves: moves.slice(startIdx),
-    startFen: moves[startIdx].fenBefore,
-    startedMidLine: true,
-    startPly: moves[startIdx].ply,
-  };
+  return { moves, startFen: STARTING_FEN, startedMidLine: false, startPly: 1 };
 }
 
 /** Build one ParsedOpeningMove by playing `san` from `fenBefore`. */
@@ -1121,8 +1121,9 @@ export function OpeningRepertoireTrainer({
   // instead of your old move, then the opponent's best reply, then the
   // rest of your game line where it is still legal. Without a ready
   // correction the drill is your line as played (first 16 plies).
-  // A deep leak jumps in a few plies before the slip instead of
-  // replaying the whole opening to reach it.
+  // Every drill starts from move 1 — leak lines included — so the
+  // slip is reached by playing the line out, not by jumping in
+  // next to it.
   const drillSlice = useMemo((): DrillSlice => {
     if (!activeLine) {
       return { moves: [], startFen: STARTING_FEN, startedMidLine: false, startPly: 1 };
@@ -1403,6 +1404,13 @@ export function OpeningRepertoireTrainer({
   // displayed.
   const liveEvalForBoard =
     liveEval && liveEval.fen === boardFen ? liveEval : null;
+  // The same live eval as White-perspective numbers for the eval bar
+  // beside the board — the bar and the header chip share this one
+  // source, so they always agree.
+  const barEval =
+    liveEvalForBoard && drillLine
+      ? barEvalWhitePerspective(liveEvalForBoard, drillLine.color)
+      : null;
 
   // Live eval of the board position, from your perspective. Debounced
   // so fast move sequences (opponent auto-play, why step-through
@@ -2023,14 +2031,6 @@ export function OpeningRepertoireTrainer({
                   </div>
                 </div>
 
-                {drillSlice.startedMidLine && drillLine && (
-                  <p className="text-[11px] text-[#5C6470]">
-                    Jumped in at move {moveNumberForPly(drillSlice.startPly)} — the
-                    opening before that is context, not part of the quiz; the drill starts a
-                    few moves before the slip.
-                  </p>
-                )}
-
                 {/* The fix for this line's slip, from the on-device engine —
                     shown before the drill starts, so you know what you are
                     being asked to change. */}
@@ -2230,23 +2230,46 @@ export function OpeningRepertoireTrainer({
                   />
                 </div>
 
-                <div className="w-full max-w-[440px] mx-auto aspect-square rounded-md overflow-hidden border border-[#D6CFC2]">
-                  <Chessboard
-                    options={{
-                      id: 'repertoire-trainer-board',
-                      position: boardFen,
-                      boardOrientation: activeLine.color,
-                      allowDragging: isPlayerTurn && !runComplete && !checkingEngine && !whyView,
-                      onSquareClick,
-                      onPieceDrop,
-                      squareStyles,
-                      arrows,
-                      darkSquareStyle: { backgroundColor: '#739552' },
-                      lightSquareStyle: { backgroundColor: '#EBECD0' },
-                      showNotation: true,
-                      animationDurationInMs: 180,
-                    }}
-                  />
+                {/* Live eval bar beside the board — the same shared bar
+                    Review uses, fed by the same live eval as the header
+                    chip, so the two always agree. White's share sits at
+                    the bottom when you play White, at the top when the
+                    board is flipped for Black. */}
+                <div className="w-full max-w-[440px] mx-auto flex items-stretch gap-2">
+                  <div className="w-5 sm:w-6 shrink-0">
+                    <EvalBar
+                      orientation="vertical"
+                      scoreWhiteCp={barEval?.scoreWhiteCp ?? null}
+                      mateWhite={barEval?.mateWhite ?? null}
+                      loading={liveEvalLoading && !liveEvalForBoard}
+                      whiteAtBottom={drillLine.color === 'white'}
+                      title={
+                        liveEvalForBoard
+                          ? `Stockfish eval (depth 12): ${formatEngineScore(liveEvalForBoard.scoreCp, liveEvalForBoard.mate)} from your perspective`
+                          : liveEvalLoading
+                            ? 'Stockfish eval — evaluating…'
+                            : 'Stockfish eval — no eval yet'
+                      }
+                    />
+                  </div>
+                  <div className="flex-1 min-w-0 aspect-square rounded-md overflow-hidden border border-[#D6CFC2]">
+                    <Chessboard
+                      options={{
+                        id: 'repertoire-trainer-board',
+                        position: boardFen,
+                        boardOrientation: activeLine.color,
+                        allowDragging: isPlayerTurn && !runComplete && !checkingEngine && !whyView,
+                        onSquareClick,
+                        onPieceDrop,
+                        squareStyles,
+                        arrows,
+                        darkSquareStyle: { backgroundColor: '#739552' },
+                        lightSquareStyle: { backgroundColor: '#EBECD0' },
+                        showNotation: true,
+                        animationDurationInMs: 180,
+                      }}
+                    />
+                  </div>
                 </div>
 
                 {/* Action row — replaced by the step-through controls while
