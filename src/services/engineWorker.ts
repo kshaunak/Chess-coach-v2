@@ -85,6 +85,57 @@ export function firstLegalMoveUci(fen: string): string | null {
   }
 }
 
+/**
+ * Bot strengths for the trainer's "Play vs bot" mode, and how each is
+ * produced from the bundled Stockfish's own weakening mechanisms
+ * (Stockfish 19 UCI docs):
+ *
+ * - `UCI_LimitStrength` + `UCI_Elo` (1320–3190, calibrated at 120s+1s
+ *   and anchored to CCRL Blitz) is the calibrated mechanism — used for
+ *   1400/1600. It takes precedence over Skill Level when both are set.
+ * - Below UCI_Elo's 1320 floor (800/1000/1200) the lever is
+ *   `Skill Level` (0–20; 20 is full strength — lower levels pick a
+ *   weaker move among the candidates) plus a `go depth` cap, the same
+ *   approach public Stockfish bots use. Skill 0 alone is ≈1320 on the
+ *   engine's own scale, so the depth cap is what pushes the three
+ *   lowest rungs below that floor.
+ *
+ * Every figure is approximate: the scale is anchored to engine-vs-
+ * engine CCRL ratings, not to FIDE or Chess.com human ratings, and
+ * Stockfish itself calls the figures approximate — the UI labels them
+ * with ≈ for that reason. 'full' switches all limiting off.
+ */
+export const BOT_ELO_OPTIONS = [800, 1000, 1200, 1400, 1600] as const;
+export type BotElo = (typeof BOT_ELO_OPTIONS)[number] | 'full';
+
+export interface BotStrengthConfig {
+  /** 'elo' = UCI_LimitStrength + UCI_Elo; 'skill' = Skill Level + depth cap. */
+  mode: 'elo' | 'skill';
+  /** Target Elo for mode 'elo'. */
+  elo?: number;
+  /** Skill Level 0–20 for mode 'skill'. */
+  skillLevel?: number;
+  /** `go depth` cap for the bot search. */
+  depth: number;
+}
+
+export function botStrengthConfig(elo: BotElo): BotStrengthConfig {
+  switch (elo) {
+    case 'full':
+      return { mode: 'skill', skillLevel: 20, depth: 12 };
+    case 800:
+      return { mode: 'skill', skillLevel: 3, depth: 2 };
+    case 1000:
+      return { mode: 'skill', skillLevel: 5, depth: 3 };
+    case 1200:
+      return { mode: 'skill', skillLevel: 6, depth: 4 };
+    case 1400:
+      return { mode: 'elo', elo: 1400, depth: 12 };
+    case 1600:
+      return { mode: 'elo', elo: 1600, depth: 12 };
+  }
+}
+
 interface ParsedInfoLine {
   depth: number;
   scoreCp: number;
@@ -416,6 +467,118 @@ export class StockfishEngineWorker {
 
       this.send(`position fen ${fen}`);
       this.send(`go depth ${depth}`);
+    });
+  }
+
+  /**
+   * One move from a strength-limited engine, for the trainer's "Play vs
+   * bot" mode. Runs on this worker instance only — callers must use a
+   * dedicated bot worker (never the shared eval engine): the strength
+   * options stay set on the instance between calls, and a full-strength
+   * eval issued to a limited instance would be wrong. The strength is
+   * (re-)applied before every move, so changing the picker mid-game
+   * takes effect on the bot's next move. Returns the bot's move as UCI,
+   * validated legal in the position, or null when the engine could not
+   * produce one (the caller shows an honest retry instead of inventing
+   * a move). Only the bestmove matters here — no eval is returned.
+   */
+  async getBotMove(
+    fen: string,
+    elo: BotElo,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    await this.init();
+    if (!this.worker) {
+      throw new Error('Stockfish worker is not available.');
+    }
+    if (signal?.aborted) {
+      throw new DOMException('Engine search aborted', 'AbortError');
+    }
+
+    const cfg = botStrengthConfig(elo);
+    if (cfg.mode === 'elo') {
+      this.send('setoption name UCI_LimitStrength value true');
+      this.send(`setoption name UCI_Elo value ${cfg.elo}`);
+    } else {
+      // UCI_LimitStrength overrides Skill Level when on, so it must be
+      // switched off explicitly for the skill-based rungs.
+      this.send('setoption name UCI_LimitStrength value false');
+      this.send(`setoption name Skill Level value ${cfg.skillLevel}`);
+    }
+    this.send('isready');
+    await this.waitForLine((line) => line === 'readyok', 5000, signal);
+
+    return new Promise<string | null>((resolve, reject) => {
+      let settled = false;
+      // Deepest PV first move seen so far — the salvage when the timer
+      // fires mid-search (same rule as evaluatePosition: a timeout with
+      // no PV at all is a failure, not a move).
+      let latestPvMove: string | null = null;
+      const activeWorker = this.worker;
+
+      const cleanup = () => {
+        this.messageListeners.delete(onMessage);
+        activeWorker?.removeEventListener('error', onWorkerError);
+        window.clearTimeout(timer);
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
+        this.currentAbort = null;
+      };
+
+      const onWorkerError = (event: ErrorEvent) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(event.message || 'Stockfish WASM worker crashed.'));
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        this.send('stop');
+        reject(new DOMException('Engine search aborted', 'AbortError'));
+      };
+
+      this.currentAbort = onAbort;
+
+      const onMessage = (line: string) => {
+        if (settled) return;
+        if (line.startsWith('info ')) {
+          const parsed = parseInfoLine(line);
+          if (parsed && parsed.pv.length > 0) {
+            latestPvMove = parsed.pv[0] ?? null;
+          }
+          return;
+        }
+        if (line.startsWith('bestmove')) {
+          settled = true;
+          cleanup();
+          const parts = line.split(/\s+/);
+          const rawBest = parts[1];
+          const bestMoveUci =
+            rawBest && rawBest !== '(none)' && rawBest !== '0000' ? rawBest : null;
+          resolve(legalMoveUci(fen, bestMoveUci));
+        }
+      };
+
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        this.send('stop');
+        resolve(legalMoveUci(fen, latestPvMove));
+      }, 20000);
+
+      activeWorker?.addEventListener('error', onWorkerError);
+      this.messageListeners.add(onMessage);
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      this.send(`position fen ${fen}`);
+      this.send(`go depth ${cfg.depth}`);
     });
   }
 

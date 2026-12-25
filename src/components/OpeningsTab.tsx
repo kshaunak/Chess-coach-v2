@@ -19,7 +19,7 @@ import { RepertoireAdvisorPanel } from './RepertoireAdvisorPanel.tsx';
 import { checkLichessOpeningExplorer } from '../services/lichessApi.ts';
 import { StockfishEngineWorker } from '../services/engineWorker.ts';
 import { findOpeningPlan } from '../data/openingPlans.ts';
-import { OpeningRepertoireTrainer } from './OpeningRepertoireTrainer.tsx';
+import { OpeningRepertoireTrainer, type BotLineRequest } from './OpeningRepertoireTrainer.tsx';
 import { OpponentScoutPanel } from './OpponentScoutPanel.tsx';
 import { usePromotionPicker } from './PromotionPicker.tsx';
 import { hasDifferentPromotion, type PromotionPiece } from '../utils/promotion.ts';
@@ -59,6 +59,11 @@ export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: Op
   const [drillBusy, setDrillBusy] = useState(false);
   const [drillFeedback, setDrillFeedback] = useState<DrillFeedback | null>(null);
   const [drillError, setDrillError] = useState<string | null>(null);
+
+  // A line the advisor asked the trainer to open in bot mode ("Play vs
+  // bot" on a recommendation card). Cleared once the trainer takes it
+  // over, so switching views later never re-opens it.
+  const [botLineRequest, setBotLineRequest] = useState<BotLineRequest | null>(null);
 
   const engineRef = useRef<StockfishEngineWorker | null>(null);
   useEffect(() => {
@@ -438,13 +443,27 @@ export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: Op
           getEngine={getEngine}
           archive={archive}
           archiveLoaded={archiveLoaded}
+          botLineRequest={botLineRequest}
+          onBotLineRequestHandled={() => setBotLineRequest(null)}
         />
       ) : openingsView === 'scout' ? (
         <OpponentScoutPanel lastOpponent={games[0]?.opponent ?? null} />
       ) : (
         <>
           {/* Repertoire advisor — what to play, from the full archive. */}
-          <RepertoireAdvisorPanel archive={archive} context={advisorContext} />
+          <RepertoireAdvisorPanel
+            archive={archive}
+            context={advisorContext}
+            onPlayVsBot={(line) => {
+              setBotLineRequest({
+                name: line.name,
+                colour: line.colour,
+                mainLine: line.mainLine,
+                nonce: Date.now(),
+              });
+              setOpeningsView('trainer');
+            }}
+          />
 
           {/* Interactive Deviation Drill panel */}
           {drillRow && drillRow.fallbackOutOfBookMove && drillFen && (

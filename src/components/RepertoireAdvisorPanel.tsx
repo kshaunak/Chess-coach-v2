@@ -24,6 +24,12 @@ interface RepertoireAdvisorPanelProps {
   black?: ColourOpeningInput;
   /** Optional context (e.g. dominant time control from the archive). */
   context?: AdvisorContext;
+  /**
+   * Optional: open the trainer in "Play vs bot" mode for a recommended
+   * line (its main line becomes the line to play out). When absent the
+   * cards show no button.
+   */
+  onPlayVsBot?: (line: RecommendedLine) => void;
 }
 
 function formatPct(value: number | null): string {
@@ -35,7 +41,13 @@ function formatEval(value: number | null): string {
   return value > 0 ? `+${value.toFixed(2)}` : value.toFixed(2);
 }
 
-function RecommendedLineCard({ line }: { line: RecommendedLine }) {
+function RecommendedLineCard({
+  line,
+  onPlayVsBot,
+}: {
+  line: RecommendedLine;
+  onPlayVsBot?: (line: RecommendedLine) => void;
+}) {
   return (
     <article className="rounded-lg border border-[#E5E5E0] bg-[#FAF9F7] p-4 space-y-2.5">
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -105,11 +117,28 @@ function RecommendedLineCard({ line }: { line: RecommendedLine }) {
           </span>
         </p>
       </div>
+
+      {onPlayVsBot && (
+        <button
+          type="button"
+          onClick={() => onPlayVsBot(line)}
+          className="mt-1 h-8 px-3 inline-flex items-center gap-1.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
+        >
+          <Swords size={13} />
+          Play vs bot
+        </button>
+      )}
     </article>
   );
 }
 
-function ColourSection({ advice }: { advice: ColourRepertoireAdvice }) {
+function ColourSection({
+  advice,
+  onPlayVsBot,
+}: {
+  advice: ColourRepertoireAdvice;
+  onPlayVsBot?: (line: RecommendedLine) => void;
+}) {
   const label = advice.colour === 'white' ? 'White' : 'Black';
   return (
     <section aria-label={`${label} repertoire advice`} className="space-y-3">
@@ -124,7 +153,7 @@ function ColourSection({ advice }: { advice: ColourRepertoireAdvice }) {
       </div>
       <p className="text-xs text-[#374151] leading-relaxed">{advice.headline}</p>
       {advice.recommendations.map((line) => (
-        <RecommendedLineCard key={line.id} line={line} />
+        <RecommendedLineCard key={line.id} line={line} onPlayVsBot={onPlayVsBot} />
       ))}
       {advice.note && <p className="text-[11px] text-[#6B7280]">{advice.note}</p>}
     </section>
@@ -138,7 +167,11 @@ function ColourSection({ advice }: { advice: ColourRepertoireAdvice }) {
  * comes from the full archive (`archive.openings`), never from the games
  * loaded on this device.
  */
-export function RepertoireAdvisorPanel({ archive, context }: RepertoireAdvisorPanelProps) {
+export function RepertoireAdvisorPanel({
+  archive,
+  context,
+  onPlayVsBot,
+}: RepertoireAdvisorPanelProps) {
   const inputs = useMemo(() => colourInputsFromArchive(archive ?? null), [archive]);
   const advice = useMemo(
     () => (inputs ? adviseRepertoire(inputs.white, inputs.black, context) : null),
@@ -171,8 +204,8 @@ export function RepertoireAdvisorPanel({ archive, context }: RepertoireAdvisorPa
         </p>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <ColourSection advice={advice.white} />
-          <ColourSection advice={advice.black} />
+          <ColourSection advice={advice.white} onPlayVsBot={onPlayVsBot} />
+          <ColourSection advice={advice.black} onPlayVsBot={onPlayVsBot} />
         </div>
       )}
     </section>
