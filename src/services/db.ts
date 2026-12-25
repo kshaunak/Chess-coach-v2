@@ -43,6 +43,13 @@ export const APP_LOCALSTORAGE_KEYS = [
 
 interface StoredExplanation extends MoveExplanation {
   key: string;
+  // The by-gameId index is built from these fields, so they must be stored
+  // on the row — saveExplanationRecord used to write only {...explanation,
+  // key}, which left the index empty and made getExplanationsForGames return
+  // nothing on hydration (a fetched tip vanished on reload and the
+  // handleExplainMove dedup could never fire for it).
+  gameId: string;
+  ply: number;
 }
 
 interface MetaEntry {
@@ -223,8 +230,39 @@ export async function getDb(): Promise<IDBPDatabase<ChessCoachDB>> {
   if (!migrationDone) {
     migrationDone = true;
     await migrateLegacyLocalStorage(db);
+    await backfillExplanationGameIds(db);
   }
   return db;
+}
+
+/**
+ * One-time data backfill: rows saved by saveExplanationRecord before it
+ * stored gameId/ply have no by-gameId index entry, so saved tips were
+ * invisible to getExplanationsForGames after a reload. Derive gameId/ply
+ * from the row key (`${gameId}:${ply}`) and rewrite those rows. Best-effort
+ * and meta-flag guarded — a failure must never break opening the database.
+ */
+async function backfillExplanationGameIds(db: IDBPDatabase<ChessCoachDB>): Promise<void> {
+  try {
+    const alreadyDone = await db.get('meta', 'explanations_gameid_backfilled_v1');
+    if (alreadyDone?.value === true) return;
+    const rows = await db.getAll('explanations');
+    for (const row of rows) {
+      if (typeof row.gameId === 'string' && typeof row.ply === 'number') continue;
+      const idx = row.key.lastIndexOf(':');
+      if (idx <= 0) continue;
+      const ply = Number(row.key.slice(idx + 1));
+      if (!Number.isFinite(ply)) continue;
+      await db.put('explanations', {
+        ...row,
+        gameId: row.key.slice(0, idx),
+        ply,
+      });
+    }
+    await db.put('meta', { key: 'explanations_gameid_backfilled_v1', value: true });
+  } catch (err) {
+    console.warn('[ChessCoach] Failed to backfill explanation gameIds; saved tips may stay hidden after reload:', err);
+  }
 }
 
 async function migrateLegacyLocalStorage(db: IDBPDatabase<ChessCoachDB>): Promise<void> {
@@ -269,12 +307,16 @@ async function migrateLegacyLocalStorage(db: IDBPDatabase<ChessCoachDB>): Promis
         const tx = db.transaction(['explanations', 'tags'], 'readwrite');
         for (const [key, exp] of Object.entries(parsed.explanations)) {
           if (exp && exp.explanation) {
-            await tx.objectStore('explanations').put({ ...exp, key });
+            // Legacy keys are `${gameId}_${ply}`. Store gameId/ply on the
+            // row so the by-gameId index covers restored tips too; a key
+            // that does not parse is skipped (it could never be looked up
+            // by move anyway).
             const splitIdx = key.lastIndexOf('_');
-            if (splitIdx > 0 && exp.theme) {
-              const gameId = key.slice(0, splitIdx);
-              const ply = Number(key.slice(splitIdx + 1));
-              if (!Number.isNaN(ply)) {
+            const gameId = splitIdx > 0 ? key.slice(0, splitIdx) : '';
+            const ply = splitIdx > 0 ? Number(key.slice(splitIdx + 1)) : NaN;
+            if (gameId && !Number.isNaN(ply)) {
+              await tx.objectStore('explanations').put({ ...exp, key, gameId, ply });
+              if (exp.theme) {
                 await tx.objectStore('tags').put({
                   key,
                   gameId,
@@ -628,7 +670,9 @@ export async function saveExplanationRecord(
 ): Promise<void> {
   const db = await getDb();
   const key = makeMoveKey(gameId, ply);
-  await db.put('explanations', { ...explanation, key });
+  // Store gameId/ply on the row: the by-gameId index is built from them, so
+  // without them getExplanationsForGames can never return a saved tip.
+  await db.put('explanations', { ...explanation, key, gameId, ply });
   await db.put('tags', {
     key,
     gameId,

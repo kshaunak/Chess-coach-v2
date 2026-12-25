@@ -1786,8 +1786,14 @@ export function GameReviewPanel({
     );
   }
 
-  const flaggedKey = activeFlaggedMove
-    ? makeMoveKey(activeFlaggedMove.gameId, activeFlaggedMove.ply)
+  // Look the result up by the move actually passed to onExplainMove
+  // (displayFlaggedMove — the enriched move). App stores the explanation
+  // under that move's key, so the lookup must use the same move; deriving it
+  // from activeFlaggedMove instead would silently miss if the two ever
+  // disagreed. (They agree today — enrich preserves gameId/ply — so this is
+  // identical-by-construction, not a behaviour change.)
+  const flaggedKey = displayFlaggedMove
+    ? makeMoveKey(displayFlaggedMove.gameId, displayFlaggedMove.ply)
     : null;
   const flaggedExplanation = flaggedKey ? explanations[flaggedKey] ?? null : null;
   const flaggedError = flaggedKey ? explainErrors[flaggedKey] ?? null : null;

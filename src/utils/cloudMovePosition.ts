@@ -130,6 +130,9 @@ export function enrichMoveFromPgn(move: EvaluatedMove, pgn: string): EvaluatedMo
  * never retried.
  */
 const ENRICH_ENGINE_ATTEMPTS = 3;
+// Depth the enrich asks Stockfish for. The panel and the drills both use
+// this function, so they must agree on the best move for a position.
+const ENRICH_DEPTH = 12;
 const ENRICH_ENGINE_RETRY_DELAY_MS = 500;
 
 export async function enrichCloudFlaggedMove(
@@ -147,9 +150,20 @@ export async function enrichCloudFlaggedMove(
   let lastError: Error | null = null;
   for (let attempt = 0; attempt < ENRICH_ENGINE_ATTEMPTS; attempt++) {
     try {
-      const best = await evaluate(enriched.fenBefore, 12);
+      const best = await evaluate(enriched.fenBefore, ENRICH_DEPTH);
       const bestUci = best.bestMoveUci;
-      if (bestUci && bestUci.length >= 4) {
+      // A timer-salvaged search can report a best move from a shallow depth
+      // (cold worker): that move can disagree with a full-depth search — the
+      // panel showed Kg7 while the drill's full-depth run showed Bd7 for the
+      // same position. Only accept a best move from a search that reached
+      // (nearly) the requested depth; otherwise retry on the now-warm engine.
+      // Depth-1 is tolerated: a completed search whose final line is a bound
+      // line reports one below the requested depth.
+      if (typeof best.depth === 'number' && best.depth < ENRICH_DEPTH - 1) {
+        lastError = new Error(
+          `Stockfish reached only depth ${best.depth} of ${ENRICH_DEPTH} for this position.`,
+        );
+      } else if (bestUci && bestUci.length >= 4) {
         const probe = new Chess(enriched.fenBefore);
         let bestMove = null;
         try {
@@ -172,8 +186,10 @@ export async function enrichCloudFlaggedMove(
             pvSan: best.pvSan?.length > 0 ? best.pvSan : enriched.pvSan,
           };
         }
+        lastError = new Error('Stockfish could not find the best move for this position.');
+      } else {
+        lastError = new Error('Stockfish could not find the best move for this position.');
       }
-      lastError = new Error('Stockfish could not find the best move for this position.');
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       lastError =

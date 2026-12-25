@@ -3586,7 +3586,6 @@ export default function App() {
           );
         }
         const result = await requestMoveExplanation(moveToExplain, noteToSend, undefined, playerContext);
-        await saveExplanationRecord(move.gameId, move.ply, result);
 
         const tagRecord: MoveTagRecord = {
           key,
@@ -3596,8 +3595,20 @@ export default function App() {
           source: 'explain',
           updatedAt: result.createdAt,
         };
+        // Store the result in state FIRST: a failing IndexedDB write must
+        // never discard a successful Gemini result. The old order awaited
+        // the local save before setExplanations, so a quota/blocked write
+        // turned a good tip into an error and the tip was lost.
         setExplanations((prev) => ({ ...prev, [key]: result }));
         setTags((prev) => ({ ...prev, [key]: tagRecord }));
+        try {
+          await saveExplanationRecord(move.gameId, move.ply, result);
+        } catch (saveErr) {
+          console.warn(
+            '[ChessCoach] Failed to save explanation locally; the tip is still shown this session:',
+            saveErr,
+          );
+        }
         if (coachUser) {
           pushOrQueue(
             () =>
