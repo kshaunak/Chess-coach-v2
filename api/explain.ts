@@ -175,6 +175,12 @@ export default async function handler(
       input: basePrompt,
       systemInstruction,
       thinkingLevel: thinkingLevelFor('explain'),
+      // 15s per attempt (not the 30s default): a slow model must fail
+      // fast so the chain can advance — with the 45s overall budget, a
+      // 30s first attempt left only 15s for the next model and the
+      // request 504d having tried ~1.5 models (2026-12-25). At 15s,
+      // three models get a full attempt inside the budget.
+      attemptTimeoutMs: 15_000,
       schema: (hasThought ? EXPLANATION_WITH_THOUGHT_JSON_SCHEMA : EXPLANATION_JSON_SCHEMA) as unknown as Record<
         string,
         unknown

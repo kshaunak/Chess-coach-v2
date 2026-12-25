@@ -95,7 +95,12 @@ export type { ThinkingLevel };
 export const THINKING_LEVEL_BY_ACTION = {
   tag_batch: 'low',
   weekly_review: 'low',
-  explain: 'medium',
+  // Explanations are short grounded JSON (max 80 words + one-sentence
+  // lesson + a theme enum) from supplied engine data — cheap work, not
+  // open-ended reasoning. Was 'medium': a medium-thinking attempt could
+  // run ~30s, burning most of the 45s generation budget on one model
+  // and 504ing before the chain could advance (2026-12-25).
+  explain: 'low',
   coach_summary: 'medium',
   thought_patterns: 'medium',
   weekly_plan: 'high',
@@ -238,6 +243,15 @@ export interface GenerateOptions {
   validate?: (raw: string) => unknown;
   /** Hint appended to the fallback attempt when the first output failed validation. */
   repairHint?: string;
+  /**
+   * Per-attempt timeout override (ms). Defaults to
+   * `GEMINI_SERVER_TIMEOUT_MS` (30s). A caller whose generation is
+   * short should pass a smaller value: with the 45s overall budget, a
+   * 30s per-attempt cap lets one slow model strand the chain (30s +
+   * 15s left is not enough for a second attempt to finish), while a
+   * 15s cap lets three models get a full attempt inside the budget.
+   */
+  attemptTimeoutMs?: number;
 }
 
 export interface GenerateResult {
@@ -290,7 +304,7 @@ export async function generateWithFallback(
   options: GenerateOptions,
 ): Promise<GenerateResult> {
   const models = modelsToTry();
-  const { input, thinkingLevel, schema, validate, repairHint } = options;
+  const { input, thinkingLevel, schema, validate, repairHint, attemptTimeoutMs } = options;
   // Replacement system instruction when the caller supplied one (the
   // personalised instruction rebuilt server-side from the validated
   // playerContext — see api/playerContext.ts); otherwise the generic
@@ -328,7 +342,7 @@ export async function generateWithFallback(
         thinkingLevel,
         schema,
         systemInstruction,
-        Math.min(GEMINI_SERVER_TIMEOUT_MS, remainingMs),
+        Math.min(attemptTimeoutMs ?? GEMINI_SERVER_TIMEOUT_MS, remainingMs),
       );
       if (validate) {
         const parsed = validate(text);
