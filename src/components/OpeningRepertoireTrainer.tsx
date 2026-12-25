@@ -493,6 +493,37 @@ export function formatPlayerEval(
   return formatEngineScore(scoreCp, null);
 }
 
+/** A line's average eval after 10 moves, player perspective ("+0.35"),
+    or null when the line has no recorded eval — never an invented number. */
+export function formatStandingEval(line: {
+  avgEvalAfter10Cp: number | null;
+  color: PlayerColor;
+}): string | null {
+  if (line.avgEvalAfter10Cp === null) return null;
+  return formatPlayerEval(
+    line.avgEvalAfter10Cp,
+    null,
+    line.color === 'white' ? 'Black' : 'White',
+  );
+}
+
+/** Stockfish scores from the side to move's perspective — flip it when
+    it is the opponent's turn so the readout is always from your
+    perspective (same convention as the refutation score in
+    computeLeakCorrection). */
+export function playerPerspectiveEval(
+  fen: string,
+  res: { scoreCp: number; mate: number | null },
+  playerColor: PlayerColor,
+): { scoreCp: number; mate: number | null } {
+  const turn = new Chess(fen).turn() === 'w' ? 'white' : 'black';
+  if (turn === playerColor) return { scoreCp: res.scoreCp, mate: res.mate };
+  return {
+    scoreCp: -res.scoreCp,
+    mate: res.mate !== null ? -res.mate : null,
+  };
+}
+
 /** One comparable number for an eval: mate dominates, in centipawns. */
 function effectiveCp(scoreCp: number, mate: number | null): number {
   if (mate !== null) return mate > 0 ? 100_000 : -100_000;
@@ -1189,6 +1220,17 @@ export function OpeningRepertoireTrainer({
     arrow?: { startSquare: string; endSquare: string; color: string };
   } | null>(null);
   const [checkingEngine, setCheckingEngine] = useState(false);
+  // Live Stockfish eval of the position on the board, from your
+  // perspective — updated as the drill moves are played. The displayed
+  // eval is always tied to its FEN, so a result for an older position
+  // is never shown; `liveEvalLoading` covers the "evaluating…" state.
+  const [liveEval, setLiveEval] = useState<{
+    fen: string;
+    scoreCp: number;
+    mate: number | null;
+  } | null>(null);
+  const [liveEvalLoading, setLiveEvalLoading] = useState(false);
+  const liveEvalReqRef = useRef(0);
   const recordedRunRef = useRef<string | null>(null);
 
   // Reset board whenever drillLine changes
@@ -1269,6 +1311,54 @@ export function OpeningRepertoireTrainer({
   // The board shows the why step-through while it is active, otherwise
   // the drill position.
   const boardFen = whyFen ?? currentFen;
+
+  // Standing eval for a line with no leak (average eval after 10 moves,
+  // player perspective) — shown in the header and the list row so the
+  // user can see where they stand even without a leak.
+  const standingEval =
+    activeLine && !activeLine.leakMove ? formatStandingEval(activeLine) : null;
+  // The live eval for the position actually on the board — only when
+  // it belongs to that FEN, so a result for an older position is never
+  // displayed.
+  const liveEvalForBoard =
+    liveEval && liveEval.fen === boardFen ? liveEval : null;
+
+  // Live eval of the board position, from your perspective. Debounced
+  // so fast move sequences (opponent auto-play, why step-through
+  // clicks) collapse into one search for the settled position, and
+  // queued behind leak corrections and best-move checks — it never
+  // blocks the drill, and the generation token drops results for
+  // positions the user has already moved past.
+  useEffect(() => {
+    if (!drillLine) {
+      setLiveEvalLoading(false);
+      return;
+    }
+    const fen = boardFen;
+    const req = ++liveEvalReqRef.current;
+    setLiveEvalLoading(true);
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await queueEngineEval(() =>
+            getEngine().evaluatePosition(fen, CORRECTION_DEPTH),
+          );
+          if (liveEvalReqRef.current !== req) return;
+          setLiveEval({
+            fen,
+            ...playerPerspectiveEval(fen, res, drillLine.color),
+          });
+        } catch {
+          // Engine unavailable for this position: keep the previous
+          // eval — it only displays when its FEN matches the board,
+          // so nothing stale is ever shown.
+        } finally {
+          if (liveEvalReqRef.current === req) setLiveEvalLoading(false);
+        }
+      })();
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [boardFen, drillLine, getEngine, queueEngineEval]);
 
   // Labels for the why panel: the leak, the opponent's punishing reply,
   // and the fix — all from the ready correction.
@@ -1780,10 +1870,23 @@ export function OpeningRepertoireTrainer({
                       {activeLine.games} {activeLine.games === 1 ? 'game' : 'games'} · {activeLine.scorePct}% score
                       {activeLine.leakMove
                         ? ` · Slip @ ${activeLine.leakMove.moveNumber}${activeLine.color === 'white' ? '.' : '...'} ${activeLine.leakMove.san}`
-                        : ''}
+                        : standingEval
+                          ? ` · ${standingEval} after 10 moves`
+                          : ''}
                     </p>
                   </div>
                   <div className="flex items-center gap-1.5">
+                    <span
+                      className="font-mono text-[11px] text-[#6B7280] tabular-nums"
+                      title="Live Stockfish eval of the position on the board, from your perspective (depth 12)"
+                    >
+                      Eval{' '}
+                      {liveEvalForBoard
+                        ? formatEngineScore(liveEvalForBoard.scoreCp, liveEvalForBoard.mate)
+                        : liveEvalLoading
+                          ? 'evaluating…'
+                          : '—'}
+                    </span>
                     <span className="font-mono text-[11px] text-[#6B7280] tabular-nums">
                       {Math.min(plyIndex, drillLine.moves.length)}/{drillLine.moves.length} plies
                     </span>
@@ -2291,9 +2394,12 @@ export function OpeningRepertoireTrainer({
                           );
                         }
                         if (loaded?.status === 'ready') {
+                          const standing = formatStandingEval(line);
                           return (
                             <div className="mt-1 text-[11px] text-[#5C6470]">
-                              No leak in the first 24 plies — drill your line as played
+                              {standing
+                                ? `No leak — you're ${standing} after 10 moves · drill your line as played`
+                                : 'No leak in the first 24 plies — drill your line as played'}
                             </div>
                           );
                         }
