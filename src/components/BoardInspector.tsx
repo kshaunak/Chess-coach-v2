@@ -33,6 +33,7 @@ import {
   pvUciToSan,
   StockfishEngineWorker,
 } from '../services/engineWorker.ts';
+import { enrichCloudFlaggedMove } from '../utils/cloudMovePosition.ts';
 import {
   determineGamePhase,
   THEME_LABELS,
@@ -216,14 +217,60 @@ export function BoardInspector({
     setBlindFeedback(null);
   }, [move?.id, thoughtNote]);
 
+  // Supabase-loaded flagged moves carry no FEN, so the board below would
+  // silently show the starting position (the same hole as the Train drill).
+  // Rebuild the position from the game's PGN, plus the best move from the
+  // on-device engine (the server stores none), before the board renders
+  // it. `displayMove` is the move actually shown: the stored one when it
+  // carries a position, the rebuilt one for cloud moves, null while the
+  // rebuild is still running (the board shows a loading state, never
+  // startpos). Metadata (label, opponent, thought notes) keeps using the
+  // raw `move` prop, which is complete even for cloud moves.
+  const [enrichedMove, setEnrichedMove] = useState<EvaluatedMove | null>(null);
+  const [movePositionLoading, setMovePositionLoading] = useState(false);
+  const [movePositionError, setMovePositionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!move || move.fenBefore) {
+      setEnrichedMove(null);
+      setMovePositionLoading(false);
+      setMovePositionError(null);
+      return;
+    }
+    let cancelled = false;
+    setMovePositionLoading(true);
+    setMovePositionError(null);
+    void (async () => {
+      try {
+        const ready = await enrichCloudFlaggedMove(move, (fen, depth) =>
+          getEngine().evaluatePosition(fen, depth),
+        );
+        if (cancelled) return;
+        setEnrichedMove(ready);
+      } catch (err) {
+        if (cancelled) return;
+        setMovePositionError(
+          err instanceof Error ? err.message : 'Could not load this position.',
+        );
+      } finally {
+        if (!cancelled) setMovePositionLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [move, getEngine]);
+
+  const displayMove = move?.fenBefore ? move : enrichedMove;
+
   const hideSolution = Boolean(move && blindMode && !blindRevealed);
   const orientation: PlayerColor = manualOrientation ?? move?.playerColor ?? 'white';
 
   const bestLineSteps = useMemo(() => {
-    if (!move) return [];
-    const uciList = move.pvUci?.length > 0 ? move.pvUci : [move.bestMoveUci];
-    return buildLineSteps(move.fenBefore, uciList, 6);
-  }, [move]);
+    if (!displayMove?.fenBefore) return [];
+    const uciList = displayMove.pvUci?.length > 0 ? displayMove.pvUci : [displayMove.bestMoveUci];
+    return buildLineSteps(displayMove.fenBefore, uciList, 6);
+  }, [displayMove]);
 
   const activePunishment = move ? punishmentCache[move.id] ?? null : null;
   const activeThreat = move ? threatCache[move.id] ?? null : null;
@@ -237,9 +284,9 @@ export function BoardInspector({
           : [];
 
   const handleLoadPunishment = useCallback(async () => {
-    if (!move || punishmentLoading) return;
+    if (!displayMove || punishmentLoading) return;
     setThreatError(null);
-    if (punishmentCache[move.id]) {
+    if (punishmentCache[displayMove.id]) {
       setViewMode('punishment');
       setLineStepIndex(0);
       return;
@@ -248,15 +295,15 @@ export function BoardInspector({
     setPunishmentError(null);
     try {
       const engine = getEngine();
-      const evalRes = await engine.evaluatePosition(move.fenAfter, 12);
-      const steps = buildLineSteps(move.fenAfter, evalRes.pv, 6);
+      const evalRes = await engine.evaluatePosition(displayMove.fenAfter, 12);
+      const steps = buildLineSteps(displayMove.fenAfter, evalRes.pv, 6);
       if (steps.length === 0) {
         setPunishmentError('No follow-up line available (game may be over after this move).');
         return;
       }
       setPunishmentCache((prev) => ({
         ...prev,
-        [move.id]: {
+        [displayMove.id]: {
           steps,
           evalAfterCp: -evalRes.scoreCp,
         },
@@ -270,17 +317,17 @@ export function BoardInspector({
     } finally {
       setPunishmentLoading(false);
     }
-  }, [getEngine, move, punishmentCache, punishmentLoading]);
+  }, [getEngine, displayMove, punishmentCache, punishmentLoading]);
 
   const handleLoadThreat = useCallback(async () => {
-    if (!move || threatLoading) return;
+    if (!displayMove || threatLoading) return;
     setPunishmentError(null);
-    if (threatCache[move.id]) {
+    if (threatCache[displayMove.id]) {
       setViewMode('threat');
       setLineStepIndex(0);
       return;
     }
-    const flipped = buildThreatFen(move.fenBefore);
+    const flipped = buildThreatFen(displayMove.fenBefore);
     if (!flipped.fen) {
       setThreatError(flipped.reason ?? 'Could not compute opponent threat.');
       return;
@@ -297,7 +344,7 @@ export function BoardInspector({
       }
       setThreatCache((prev) => ({
         ...prev,
-        [move.id]: { steps, threatFen: flipped.fen! },
+        [displayMove.id]: { steps, threatFen: flipped.fen! },
       }));
       setViewMode('threat');
       setLineStepIndex(0);
@@ -308,12 +355,12 @@ export function BoardInspector({
     } finally {
       setThreatLoading(false);
     }
-  }, [getEngine, move, threatCache, threatLoading]);
+  }, [getEngine, displayMove, threatCache, threatLoading]);
 
   const executeBlindDrop = useCallback(
     (sourceSquare: string, targetSquare: string, promotion: PromotionPiece): boolean => {
-      if (!move || !hideSolution || blindChecking) return false;
-      const chess = new Chess(move.fenBefore);
+      if (!displayMove || !hideSolution || blindChecking) return false;
+      const chess = new Chess(displayMove.fenBefore);
       let played;
       try {
         played = chess.move({ from: sourceSquare, to: targetSquare, promotion });
@@ -329,7 +376,7 @@ export function BoardInspector({
 
       void (async () => {
         try {
-          if (playedUci === move.bestMoveUci) {
+          if (playedUci === displayMove.bestMoveUci) {
             setBlindFeedback({
               status: 'best',
               san: played.san,
@@ -344,17 +391,17 @@ export function BoardInspector({
           const engine = getEngine();
           const afterEval = await engine.evaluatePosition(fenAfter, 12);
           const myScoreCp = -afterEval.scoreCp;
-          const diffCp = Math.max(0, Math.round(move.evalBeforeCp - myScoreCp));
+          const diffCp = Math.max(0, Math.round(displayMove.evalBeforeCp - myScoreCp));
           // A different promotion piece is a different move: it must not
           // pass on the centipawn tolerance even if the evals are close.
-          if (diffCp <= PUZZLE_TOLERANCE_CP && !hasDifferentPromotion(playedUci, move.bestMoveUci)) {
+          if (diffCp <= PUZZLE_TOLERANCE_CP && !hasDifferentPromotion(playedUci, displayMove.bestMoveUci)) {
             setBlindFeedback({
               status: 'good',
               san: played.san,
               from: played.from,
               to: played.to,
               diffCp,
-              message: `Good alternative! ${played.san} is within ${diffCp} cp of Stockfish's best move (${move.bestMoveSan}).`,
+              message: `Good alternative! ${played.san} is within ${diffCp} cp of Stockfish's best move (${displayMove.bestMoveSan}).`,
             });
           } else {
             setBlindFeedback({
@@ -363,7 +410,7 @@ export function BoardInspector({
               from: played.from,
               to: played.to,
               diffCp,
-              message: `Not quite — ${played.san} drops ${(diffCp / 100).toFixed(2)} pawns vs ${move.bestMoveSan}.`,
+              message: `Not quite — ${played.san} drops ${(diffCp / 100).toFixed(2)} pawns vs ${displayMove.bestMoveSan}.`,
             });
           }
           setBlindRevealed(true);
@@ -376,7 +423,7 @@ export function BoardInspector({
 
       return true;
     },
-    [blindChecking, getEngine, hideSolution, move],
+    [blindChecking, displayMove, getEngine, hideSolution],
   );
 
   const { requestPromotion, promotionPicker } = usePromotionPicker(
@@ -390,28 +437,34 @@ export function BoardInspector({
 
   const handleBlindDrop = useCallback(
     (sourceSquare: string, targetSquare: string | null): boolean => {
-      if (!move || !targetSquare || !hideSolution || blindChecking) return false;
-      if (requestPromotion(move.fenBefore, sourceSquare, targetSquare)) return false;
+      if (!displayMove || !targetSquare || !hideSolution || blindChecking) return false;
+      if (requestPromotion(displayMove.fenBefore, sourceSquare, targetSquare)) return false;
       return executeBlindDrop(sourceSquare, targetSquare, 'q');
     },
-    [blindChecking, executeBlindDrop, hideSolution, move, requestPromotion],
+    [blindChecking, displayMove, executeBlindDrop, hideSolution, requestPromotion],
   );
 
+  // null = no position ready yet (cloud move still rebuilding, or the
+  // rebuild failed). It must NEVER fall back to the starting position:
+  // the old `?? STARTING_FEN` here showed the startpos board for every
+  // cloud-loaded flagged move. The board card renders a loading /
+  // unavailable state instead; the only startpos board left is the
+  // no-move-selected empty state in the render below.
   const position = useMemo(() => {
-    if (!move) return STARTING_FEN;
-    if (hideSolution) return blindTryFen ?? move.fenBefore ?? STARTING_FEN;
-    if (viewMode === 'before') return move.fenBefore ?? STARTING_FEN;
-    if (viewMode === 'after') return move.fenAfter ?? STARTING_FEN;
+    if (!displayMove) return null;
+    if (hideSolution) return blindTryFen ?? displayMove.fenBefore ?? null;
+    if (viewMode === 'before') return displayMove.fenBefore ?? null;
+    if (viewMode === 'after') return displayMove.fenAfter ?? null;
     if (activeSteps.length > 0) {
       if (lineStepIndex <= 0) return activeSteps[0].fenBefore;
       const clamped = Math.min(activeSteps.length - 1, lineStepIndex - 1);
       return activeSteps[clamped].fenAfter;
     }
-    return viewMode === 'punishment' ? move.fenAfter : move.fenBefore;
-  }, [activeSteps, blindTryFen, hideSolution, lineStepIndex, move, viewMode]);
+    return (viewMode === 'punishment' ? displayMove.fenAfter : displayMove.fenBefore) ?? null;
+  }, [activeSteps, blindTryFen, displayMove, hideSolution, lineStepIndex, viewMode]);
 
   const arrows = useMemo(() => {
-    if (!move || hideSolution) return [];
+    if (!displayMove || hideSolution) return [];
     if (viewMode === 'after') return [];
     if (viewMode === 'best_line' || viewMode === 'punishment' || viewMode === 'threat') {
       if (activeSteps.length === 0) return [];
@@ -420,15 +473,15 @@ export function BoardInspector({
       const step = activeSteps[idx];
       const arrowColor =
         viewMode === 'punishment' || viewMode === 'threat'
-          ? step.color === move.playerColor
+          ? step.color === displayMove.playerColor
             ? '#16A34A'
             : '#DC2626'
-          : step.color === move.playerColor
+          : step.color === displayMove.playerColor
             ? '#16A34A'
             : '#2563EB';
       return [{ startSquare: step.from, endSquare: step.to, color: arrowColor }];
     }
-    const isBlunder = move.classification === 'blunder';
+    const isBlunder = displayMove.classification === 'blunder';
     const playedColor = isBlunder ? '#DC2626' : '#D97706';
     // Supabase-loaded flagged moves carry no from/to squares (the server
     // stores only SAN + evals), so bestFrom/bestTo/playedFrom/playedTo
@@ -438,8 +491,8 @@ export function BoardInspector({
     // the first flagged move. Only draw arrows whose squares are present;
     // a missing arrow is far better than a crashed app.
     const list: Array<{ startSquare: string; endSquare: string; color: string }> = [
-      { startSquare: move.bestFrom, endSquare: move.bestTo, color: '#16A34A' },
-      { startSquare: move.playedFrom, endSquare: move.playedTo, color: playedColor },
+      { startSquare: displayMove.bestFrom, endSquare: displayMove.bestTo, color: '#16A34A' },
+      { startSquare: displayMove.playedFrom, endSquare: displayMove.playedTo, color: playedColor },
     ];
     if (blindFeedback && blindFeedback.status !== 'best') {
       list.push({
@@ -458,11 +511,11 @@ export function BoardInspector({
         typeof a.endSquare === 'string' &&
         a.endSquare.length >= 2,
     );
-  }, [activeSteps, blindFeedback, hideSolution, lineStepIndex, move, viewMode]);
+  }, [activeSteps, blindFeedback, displayMove, hideSolution, lineStepIndex, viewMode]);
 
   const squareStyles = useMemo(() => {
-    if (!move || hideSolution) return {};
-    const isBlunder = move.classification === 'blunder';
+    if (!displayMove || hideSolution) return {};
+    const isBlunder = displayMove.classification === 'blunder';
     const playedTint = isBlunder ? 'rgba(220, 38, 38, 0.22)' : 'rgba(217, 119, 6, 0.22)';
     const bestTint = 'rgba(22, 163, 74, 0.22)';
 
@@ -472,7 +525,7 @@ export function BoardInspector({
       if (lastPlayedIdx >= 0 && lastPlayedIdx < activeSteps.length) {
         const s = activeSteps[lastPlayedIdx];
         const tint =
-          (viewMode === 'punishment' || viewMode === 'threat') && s.color !== move.playerColor
+          (viewMode === 'punishment' || viewMode === 'threat') && s.color !== displayMove.playerColor
             ? 'rgba(220, 38, 38, 0.22)'
             : 'rgba(22, 163, 74, 0.2)';
         return {
@@ -485,30 +538,30 @@ export function BoardInspector({
 
     if (viewMode === 'after') {
       return {
-        [move.playedFrom]: { backgroundColor: playedTint },
-        [move.playedTo]: { backgroundColor: playedTint },
+        [displayMove.playedFrom]: { backgroundColor: playedTint },
+        [displayMove.playedTo]: { backgroundColor: playedTint },
       };
     }
 
     return {
-      [move.bestTo]: { backgroundColor: bestTint },
-      [move.playedFrom]: { backgroundColor: playedTint },
-      [move.playedTo]: { backgroundColor: playedTint },
+      [displayMove.bestTo]: { backgroundColor: bestTint },
+      [displayMove.playedFrom]: { backgroundColor: playedTint },
+      [displayMove.playedTo]: { backgroundColor: playedTint },
     };
-  }, [activeSteps, hideSolution, lineStepIndex, move, viewMode]);
+  }, [activeSteps, displayMove, hideSolution, lineStepIndex, viewMode]);
 
   const pvSanMoves = useMemo(() => {
-    if (!move) return [];
-    if (Array.isArray(move.pvSan) && move.pvSan.length > 0) {
-      return move.pvSan.slice(0, PV_SAN_LIMIT);
+    if (!displayMove) return [];
+    if (Array.isArray(displayMove.pvSan) && displayMove.pvSan.length > 0) {
+      return displayMove.pvSan.slice(0, PV_SAN_LIMIT);
     }
-    return pvUciToSan(move.fenBefore, move.pvUci, PV_SAN_LIMIT);
-  }, [move]);
+    return pvUciToSan(displayMove.fenBefore, displayMove.pvUci, PV_SAN_LIMIT);
+  }, [displayMove]);
 
   const gamePhase = useMemo(() => {
-    if (!move) return null;
-    return move.gamePhase ?? determineGamePhase(move.moveNumber, move.fenBefore);
-  }, [move]);
+    if (!displayMove) return null;
+    return displayMove.gamePhase ?? determineGamePhase(displayMove.moveNumber, displayMove.fenBefore);
+  }, [displayMove]);
 
   const handleFlip = () => {
     setManualOrientation((current) => {
@@ -518,33 +571,39 @@ export function BoardInspector({
   };
 
   const handleSaveThoughtAndStay = () => {
-    if (!move) return;
+    const target = displayMove ?? move;
+    if (!target) return;
     const cleaned = draftThought.trim();
-    onSaveThought(move, cleaned, cleaned.length === 0);
+    onSaveThought(target, cleaned, cleaned.length === 0);
     setThoughtStepDone(true);
   };
 
   const handleSkipThought = () => {
-    if (!move) return;
+    const target = displayMove ?? move;
+    if (!target) return;
     setDraftThought('');
-    onSaveThought(move, '', true);
+    onSaveThought(target, '', true);
     setThoughtStepDone(true);
   };
 
   const handleTriggerExplain = () => {
-    if (!move) return;
+    const target = displayMove ?? move;
+    if (!target) return;
     const cleaned = draftThought.trim();
     if (!thoughtStepDone) {
-      onSaveThought(move, cleaned, cleaned.length === 0);
+      onSaveThought(target, cleaned, cleaned.length === 0);
       setThoughtStepDone(true);
     }
-    onExplain(move, cleaned.length > 0 ? cleaned : undefined);
+    onExplain(target, cleaned.length > 0 ? cleaned : undefined);
   };
 
   const { onSquareClick, onPieceDrop, squareStyles: clickSquareStyles } = useClickToMove({
-    fen: position,
-    enabled: hideSolution && !blindChecking && Boolean(move),
-    turnColor: move?.playerColor,
+    // '' is never a real position: the hook wraps every Chess(fen) in a
+    // try/catch, and it is disabled (and the board unrendered) while the
+    // position is null, so no move can be played from a placeholder.
+    fen: position ?? '',
+    enabled: hideSolution && !blindChecking && Boolean(displayMove),
+    turnColor: displayMove?.playerColor,
     onMove: (from, to) => handleBlindDrop(from, to),
     customSquareStyles: squareStyles,
   });
@@ -633,28 +692,52 @@ export function BoardInspector({
         </div>
       </div>
 
-      {/* Board */}
+      {/* Board — a missing position never renders as the starting position.
+          Loading: the cloud move's position is being rebuilt from its PGN.
+          Unavailable: the rebuild failed (the game could not be loaded or
+          the PGN could not be replayed). No move selected: the empty
+          startpos board, as before — there is no game position to show. */}
       <div className="p-4 bg-[#FAF9F7]">
-        <div className="w-full max-w-[440px] mx-auto aspect-square rounded-md overflow-hidden border border-[#D6CFC2]">
-          <Chessboard
-            options={{
-              id: 'chess-coach-board',
-              position,
-              boardOrientation: orientation,
-              allowDragging: hideSolution && !blindChecking,
-              onSquareClick,
-              onPieceDrop,
-              allowDrawingArrows: true,
-              clearArrowsOnPositionChange: true,
-              arrows,
-              squareStyles: clickSquareStyles,
-              darkSquareStyle: { backgroundColor: '#B58863' },
-              lightSquareStyle: { backgroundColor: '#F0D9B5' },
-              showNotation: true,
-              animationDurationInMs: 180,
-            }}
-          />
-        </div>
+        {move && movePositionLoading ? (
+          <div className="w-full max-w-[440px] mx-auto aspect-square rounded-md border border-[#D6CFC2] bg-white flex flex-col items-center justify-center gap-2 text-center px-6">
+            <Loader2 size={20} className="animate-spin text-[#5C6470]" />
+            <p className="text-sm font-medium text-[#14171A]">Loading position…</p>
+            <p className="text-xs text-[#6B7280]">Rebuilding this move from your game.</p>
+          </div>
+        ) : move && position === null ? (
+          <div
+            role="alert"
+            className="w-full max-w-[440px] mx-auto aspect-square rounded-md border border-[#D6CFC2] bg-white flex flex-col items-center justify-center gap-2 text-center px-6"
+          >
+            <AlertCircle size={20} className="text-[#C81E1E]" />
+            <p className="text-sm font-medium text-[#14171A]">Position unavailable</p>
+            <p className="text-xs text-[#6B7280] leading-relaxed">
+              {movePositionError ??
+                'This move has no stored position and it could not be rebuilt from the game record.'}
+            </p>
+          </div>
+        ) : (
+          <div className="w-full max-w-[440px] mx-auto aspect-square rounded-md overflow-hidden border border-[#D6CFC2]">
+            <Chessboard
+              options={{
+                id: 'chess-coach-board',
+                position: position ?? STARTING_FEN,
+                boardOrientation: orientation,
+                allowDragging: hideSolution && !blindChecking,
+                onSquareClick,
+                onPieceDrop,
+                allowDrawingArrows: true,
+                clearArrowsOnPositionChange: true,
+                arrows,
+                squareStyles: clickSquareStyles,
+                darkSquareStyle: { backgroundColor: '#B58863' },
+                lightSquareStyle: { backgroundColor: '#F0D9B5' },
+                showNotation: true,
+                animationDurationInMs: 180,
+              }}
+            />
+          </div>
+        )}
       </div>
 
       {/* Details */}
@@ -887,7 +970,7 @@ export function BoardInspector({
                   <div className="text-[11px] font-medium text-[#6B7280]">Engine best</div>
                   <div className="mt-1 font-mono text-sm font-semibold text-[#15803D] flex items-center gap-1.5">
                     <span aria-hidden="true" className="inline-block h-2 w-2 rounded-sm bg-[#16A34A]" />
-                    {move.bestMoveSan}
+                    {displayMove?.bestMoveSan ?? move.bestMoveSan ?? '—'}
                   </div>
                 </div>
 
@@ -1110,8 +1193,11 @@ export function BoardInspector({
           <div className="pt-2 border-t border-[#EFEFEA] flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
-              onClick={() => onAskAboutPosition(position)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#14171A] hover:underline cursor-pointer"
+              onClick={() => {
+                if (position) onAskAboutPosition(position);
+              }}
+              disabled={position === null}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#14171A] hover:underline disabled:opacity-35 disabled:no-underline cursor-pointer disabled:cursor-not-allowed"
             >
               <MessageSquare size={12} aria-hidden="true" />
               Ask about this position

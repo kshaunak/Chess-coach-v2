@@ -12,16 +12,22 @@
  * they are fetched on demand: the leak's `exampleGameIds` are fetched
  * through the existing fetch-games proxy and the drill positions are
  * taken from the fetched games' analyses (`buildLessonExamplesFromFetched`).
- * A fetched analysis carries `fenBefore` on every flagged move, so no
- * replay is needed in the normal case; `fenBeforePlyFromPgn` rebuilds the
- * position by replaying the game's PGN to the flagged ply (the same
- * chess.js pattern TrainTab's blind-spot quiz uses) only when a fetched
- * flagged move has no FEN stored.
+ * A locally analysed game carries `fenBefore` on every flagged move, but
+ * a cloud-fetched analysis carries none (the server stores only
+ * ply/SAN/evals), so `fenBeforePlyFromPgn` rebuilds the position by
+ * replaying the game's PGN to the flagged ply (the same chess.js pattern
+ * TrainTab's blind-spot quiz uses) whenever a fetched flagged move has
+ * no FEN stored.
  */
-import { Chess } from 'chess.js';
 import type { EvaluatedMove, GameAnalysisResult, ThinkingError } from '../types/chess.ts';
 import { THINKING_ERROR_LABELS } from './coachExplanation.ts';
 import type { ArchiveSummary } from './archiveSummary.ts';
+
+// PGN replay lives in the shared util now (TrainTab and the Review
+// inspector rebuild cloud-move positions with it too); imported for use
+// below and re-exported so existing importers keep working.
+import { fenBeforePlyFromPgn } from '../utils/cloudMovePosition.ts';
+export { fenBeforePlyFromPgn };
 
 export interface PersonalLessonExample {
   moveId: string;
@@ -206,33 +212,6 @@ function toExample(m: EvaluatedMove): PersonalLessonExample {
     evalDrop: m.evalDrop,
     classification: m.classification,
   };
-}
-
-/**
- * Rebuild the position BEFORE ply `ply` (1-based half-move count) by
- * replaying the game's PGN with chess.js — the same pattern TrainTab's
- * blind-spot quiz uses. Returns null when the PGN cannot be replayed to
- * that ply. Only a fallback: fetched analyses normally carry `fenBefore`
- * on every flagged move, so this is used solely when a fetched move has
- * no FEN stored.
- */
-export function fenBeforePlyFromPgn(pgn: string, ply: number): string | null {
-  if (!pgn || ply < 1) return null;
-  try {
-    const loader = new Chess();
-    loader.loadPgn(pgn, { strict: false });
-    const history = loader.history({ verbose: true });
-    if (ply - 1 > history.length) return null;
-    const replay = new Chess();
-    for (let i = 0; i < ply - 1; i++) {
-      const mv = history[i];
-      const executed = replay.move({ from: mv.from, to: mv.to, promotion: mv.promotion });
-      if (!executed) return null;
-    }
-    return replay.fen();
-  } catch {
-    return null;
-  }
 }
 
 /**

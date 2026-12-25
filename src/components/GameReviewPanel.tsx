@@ -735,8 +735,15 @@ export function GameReviewPanel({
           ply: activeFlaggedMove.ply - 1,
           scoreWhiteCp: isWhite ? activeFlaggedMove.evalBeforeCp : -activeFlaggedMove.evalBeforeCp,
           mateWhite: null,
-          bestMoveUci: `${activeFlaggedMove.bestFrom}${activeFlaggedMove.bestTo}`,
-          bestMoveSan: activeFlaggedMove.bestMoveSan,
+          // Cloud-loaded flagged moves carry no best-move squares: the
+          // template below would produce the bogus UCI
+          // "undefinedundefined". Prefer the stored UCI, else null.
+          bestMoveUci:
+            activeFlaggedMove.bestMoveUci ??
+            (activeFlaggedMove.bestFrom && activeFlaggedMove.bestTo
+              ? `${activeFlaggedMove.bestFrom}${activeFlaggedMove.bestTo}`
+              : null),
+          bestMoveSan: activeFlaggedMove.bestMoveSan ?? null,
           pvSan: activeFlaggedMove.pvSan ?? [],
           depth: 12,
         };
@@ -1148,8 +1155,27 @@ export function GameReviewPanel({
       if (!targetSquare || isScoringGame || isGradingRetry) return false;
 
       if (isRetryingMistake && activeFlaggedMove) {
+        // The flagged move itself carries no position for cloud-loaded
+        // games (the server stores only ply/SAN/evals) — rebuild the retry
+        // board from the game's PGN replay instead. `activePlyObj` is that
+        // replay: using the flagged move's fenBefore here silently opened
+        // the starting position, so every retry attempt was validated
+        // against the wrong board and rejected. The best move likewise
+        // comes from the flagged move, else the game's full eval for this
+        // ply; when neither has one, the eval-tolerance grading below
+        // still works and the exact-match check is simply skipped.
+        const retryFen = activePlyObj?.fenBefore ?? activeFlaggedMove.fenBefore;
+        const retryBestUci =
+          activeFlaggedMove.bestMoveUci ??
+          evalsByPly[(activePlyObj?.ply ?? 0) - 1]?.bestMoveUci ??
+          null;
+        const retryBestSan =
+          activeFlaggedMove.bestMoveSan ??
+          evalsByPly[(activePlyObj?.ply ?? 0) - 1]?.bestMoveSan ??
+          null;
+        if (!retryFen) return false;
         try {
-          const check = new Chess(activeFlaggedMove.fenBefore);
+          const check = new Chess(retryFen);
           const attempt = check.move({
             from: sourceSquare,
             to: targetSquare,
@@ -1157,9 +1183,9 @@ export function GameReviewPanel({
           });
           if (!attempt) return false;
           const attemptUci = `${attempt.from}${attempt.to}${attempt.promotion ?? ''}`;
-          const bestUci = activeFlaggedMove.bestMoveUci;
+          const bestUci = retryBestUci;
 
-          if (attemptUci === bestUci) {
+          if (bestUci !== null && attemptUci === bestUci) {
             setRetryFeedback({
               status: 'solved',
               playedSan: attempt.san,
@@ -1181,12 +1207,14 @@ export function GameReviewPanel({
 
               // A different promotion piece is a different move: =Q where
               // the best move is =N must not be "solved" by the tolerance.
-              if (dropCp <= RETRY_TOLERANCE_CP && !hasDifferentPromotion(attemptUci, bestUci)) {
+              // (When the best move is unknown — unscored cloud game — the
+              // tolerance alone decides.)
+              if (dropCp <= RETRY_TOLERANCE_CP && (bestUci === null || !hasDifferentPromotion(attemptUci, bestUci))) {
                 setRetryFeedback({
                   status: 'solved',
                   playedSan: attempt.san,
                   dropCp,
-                  message: `Nice find! ${attempt.san} keeps the position nearly equal to ${activeFlaggedMove.bestMoveSan}.`,
+                  message: `Nice find! ${attempt.san} keeps the position nearly equal to ${retryBestSan ?? 'the best move'}.`,
                 });
               } else if (dropCp < 150) {
                 setRetryFeedback({
@@ -1208,7 +1236,9 @@ export function GameReviewPanel({
                 status: 'wrong',
                 playedSan: attempt.san,
                 dropCp: 0,
-                message: `${attempt.san} is not Stockfish's top move (${activeFlaggedMove.bestMoveSan}).`,
+                message: retryBestSan
+                  ? `${attempt.san} is not Stockfish's top move (${retryBestSan}).`
+                  : `${attempt.san} is not Stockfish's top move.`,
               });
             } finally {
               setIsGradingRetry(false);
@@ -1257,6 +1287,8 @@ export function GameReviewPanel({
     },
     [
       activeFlaggedMove,
+      activePlyObj,
+      evalsByPly,
       evaluateSingleFen,
       gameBoardPosition,
       isExploringVariation,
@@ -1288,8 +1320,10 @@ export function GameReviewPanel({
       if (!targetSquare || isScoringGame || isGradingRetry) return false;
       // Promotion: open the picker instead of auto-queening; the move runs
       // only on the user's choice, and cancelling cancels the move.
+      // Retry uses the PGN-replayed ply position (see executeBoardMove):
+      // the flagged move's own fenBefore is missing for cloud games.
       const startFen = isRetryingMistake && activeFlaggedMove
-        ? activeFlaggedMove.fenBefore
+        ? activePlyObj?.fenBefore ?? activeFlaggedMove.fenBefore
         : isExploringVariation
           ? variationSteps[variationSteps.length - 1]?.fenAfter ?? gameBoardPosition
           : gameBoardPosition;
@@ -1298,6 +1332,7 @@ export function GameReviewPanel({
     },
     [
       activeFlaggedMove,
+      activePlyObj,
       executeBoardMove,
       gameBoardPosition,
       isExploringVariation,

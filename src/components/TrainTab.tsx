@@ -16,6 +16,7 @@ import { getGameFullEval, getGameRecord, makeMoveKey } from '../services/db.ts';
 import { fetchGames } from '../services/supabaseSync.ts';
 import { formatArchiveUpdated, type ArchiveSummary } from '../services/archiveSummary.ts';
 import { cpToPawns, MATE_CLAMP_CP, StockfishEngineWorker } from '../services/engineWorker.ts';
+import { enrichCloudFlaggedMove } from '../utils/cloudMovePosition.ts';
 import { formatEvalCp } from '../services/analysisService.ts';
 import { fetchLichessPuzzleByTheme } from '../services/lichessApi.ts';
 import { requestMoveExplanation, THEME_LABELS } from '../services/coachExplanation.ts';
@@ -192,42 +193,6 @@ export function TrainTab({
   const [weakestDrillError, setWeakestDrillError] = useState<string | null>(null);
   const [retestJumpError, setRetestJumpError] = useState<string | null>(null);
 
-  const drillWeakestLeak = useCallback(() => {
-    const leak = weakestArchiveLeak;
-    if (!leak || (leak.exampleGameIds ?? []).length === 0 || weakestDrilling) return;
-    setWeakestDrilling(true);
-    setWeakestDrillError(null);
-    void (async () => {
-      try {
-        const res = await fetchGames((leak.exampleGameIds ?? []).slice(0, 4));
-        if (!res.ok) {
-          setWeakestDrillError(`Could not fetch an example game (${res.error.message}).`);
-          return;
-        }
-        let worst: EvaluatedMove | null = null;
-        for (const analysis of res.data.analyses) {
-          for (const m of analysis.flaggedMoves) {
-            if (!worst || m.evalDrop > worst.evalDrop) worst = m;
-          }
-        }
-        if (!worst) {
-          setWeakestDrillError(
-            'No flagged move could be loaded from the example games — open one of them in Review to drill it.',
-          );
-          return;
-        }
-        setMode('own');
-        setActiveOwnMove(worst);
-      } catch (err) {
-        setWeakestDrillError(
-          err instanceof Error ? err.message : 'Could not fetch an example game.',
-        );
-      } finally {
-        setWeakestDrilling(false);
-      }
-    })();
-  }, [weakestArchiveLeak, weakestDrilling]);
-
   // Keep the currently shown move pinned in state so updating puzzleProgress (which removes
   // it from duePuzzles immediately) does NOT skip away before the user reads the feedback.
   const [activeOwnMove, setActiveOwnMove] = useState<EvaluatedMove | null>(
@@ -236,17 +201,19 @@ export function TrainTab({
   const [sessionGradedKeys, setSessionGradedKeys] = useState<Record<string, boolean>>({});
   const currentOwnMove = activeOwnMove;
 
-  useEffect(() => {
-    if (!activeOwnMove && duePuzzles.length > 0) {
-      setActiveOwnMove(duePuzzles[0]);
-    }
-  }, [activeOwnMove, duePuzzles]);
-
   const [stepTarget, setStepTarget] = useState<DrillStepTarget | null>(null);
   const [drillLineSan, setDrillLineSan] = useState<string[]>([]);
-  const [ownFen, setOwnFen] = useState<string>(
-    currentOwnMove?.fenBefore ?? 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
-  );
+  // null = no position ready yet. A missing fenBefore must NEVER fall back
+  // to the starting position: react-chessboard renders startpos for an
+  // undefined/empty position, which is exactly the cloud-drill bug (a
+  // Supabase-loaded flagged move carries no FEN). The board is only
+  // rendered once ownFen holds a real FEN; until then the loading /
+  // unavailable state in the board card is shown instead.
+  const [ownFen, setOwnFen] = useState<string | null>(currentOwnMove?.fenBefore ?? null);
+  // While a cloud move's position is being rebuilt from its PGN (+ the
+  // best move from the on-device engine), the drill shows a loading state.
+  const [ownPositionLoading, setOwnPositionLoading] = useState(false);
+  const [ownPositionError, setOwnPositionError] = useState<string | null>(null);
   const [ownBoardView, setOwnBoardView] = useState<'before' | 'after'>('before');
   const [ownChecking, setOwnChecking] = useState(false);
   const [ownCheckingMsg, setOwnCheckingMsg] = useState('Checking your move with Stockfish (depth 12)...');
@@ -292,7 +259,14 @@ export function TrainTab({
     setOwnTimedOut(false);
     setTimeLeft(null);
     setDrillLineSan([]);
-    if (move) {
+    setOwnPositionError(null);
+    // Defensive guard: a move without a position must NEVER become the
+    // starting position. A cloud-loaded flagged move carries no fenBefore,
+    // and the old code set ownFen to it (undefined), which react-chessboard
+    // renders as startpos — the drill showed the wrong board. Leave the
+    // board empty (ownFen null) until a real FEN is ready; the board card
+    // renders a loading / unavailable state instead.
+    if (move && move.fenBefore) {
       setOwnFen(move.fenBefore);
       setStepTarget({
         fenBefore: move.fenBefore,
@@ -305,13 +279,116 @@ export function TrainTab({
         stepNumber: 1,
       });
     } else {
+      setOwnFen(null);
       setStepTarget(null);
     }
   }, []);
 
+  // Open a drill move, rebuilding its position first when it has none.
+  // Cloud-loaded flagged moves carry no fenBefore (the server stores only
+  // ply/SAN/evals), so opening one as a drill must rebuild it: replay the
+  // game's PGN to the move's ply, then ask the on-device engine for the
+  // best move so the drill can be graded "best" exactly. Until the rebuild
+  // finishes the board shows a loading state, never startpos. A stale
+  // rebuild (the user moved on to another puzzle) is discarded by run id.
+  const prepareRunIdRef = useRef(0);
+  const selectOwnMove = useCallback(
+    (raw: EvaluatedMove | null) => {
+      const runId = ++prepareRunIdRef.current;
+      if (!raw) {
+        setActiveOwnMove(null);
+        setOwnPositionLoading(false);
+        setOwnPositionError(null);
+        return;
+      }
+      if (raw.fenBefore) {
+        // Locally analysed (or already rebuilt) move: open immediately.
+        setActiveOwnMove(raw);
+        setOwnPositionLoading(false);
+        setOwnPositionError(null);
+        return;
+      }
+      setActiveOwnMove(raw);
+      setOwnFen(null);
+      setStepTarget(null);
+      setOwnPositionLoading(true);
+      setOwnPositionError(null);
+      void (async () => {
+        try {
+          const ready = await enrichCloudFlaggedMove(raw, (fen, depth) =>
+            getEngine().evaluatePosition(fen, depth),
+          );
+          if (prepareRunIdRef.current !== runId) return;
+          setActiveOwnMove(ready);
+          resetCurrentOwnPuzzle(ready);
+        } catch (err) {
+          if (prepareRunIdRef.current !== runId) return;
+          setOwnPositionError(
+            err instanceof Error ? err.message : 'Could not load this position.',
+          );
+        } finally {
+          if (prepareRunIdRef.current === runId) setOwnPositionLoading(false);
+        }
+      })();
+    },
+    [getEngine, resetCurrentOwnPuzzle],
+  );
+
+  // The initial queue head may itself be a cloud move — prepare it on mount.
+  const didPrepareInitialRef = useRef(false);
+  useEffect(() => {
+    if (didPrepareInitialRef.current) return;
+    didPrepareInitialRef.current = true;
+    if (activeOwnMove && !activeOwnMove.fenBefore) selectOwnMove(activeOwnMove);
+  }, [activeOwnMove, selectOwnMove]);
+
   useEffect(() => {
     resetCurrentOwnPuzzle(currentOwnMove);
   }, [currentOwnMove?.id, resetCurrentOwnPuzzle]);
+
+  // "Drill it" fetches an example game on demand and opens its worst
+  // flagged move as the drill.
+  const drillWeakestLeak = useCallback(() => {
+    const leak = weakestArchiveLeak;
+    if (!leak || (leak.exampleGameIds ?? []).length === 0 || weakestDrilling) return;
+    setWeakestDrilling(true);
+    setWeakestDrillError(null);
+    void (async () => {
+      try {
+        const res = await fetchGames((leak.exampleGameIds ?? []).slice(0, 4));
+        if (!res.ok) {
+          setWeakestDrillError(`Could not fetch an example game (${res.error.message}).`);
+          return;
+        }
+        let worst: EvaluatedMove | null = null;
+        for (const analysis of res.data.analyses) {
+          for (const m of analysis.flaggedMoves) {
+            if (!worst || m.evalDrop > worst.evalDrop) worst = m;
+          }
+        }
+        if (!worst) {
+          setWeakestDrillError(
+            'No flagged move could be loaded from the example games — open one of them in Review to drill it.',
+          );
+          return;
+        }
+        setMode('own');
+        selectOwnMove(worst);
+      } catch (err) {
+        setWeakestDrillError(
+          err instanceof Error ? err.message : 'Could not fetch an example game.',
+        );
+      } finally {
+        setWeakestDrilling(false);
+      }
+    })();
+  }, [weakestArchiveLeak, weakestDrilling, selectOwnMove]);
+
+  useEffect(() => {
+    if (!activeOwnMove && duePuzzles.length > 0) {
+      selectOwnMove(duePuzzles[0]);
+    }
+  }, [activeOwnMove, duePuzzles, selectOwnMove]);
 
   // Tranche 3 — a drill handed over from the post-game debrief opens the
   // own-blunder drill on exactly that move. Guarded by a ref so the same
@@ -323,10 +400,9 @@ export function TrainTab({
     if (consumedDrillKeyRef.current === key) return;
     consumedDrillKeyRef.current = key;
     setMode('own');
-    setActiveOwnMove(requestedDrillMove);
-    resetCurrentOwnPuzzle(requestedDrillMove);
+    selectOwnMove(requestedDrillMove);
     onConsumeRequestedDrill?.();
-  }, [requestedDrillMove, onConsumeRequestedDrill, resetCurrentOwnPuzzle]);
+  }, [requestedDrillMove, onConsumeRequestedDrill, selectOwnMove]);
 
   // --- Lichess puzzles ---
   const defaultTheme = weakThemes[0] ?? 'hanging_piece';
@@ -762,24 +838,24 @@ export function TrainTab({
 
   const handleNextOwnPuzzle = useCallback(() => {
     if (duePuzzles.length === 0) {
-      setActiveOwnMove(null);
+      selectOwnMove(null);
       return;
     }
     if (!currentOwnMove) {
-      setActiveOwnMove(duePuzzles[0]);
+      selectOwnMove(duePuzzles[0]);
       return;
     }
     const idx = duePuzzles.findIndex((m) => m.id === currentOwnMove.id);
     if (idx === -1) {
       // Current move was already graded and removed from duePuzzles; load the next due move.
-      setActiveOwnMove(duePuzzles[0]);
+      selectOwnMove(duePuzzles[0]);
     } else if (duePuzzles.length === 1) {
       // Only one due puzzle remains and it wasn't graded yet.
       resetCurrentOwnPuzzle(currentOwnMove);
     } else {
-      setActiveOwnMove(duePuzzles[(idx + 1) % duePuzzles.length]);
+      selectOwnMove(duePuzzles[(idx + 1) % duePuzzles.length]);
     }
-  }, [currentOwnMove, duePuzzles, resetCurrentOwnPuzzle]);
+  }, [currentOwnMove, duePuzzles, resetCurrentOwnPuzzle, selectOwnMove]);
 
   const loadLichessPuzzle = useCallback(async (themeOverride?: string | null) => {
     // A pending opponent reply from the previous puzzle must not land on the new one.
@@ -1161,7 +1237,7 @@ export function TrainTab({
         if (move) {
           setRetestJumpError(null);
           setMode('own');
-          setActiveOwnMove(move);
+          selectOwnMove(move);
           return;
         }
         setRetestJumpError(null);
@@ -1183,7 +1259,7 @@ export function TrainTab({
               return;
             }
             setMode('own');
-            setActiveOwnMove(fetched);
+            selectOwnMove(fetched);
           } catch (err) {
             setRetestJumpError(
               err instanceof Error ? err.message : 'Could not open that re-test game.',
@@ -1198,7 +1274,7 @@ export function TrainTab({
         void loadLichessPuzzle(item.theme ?? null);
       }
     },
-    [allMoves, loadLichessPuzzle],
+    [allMoves, loadLichessPuzzle, selectOwnMove],
   );
 
   const ownBoardPosition = ownFeedback
@@ -1212,8 +1288,11 @@ export function TrainTab({
     onPieceDrop: onOwnPieceDrop,
     squareStyles: ownSquareStyles,
   } = useClickToMove({
-    fen: ownBoardPosition,
-    enabled: !ownFeedback && !ownChecking && Boolean(currentOwnMove),
+    // '' is never a real position: the hook wraps every Chess(fen) in a
+    // try/catch, and it is disabled (and the board unrendered) while
+    // ownFen is null, so no move can be played from a placeholder.
+    fen: ownBoardPosition ?? '',
+    enabled: !ownFeedback && !ownChecking && Boolean(currentOwnMove) && ownFen !== null,
     turnColor: currentOwnMove?.playerColor,
     onMove: (from, to) => handleOwnPieceDrop(from, to),
   });
@@ -1459,16 +1538,49 @@ export function TrainTab({
           {/* Board */}
           <div className="lg:col-span-6 bg-white border border-[#E5E5E0] rounded-xl p-4 sm:p-5 space-y-3">
             {currentOwnMove ? (
+              ownPositionLoading ? (
+                <div className="py-20 text-center space-y-3">
+                  <Loader2 size={20} className="animate-spin mx-auto text-[#5C6470]" />
+                  <p className="text-sm font-medium text-[#14171A]">Loading position…</p>
+                  <p className="text-xs text-[#6B7280]">
+                    Rebuilding this move from your game.
+                  </p>
+                </div>
+              ) : ownPositionError || (!ownFen && !ownFeedback) ? (
+                <div role="alert" className="py-16 px-4 text-center space-y-3">
+                  <AlertCircle size={20} className="mx-auto text-[#C81E1E]" />
+                  <p className="text-sm font-medium text-[#14171A]">Position unavailable</p>
+                  <p className="text-xs text-[#6B7280] leading-relaxed">
+                    {ownPositionError ??
+                      'This move has no stored position and it could not be rebuilt from the game record.'}
+                  </p>
+                  <div className="flex justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => selectOwnMove(currentOwnMove)}
+                      className="h-9 px-3.5 text-xs font-medium bg-[#F8F8F6] border border-[#E5E5E0] text-[#14171A] rounded-lg hover:bg-[#EFEFEA] cursor-pointer"
+                    >
+                      Try again
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleNextOwnPuzzle}
+                      className="h-9 px-4 text-xs font-semibold bg-[#14171A] text-white rounded-lg hover:bg-[#2A2F36] cursor-pointer"
+                    >
+                      Skip
+                    </button>
+                  </div>
+                </div>
+              ) : (
               <>
                 <div className="w-full max-w-[480px] mx-auto aspect-square rounded-md overflow-hidden border border-[#D6CFC2]">
                   <Chessboard
                     options={{
                       id: 'train-own-board',
-                      position: ownFeedback
-                        ? ownBoardView === 'before'
-                          ? ownFeedback.fenBeforeStep
-                          : ownFeedback.playedFenAfter
-                        : ownFen,
+                      // The board card only renders the Chessboard once a
+                      // real FEN is ready (ownFen set, or feedback FENs
+                      // after a graded move), so this is never null here.
+                      position: ownBoardPosition!,
                       boardOrientation: currentOwnMove.playerColor,
                       allowDragging: !ownFeedback && !ownChecking,
                       onSquareClick: onOwnSquareClick,
@@ -1550,6 +1662,7 @@ export function TrainTab({
                   </div>
                 )}
               </>
+              )
             ) : (
               <div className="py-20 text-center space-y-2">
                 <p className="text-sm font-medium text-[#14171A]">Due today queue is clear</p>
