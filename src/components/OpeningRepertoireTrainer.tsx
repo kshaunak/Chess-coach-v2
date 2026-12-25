@@ -339,6 +339,23 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 /**
+ * Pick the example game to drill from the fetched candidates. The
+ * archive flags an opening as a leak from flagged moves across ALL its
+ * games (any ply), while a row's leak is the worst ≥100cp slip in the
+ * first 24 plies of ONE example game — so the most-flagged example
+ * game can still be clean in its first 24 plies while the filter
+ * lists the line under Leaks. Prefer a candidate that actually has a
+ * leak, so the filter and the row agree whenever one of the fetched
+ * example games has an early slip; fall back to the first loadable
+ * game when none does.
+ */
+export function pickExampleGame<T extends { leakMove?: RepertoireLine['leakMove'] }>(
+  candidates: T[],
+): T | null {
+  return candidates.find((c) => c.leakMove) ?? candidates[0] ?? null;
+}
+
+/**
  * Load one line's quiz moves. First tries the archive's example game ids
  * via the existing fetch-games proxy (PGN → first 24 plies), then the
  * local fallback above. Never invents moves: when nothing yields a
@@ -361,6 +378,7 @@ async function loadLineMoves(
       if (res.ok) {
         const gameById = new Map(res.data.games.map((g) => [g.gameId, g]));
         const analysisById = new Map(res.data.analyses.map((a) => [a.gameId, a]));
+        const candidates: Extract<LoadedLineMoves, { status: 'ready' }>[] = [];
         for (const id of line.exampleGameIds) {
           const game = gameById.get(id);
           if (!game?.pgn) continue;
@@ -368,12 +386,14 @@ async function loadLineMoves(
             sansFromPgn(game.pgn).slice(0, MAX_LINE_PLIES),
           );
           if (moves.length < 4) continue;
-          return {
+          candidates.push({
             status: 'ready',
             moves,
             leakMove: leakFromAnalysis(analysisById.get(id)),
-          };
+          });
         }
+        const picked = pickExampleGame(candidates);
+        if (picked) return picked;
       }
     } catch {
       // Fall through to the local fallback below.
@@ -505,6 +525,41 @@ export function formatStandingEval(line: {
     null,
     line.color === 'white' ? 'Black' : 'White',
   );
+}
+
+/** Live standing eval for one line, computed on the device when a
+    no-leak line is opened: the Stockfish eval (player perspective) at
+    the end of the line's first 10 moves, or at the line's last ply
+    when the line is shorter (`plies` records which). `'failed'` when
+    the engine could not evaluate — never an invented number. */
+export type LiveStandingEval =
+  | { status: 'ready'; scoreCp: number; mate: number | null; plies: number }
+  | { status: 'failed' };
+
+/** Standing-eval display for a no-leak line: the recorded average
+    after 10 moves when the archive has one, else the live on-device
+    eval computed when the line was opened. Returns the display string
+    ("+0.35" / "#3") and the move count it is after, or null when the
+    standing eval is unknown. */
+export function resolveStandingEval(
+  line: { avgEvalAfter10Cp: number | null; color: PlayerColor },
+  live: LiveStandingEval | undefined,
+): { text: string; afterMoves: number } | null {
+  if (line.avgEvalAfter10Cp !== null) {
+    const text = formatStandingEval(line);
+    return text ? { text, afterMoves: 10 } : null;
+  }
+  if (live?.status === 'ready') {
+    return {
+      text: formatPlayerEval(
+        live.scoreCp,
+        live.mate,
+        line.color === 'white' ? 'Black' : 'White',
+      ),
+      afterMoves: moveNumberForPly(live.plies),
+    };
+  }
+  return null;
 }
 
 /** Stockfish scores from the side to move's perspective — flip it when
@@ -1231,6 +1286,16 @@ export function OpeningRepertoireTrainer({
   } | null>(null);
   const [liveEvalLoading, setLiveEvalLoading] = useState(false);
   const liveEvalReqRef = useRef(0);
+  // Live standing eval per line id, computed on-device when a no-leak
+  // line is opened (see the effect below). Cached for the session, so
+  // reopening a line never re-runs the engine; rows never opened are
+  // never evaluated. `liveStandingEvalLoading` is the line id whose
+  // eval is in flight, or null.
+  const [liveStandingEvals, setLiveStandingEvals] = useState<Record<string, LiveStandingEval>>(
+    {},
+  );
+  const [liveStandingEvalLoading, setLiveStandingEvalLoading] = useState<string | null>(null);
+  const liveStandingEvalReqRef = useRef(0);
   const recordedRunRef = useRef<string | null>(null);
 
   // Reset board whenever drillLine changes
@@ -1312,11 +1377,27 @@ export function OpeningRepertoireTrainer({
   // the drill position.
   const boardFen = whyFen ?? currentFen;
 
-  // Standing eval for a line with no leak (average eval after 10 moves,
-  // player perspective) — shown in the header and the list row so the
-  // user can see where they stand even without a leak.
+  // Standing eval for a line with no leak — the recorded average
+  // after 10 moves when the archive has one, else the live on-device
+  // eval computed when the line was opened — shown in the header and
+  // the list row so the user can see where they stand even without a
+  // leak. `standingEvalLabel` is the header suffix: the figure when
+  // known, "checking standing…" while the live eval runs,
+  // "standing eval —" when the engine could not evaluate.
   const standingEval =
-    activeLine && !activeLine.leakMove ? formatStandingEval(activeLine) : null;
+    activeLine && !activeLine.leakMove
+      ? resolveStandingEval(activeLine, liveStandingEvals[activeLine.id])
+      : null;
+  const standingEvalLabel =
+    !activeLine || activeLine.leakMove
+      ? null
+      : standingEval
+        ? `${standingEval.text} after ${standingEval.afterMoves} moves`
+        : liveStandingEvalLoading === activeLine.id
+          ? 'checking standing…'
+          : liveStandingEvals[activeLine.id]?.status === 'failed'
+            ? 'standing eval —'
+            : null;
   // The live eval for the position actually on the board — only when
   // it belongs to that FEN, so a result for an older position is never
   // displayed.
@@ -1359,6 +1440,55 @@ export function OpeningRepertoireTrainer({
     }, 400);
     return () => window.clearTimeout(timer);
   }, [boardFen, drillLine, getEngine, queueEngineEval]);
+
+  // Once a no-leak line's moves are loaded, compute its standing eval
+  // live on the device: the Stockfish eval after the line's first 10
+  // moves (20 plies), or at the line's last ply when the line is
+  // shorter. The archive carries no recorded eval for cloud-loaded
+  // lines — server analyses store no evals (analyses.evals is always
+  // NULL and evalAfterMove10Cp is not a stored column), so without
+  // this the row could never show a figure. Lazy per line and cached
+  // for the session; leak lines skip this entirely, and lines with a
+  // recorded eval use that instead. The generation token drops results
+  // for a line the user has already moved away from.
+  useEffect(() => {
+    if (!selectedLine || !selectedLoaded || selectedLoaded.status !== 'ready') return;
+    if (selectedLoaded.leakMove) return;
+    if (selectedLine.avgEvalAfter10Cp !== null) return;
+    const lineId = selectedLine.id;
+    if (liveStandingEvals[lineId] || liveStandingEvalLoading === lineId) return;
+    const moves = selectedLoaded.moves;
+    if (moves.length === 0) return;
+    const targetPly = Math.min(20, moves.length);
+    const fen = moves[targetPly - 1]?.fenAfter;
+    if (!fen) return;
+    const req = ++liveStandingEvalReqRef.current;
+    setLiveStandingEvalLoading(lineId);
+    void (async () => {
+      try {
+        const res = await queueEngineEval(() =>
+          getEngine().evaluatePosition(fen, CORRECTION_DEPTH),
+        );
+        if (liveStandingEvalReqRef.current !== req) return;
+        setLiveStandingEvals((prev) => ({
+          ...prev,
+          [lineId]: {
+            status: 'ready',
+            plies: targetPly,
+            ...playerPerspectiveEval(fen, res, selectedLine.color),
+          },
+        }));
+      } catch {
+        // Engine unavailable for this position: record the failure so
+        // the line shows "—" instead of retrying forever — never a
+        // guessed number.
+        if (liveStandingEvalReqRef.current !== req) return;
+        setLiveStandingEvals((prev) => ({ ...prev, [lineId]: { status: 'failed' } }));
+      } finally {
+        if (liveStandingEvalReqRef.current === req) setLiveStandingEvalLoading(null);
+      }
+    })();
+  }, [selectedLine, selectedLoaded, liveStandingEvals, liveStandingEvalLoading, getEngine, queueEngineEval]);
 
   // Labels for the why panel: the leak, the opponent's punishing reply,
   // and the fix — all from the ready correction.
@@ -1870,8 +2000,8 @@ export function OpeningRepertoireTrainer({
                       {activeLine.games} {activeLine.games === 1 ? 'game' : 'games'} · {activeLine.scorePct}% score
                       {activeLine.leakMove
                         ? ` · Slip @ ${activeLine.leakMove.moveNumber}${activeLine.color === 'white' ? '.' : '...'} ${activeLine.leakMove.san}`
-                        : standingEval
-                          ? ` · ${standingEval} after 10 moves`
+                        : standingEvalLabel
+                          ? ` · ${standingEvalLabel}`
                           : ''}
                     </p>
                   </div>
@@ -2394,12 +2524,28 @@ export function OpeningRepertoireTrainer({
                           );
                         }
                         if (loaded?.status === 'ready') {
-                          const standing = formatStandingEval(line);
+                          const standing = resolveStandingEval(
+                            line,
+                            liveStandingEvals[line.id],
+                          );
+                          // A line the archive flags as a leak whose
+                          // example game has no early slip: the flagged
+                          // moves live later in its games (or in other
+                          // games), so say that instead of "No leak".
+                          if (leakOpeningLabels.has(line.opening)) {
+                            return (
+                              <div className="mt-1 text-[11px] text-[#5C6470]">
+                                {`Flagged in this opening across your games — no early slip in this example game${standing ? ` · you're ${standing.text} after ${standing.afterMoves} moves` : ''}`}
+                              </div>
+                            );
+                          }
                           return (
                             <div className="mt-1 text-[11px] text-[#5C6470]">
                               {standing
-                                ? `No leak — you're ${standing} after 10 moves · drill your line as played`
-                                : 'No leak in the first 24 plies — drill your line as played'}
+                                ? `No leak — you're ${standing.text} after ${standing.afterMoves} moves · drill your line as played`
+                                : liveStandingEvalLoading === line.id
+                                  ? 'No leak — checking your standing…'
+                                  : 'No leak in the first 24 plies — drill your line as played'}
                             </div>
                           );
                         }
