@@ -90,6 +90,7 @@ import {
   detectBrilliantOrGreat,
   isBookOpeningMove,
 } from '../utils/moveCommentary.ts';
+import { enrichCloudFlaggedMove } from '../utils/cloudMovePosition.ts';
 import {
   getSoundEnabled,
   playMoveSoundForSan,
@@ -705,6 +706,72 @@ export function GameReviewPanel({
   const activePlyObj = currentPly > 0 ? plies[currentPly - 1] ?? null : null;
   const prevPlyObj = currentPly > 1 ? plies[currentPly - 2] ?? null : null;
   const activeFlaggedMove = activePlyObj ? flaggedByPly.get(activePlyObj.ply) ?? null : null;
+
+  // Cloud-loaded flagged moves carry no best move (the server stores only
+  // ply/san/evals/label) and the game's eval graph may not have scored this
+  // ply either, so "Best:" rendered "—" and the Best/Show arrows had
+  // nothing to draw — even though the best move is computable on-device
+  // (the same enrich the inspector and the drills use). Enrich the active
+  // flagged move when it is selected, cache it per move key so stepping
+  // away and back does not re-run the engine, and show the enriched move
+  // everywhere the raw one is used. While the engine works, "Best:" reads
+  // "computing…" instead of "—"; it only falls back to "—" when the
+  // position genuinely cannot be computed (PGN unavailable or the engine
+  // fails). The App-level enrich in handleExplainMove only enriches a
+  // local copy that never reaches this panel, so this panel must enrich
+  // for itself.
+  const [enrichedFlaggedByKey, setEnrichedFlaggedByKey] = useState<
+    Record<string, EvaluatedMove>
+  >({});
+  const [flaggedBestLoading, setFlaggedBestLoading] = useState(false);
+  const activeFlaggedKey = activeFlaggedMove
+    ? makeMoveKey(activeFlaggedMove.gameId, activeFlaggedMove.ply)
+    : null;
+  const enrichedFlaggedMove = activeFlaggedKey
+    ? enrichedFlaggedByKey[activeFlaggedKey] ?? null
+    : null;
+  // The move actually displayed: the enriched one for cloud moves, the
+  // stored one when it already carries a position and a best move.
+  const displayFlaggedMove = enrichedFlaggedMove ?? activeFlaggedMove;
+
+  useEffect(() => {
+    if (!activeFlaggedMove || activeFlaggedMove.bestMoveSan) return;
+    if (!activeFlaggedKey || enrichedFlaggedByKey[activeFlaggedKey]) return;
+    // Do not fight the panel's other engine users (full-game scoring, the
+    // ad-hoc eval, the retry drill) for the shared worker: wait until the
+    // engine is free, then enrich.
+    if (isScoringGame || adhocLoading || isRetryingMistake || isGradingRetry) return;
+    let cancelled = false;
+    setFlaggedBestLoading(true);
+    void (async () => {
+      try {
+        if (!engineRef.current) {
+          engineRef.current = new StockfishEngineWorker();
+        }
+        const ready = await enrichCloudFlaggedMove(activeFlaggedMove, (fen, depth) =>
+          engineRef.current!.evaluatePosition(fen, depth),
+        );
+        if (cancelled) return;
+        setEnrichedFlaggedByKey((prev) => ({ ...prev, [activeFlaggedKey]: ready }));
+      } catch {
+        // Genuinely cannot be computed: leave the cache empty so "Best:"
+        // falls back to "—" honestly instead of showing a wrong move.
+      } finally {
+        if (!cancelled) setFlaggedBestLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeFlaggedMove,
+    activeFlaggedKey,
+    adhocLoading,
+    enrichedFlaggedByKey,
+    isGradingRetry,
+    isRetryingMistake,
+    isScoringGame,
+  ]);
   const activeFen = activePlyObj ? activePlyObj.fenAfter : STARTING_FEN;
 
   const showingBeforePosition = Boolean(
@@ -893,7 +960,7 @@ export function GameReviewPanel({
     }
 
     const bestSan =
-      activeFlaggedMove?.bestMoveSan ?? prevEvalEntry?.bestMoveSan ?? null;
+      displayFlaggedMove?.bestMoveSan ?? prevEvalEntry?.bestMoveSan ?? null;
 
     return buildMoveCommentary({
       san: activePlyObj.san,
@@ -915,10 +982,10 @@ export function GameReviewPanel({
     });
   }, [
     activeEvalEntry,
-    activeFlaggedMove,
     activePlyObj,
     currentMoveClass,
     displayedEvalEntry,
+    displayFlaggedMove,
     prevEvalEntry,
     prevPlyObj,
     selectedGame,
@@ -1039,17 +1106,17 @@ export function GameReviewPanel({
       }
       return [];
     }
-    if (showingBeforePosition && activeFlaggedMove) {
-      const ccClass = classifyFlaggedMoveChessCom(activeFlaggedMove);
+    if (showingBeforePosition && displayFlaggedMove) {
+      const ccClass = classifyFlaggedMoveChessCom(displayFlaggedMove);
       return [
         {
-          startSquare: activeFlaggedMove.bestFrom,
-          endSquare: activeFlaggedMove.bestTo,
+          startSquare: displayFlaggedMove.bestFrom,
+          endSquare: displayFlaggedMove.bestTo,
           color: '#81B64C',
         },
         {
-          startSquare: activeFlaggedMove.playedFrom,
-          endSquare: activeFlaggedMove.playedTo,
+          startSquare: displayFlaggedMove.playedFrom,
+          endSquare: displayFlaggedMove.playedTo,
           color: MOVE_CLASS_META[ccClass].bgHex,
         },
       ];
@@ -1064,11 +1131,11 @@ export function GameReviewPanel({
       ];
     }
     if (showBestArrow) {
-      if (activeFlaggedMove) {
+      if (displayFlaggedMove) {
         return [
           {
-            startSquare: activeFlaggedMove.bestFrom,
-            endSquare: activeFlaggedMove.bestTo,
+            startSquare: displayFlaggedMove.bestFrom,
+            endSquare: displayFlaggedMove.bestTo,
             color: '#81B64C',
           },
         ];
@@ -1097,7 +1164,7 @@ export function GameReviewPanel({
     );
   }, [
     activeEvalEntry,
-    activeFlaggedMove,
+    displayFlaggedMove,
     isExploringVariation,
     isRetryingMistake,
     prevEvalEntry,
@@ -1727,12 +1794,14 @@ export function GameReviewPanel({
   const isExplainingFlagged = Boolean(flaggedKey && explainingKey === flaggedKey);
 
   // Cloud-loaded flagged moves carry no best move (the server stores only
-  // ply/san/evals/label), so "Best:" rendered blank. The eval graph the
-  // panel already has names the best move from the position before the
-  // mistake — the same source the commentary's "Playing X kept..." line
-  // falls back to — so use it when the move itself has none.
+  // ply/san/evals/label), so "Best:" rendered blank. The panel now enriches
+  // the active flagged move on-device (see displayFlaggedMove above), so
+  // use that first; the eval graph the panel already has names the best
+  // move from the position before the mistake — the same source the
+  // commentary's "Playing X kept..." line falls back to — so use it when
+  // the move itself has none.
   const flaggedBestMoveSan =
-    activeFlaggedMove?.bestMoveSan ?? prevEvalEntry?.bestMoveSan ?? null;
+    displayFlaggedMove?.bestMoveSan ?? prevEvalEntry?.bestMoveSan ?? null;
 
   const playerIsWhite = selectedGame?.playerColor === 'white';
   const playerAccuracy = playerIsWhite ? whiteAccuracy : blackAccuracy;
@@ -2245,20 +2314,20 @@ export function GameReviewPanel({
                     {/* Show optional AI coach line or trigger button on flagged moves */}
                     {activeFlaggedMove && (
                       <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
-                        {activeFlaggedMove.pvSan && activeFlaggedMove.pvSan.length > 0 && showBeforeWithBest ? (
+                        {displayFlaggedMove?.pvSan && displayFlaggedMove.pvSan.length > 0 && showBeforeWithBest ? (
                           <span className="text-[11px] font-mono text-[#3D6A1A] truncate">
-                            Line: {activeFlaggedMove.pvSan.join(' ')}
+                            Line: {displayFlaggedMove.pvSan.join(' ')}
                           </span>
                         ) : (
                           <span className="text-[11px] text-[#6B6761]">
-                            Best: <strong className="font-mono text-[#262522]">{flaggedBestMoveSan ?? '—'}</strong>
+                            Best: <strong className="font-mono text-[#262522]">{flaggedBestLoading && !flaggedBestMoveSan ? 'computing…' : flaggedBestMoveSan ?? '—'}</strong>
                           </span>
                         )}
 
                         {!flaggedExplanation ? (
                           <button
                             type="button"
-                            onClick={() => onExplainMove(activeFlaggedMove)}
+                            onClick={() => onExplainMove(displayFlaggedMove ?? activeFlaggedMove)}
                             disabled={isAnyExplanationLoading}
                             className="text-[11px] font-bold text-[#3D6A1A] hover:underline disabled:opacity-50 cursor-pointer whitespace-nowrap"
                           >

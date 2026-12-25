@@ -3544,7 +3544,16 @@ export default function App() {
     async (move: EvaluatedMove, thoughtText?: string) => {
       const key = makeMoveKey(move.gameId, move.ply);
       if (explanations[key]) return;
-      if (explainingKey !== null) return;
+      if (explainingKey !== null) {
+        // Another explanation is already running: say so on the tapped
+        // move instead of swallowing the tap silently — the tip button
+        // used to go dead with no error and no Gemini call.
+        setExplainErrors((prev) => ({
+          ...prev,
+          [key]: 'Another explanation is still running — please try again in a moment.',
+        }));
+        return;
+      }
 
       setExplainingKey(key);
       setExplainErrors((prev) => {
@@ -4568,6 +4577,14 @@ export default function App() {
               </div>
             )}
 
+            {/* isAnyExplanationLoading is explainingKey !== null only: the
+                shared Gemini queue already serializes calls (one at a time,
+                2s apart), so a tap while another job runs is safe — it waits
+                its turn and shows "Explaining...". Including
+                queueState.inFlight made every tip button dead, with zero
+                feedback, for the whole duration of any background Gemini job
+                (coach-summary auto-generation, tag batches): the tap did
+                nothing, no error appeared, and no Gemini call was made. */}
             {reviewMode === 'games' ? (
               <GameReviewPanel
                 gameResults={gameResults}
@@ -4577,7 +4594,7 @@ export default function App() {
                 fullEvalVersion={fullEvalVersion}
                 explanations={explanations}
                 explainingKey={explainingKey}
-                isAnyExplanationLoading={explainingKey !== null || queueState.inFlight}
+                isAnyExplanationLoading={explainingKey !== null}
                 explainErrors={explainErrors}
                 onExplainMove={(move) => void handleExplainMove(move)}
                 onAskAboutPosition={handleAskAboutPositionFromBoard}
@@ -4617,7 +4634,7 @@ export default function App() {
                       explanation={selectedMoveKey ? explanations[selectedMoveKey] ?? null : null}
                       thoughtNote={selectedMoveKey ? thoughts[selectedMoveKey] ?? null : null}
                       isExplainingThisMove={Boolean(selectedMoveKey && explainingKey === selectedMoveKey)}
-                      isAnyExplanationLoading={explainingKey !== null || queueState.inFlight}
+                      isAnyExplanationLoading={explainingKey !== null}
                       explainError={selectedMoveKey ? explainErrors[selectedMoveKey] ?? null : null}
                       onSaveThought={handleSaveThought}
                       onExplain={(move, thoughtText) => void handleExplainMove(move, thoughtText)}
