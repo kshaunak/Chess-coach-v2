@@ -5,7 +5,6 @@ import {
   Bot,
   CheckCircle2,
   ChevronRight,
-  GraduationCap,
   HelpCircle,
   Loader2,
   RotateCcw,
@@ -27,11 +26,6 @@ import {
   RECOMMENDED_OPENINGS,
   type RecommendedOpening,
 } from '../services/repertoireAdvisor.ts';
-import {
-  buildLondonLearnSteps,
-  learnQuestionMastered,
-  loadLearnMastery,
-} from '../services/londonLearn.ts';
 import { findOpeningPlan } from '../data/openingPlans.ts';
 import { legalMoveUci, StockfishEngineWorker } from '../services/engineWorker.ts';
 import { playChessSound, playMoveSoundForSan } from '../utils/soundEffects.ts';
@@ -65,8 +59,6 @@ interface OpeningRepertoireTrainerProps {
   botLineRequest?: BotLineRequest | null;
   /** Called once a botLineRequest has been taken over by the trainer. */
   onBotLineRequestHandled?: () => void;
-  /** Open the Learn-the-London flow (top-bar button). */
-  onLearnLondon?: () => void;
   /**
    * A Learn practice game finished: the game's SANs (tabiya included),
    * for the Learn panel's post-game opening review. Only fires for
@@ -1090,7 +1082,6 @@ export function OpeningRepertoireTrainer({
   archiveLoaded,
   botLineRequest,
   onBotLineRequestHandled,
-  onLearnLondon,
   onBotGameEnded,
   onLearnPracticeReview,
 }: OpeningRepertoireTrainerProps) {
@@ -1110,17 +1101,6 @@ export function OpeningRepertoireTrainer({
   // is never misreported as a practice game.
   const [learnGameActive, setLearnGameActive] = useState(false);
 
-  // Learn-the-London progress for the top-bar button. The trainer
-  // remounts whenever the Openings view switches, so a mount-time
-  // read is fresh after a Learn session.
-  const learnMasterySummary = useMemo(() => {
-    const mastery = loadLearnMastery();
-    const questions = buildLondonLearnSteps().filter((s) => s.try);
-    const mastered = questions.filter(
-      (s) => s.try && learnQuestionMastered(mastery, s.try.question.id),
-    ).length;
-    return { mastered, total: questions.length };
-  }, []);
   // A recommended line the archive already has is used as-is, never
   // duplicated; only a line with no games yet gets a synthetic entry.
   const advisorExistingLine = useMemo(() => {
@@ -2254,21 +2234,6 @@ export function OpeningRepertoireTrainer({
             <Bot size={12} />
             Fresh game vs bot
           </button>
-          {onLearnLondon && (
-            <button
-              type="button"
-              onClick={onLearnLondon}
-              className="h-8 px-2.5 inline-flex items-center gap-1.5 rounded-lg border border-[#D1D5DB] bg-white text-[#14171A] text-xs font-medium hover:bg-[#F3F4F6] cursor-pointer"
-            >
-              <GraduationCap size={12} />
-              Learn the London
-              {learnMasterySummary.total > 0 && learnMasterySummary.mastered > 0 && (
-                <span className="font-mono text-[11px] text-[#15803D]">
-                  {learnMasterySummary.mastered}/{learnMasterySummary.total}
-                </span>
-              )}
-            </button>
-          )}
         </div>
       </section>
 

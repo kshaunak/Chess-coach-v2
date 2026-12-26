@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import { Chessboard } from 'react-chessboard';
-import { BookOpen, Loader2, RotateCcw, Swords, X } from 'lucide-react';
+import { BookOpen, GraduationCap, Loader2, RotateCcw, Swords, X } from 'lucide-react';
 import { PUZZLE_TOLERANCE_CP } from '../config.ts';
 import type { GameAnalysisResult, PlayerColor, StoredGameHeader } from '../types/chess.ts';
 import {
@@ -14,14 +14,19 @@ import {
   dominantTimeClassFromArchive,
   type AdvisorContext,
 } from '../services/repertoireAdvisor.ts';
+import {
+  countMasteredQuestions,
+  getLearnContent,
+  LEARN_CONTENTS,
+  recommendedOpeningFor,
+} from '../services/openingLearn.ts';
 import type { ArchiveSummary } from '../services/archiveSummary.ts';
 import { RepertoireAdvisorPanel } from './RepertoireAdvisorPanel.tsx';
 import { checkLichessOpeningExplorer } from '../services/lichessApi.ts';
 import { StockfishEngineWorker } from '../services/engineWorker.ts';
 import { findOpeningPlan } from '../data/openingPlans.ts';
 import { OpeningRepertoireTrainer, type BotLineRequest } from './OpeningRepertoireTrainer.tsx';
-import { LondonLearnPanel } from './LondonLearnPanel.tsx';
-import { londonOpening } from '../services/londonLearn.ts';
+import { OpeningLearnPanel } from './OpeningLearnPanel.tsx';
 import { OpponentScoutPanel } from './OpponentScoutPanel.tsx';
 import { usePromotionPicker } from './PromotionPicker.tsx';
 import { hasDifferentPromotion, type PromotionPiece } from '../utils/promotion.ts';
@@ -69,6 +74,9 @@ export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: Op
   // over, so switching views later never re-opens it.
   const [botLineRequest, setBotLineRequest] = useState<BotLineRequest | null>(null);
 
+  // The opening open in the Learn sub-tab (null = the Learn list).
+  const [selectedLearnId, setSelectedLearnId] = useState<string | null>(null);
+
   // SANs of a finished Learn practice game (tabiya included). The
   // trainer reports them when a `learnPractice` game ends; the Learn
   // panel consumes them (jumps to its practice step, reviews the
@@ -79,14 +87,17 @@ export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: Op
     key: number;
   } | null>(null);
 
-  /** Start a Learn practice game: the London tabiya in the trainer's
-      bot mode, flagged so the finished game comes back for review. */
-  const handleLearnPracticeGame = useCallback(() => {
-    const london = londonOpening();
+  /** Start a Learn practice game: the opening's tabiya in the
+      trainer's bot mode, flagged so the finished game comes back for
+      review. */
+  const handleLearnPracticeGame = useCallback((openingId: string) => {
+    const content = getLearnContent(openingId);
+    if (!content) return;
+    const advisor = recommendedOpeningFor(content);
     setBotLineRequest({
-      name: 'London System',
-      colour: 'white',
-      mainLine: london?.firstMoves ?? '1. d4 d5 2. Bf4',
+      name: content.name,
+      colour: content.colour,
+      mainLine: advisor?.firstMoves ?? content.tabiyaFirstMoves,
       nonce: Date.now(),
       learnPractice: true,
     });
@@ -431,6 +442,19 @@ export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: Op
           <button
             type="button"
             role="tab"
+            aria-selected={openingsView === 'learn'}
+            onClick={() => setOpeningsView('learn')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              openingsView === 'learn'
+                ? 'bg-white text-[#14171A] shadow-xs'
+                : 'text-[#5C6470] hover:text-[#14171A]'
+            }`}
+          >
+            Learn
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={openingsView === 'stats'}
             onClick={() => setOpeningsView('stats')}
             className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
@@ -459,7 +483,7 @@ export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: Op
           {openingsView === 'trainer'
             ? 'Quiz yourself on your real opening lines & fix early slips'
             : openingsView === 'learn'
-              ? 'Learn the London System — ideas first, then the opponent’s tries, then practice'
+              ? 'Learn your openings — ideas first, then the opponent’s tries, then practice'
               : openingsView === 'scout'
                 ? 'Check any Chess.com player’s favorite and weakest openings'
                 : 'Win rates, eval after move 10, explorer check & 6-ply tree'}
@@ -467,13 +491,87 @@ export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: Op
       </div>
 
       {openingsView === 'learn' ? (
-        <LondonLearnPanel
-          getEngine={getEngine}
-          practiceMoves={learnPracticeResult?.gameSans ?? null}
-          onPracticeGame={handleLearnPracticeGame}
-          onPracticeMovesConsumed={() => setLearnPracticeResult(null)}
-          onExit={() => setOpeningsView('trainer')}
-        />
+        selectedLearnId ? (
+          <OpeningLearnPanel
+            key={selectedLearnId}
+            openingId={selectedLearnId}
+            getEngine={getEngine}
+            practiceMoves={learnPracticeResult?.gameSans ?? null}
+            onPracticeGame={() => handleLearnPracticeGame(selectedLearnId)}
+            onPracticeMovesConsumed={() => setLearnPracticeResult(null)}
+            onExit={() => setSelectedLearnId(null)}
+          />
+        ) : (
+          <section className="space-y-4">
+            <div className="bg-white border border-[#E5E5E0] rounded-xl p-4 sm:p-5 space-y-1.5">
+              <h2 className="text-base font-semibold text-[#14171A] flex items-center gap-2">
+                <GraduationCap size={16} />
+                Learn your openings
+              </h2>
+              <p className="text-xs text-[#5C6470] leading-relaxed">
+                A coach teaches one opening at a time: the ideas first, then
+                the opponent&apos;s tries one by one, then a practice game
+                against the bot with a coach review, then your own games in
+                the opening. A position you miss comes back until you get it
+                right — two clean first-try answers in a row masters it.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {LEARN_CONTENTS.map((content) => {
+                const advisor = recommendedOpeningFor(content);
+                const { mastered, total } = countMasteredQuestions(content);
+                return (
+                  <article
+                    key={content.id}
+                    className="bg-white border border-[#E5E5E0] rounded-xl p-4 space-y-2.5 flex flex-col"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-[#14171A]">
+                        {content.name}
+                      </h3>
+                      <span className="px-2 py-0.5 rounded-full bg-[#F1F1ED] text-[11px] font-semibold text-[#5C6470]">
+                        As {content.colour === 'white' ? 'White' : 'Black'}
+                      </span>
+                    </div>
+                    <p className="font-mono text-[11px] text-[#5C6470]">
+                      {advisor?.firstMoves ?? content.tabiyaFirstMoves}
+                    </p>
+                    {advisor && (
+                      <p className="text-xs text-[#374151] leading-relaxed flex-1">
+                        {advisor.why}
+                      </p>
+                    )}
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between text-[11px] font-medium text-[#5C6470]">
+                        <span>
+                          {mastered} of {total} positions mastered
+                        </span>
+                        <span>
+                          {total > 0 ? Math.round((mastered / total) * 100) : 0}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-[#EFEFEA] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[#15803D]"
+                          style={{
+                            width: `${total > 0 ? (mastered / total) * 100 : 0}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedLearnId(content.id)}
+                      className="h-8 px-3.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer self-start"
+                    >
+                      {mastered > 0 ? 'Continue learning' : 'Start learning'}
+                    </button>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        )
       ) : openingsView === 'trainer' ? (
         <OpeningRepertoireTrainer
           games={games}
@@ -483,7 +581,6 @@ export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: Op
           archiveLoaded={archiveLoaded}
           botLineRequest={botLineRequest}
           onBotLineRequestHandled={() => setBotLineRequest(null)}
-          onLearnLondon={() => setOpeningsView('learn')}
           onBotGameEnded={(result) =>
             setLearnPracticeResult({ gameSans: result.gameSans, key: Date.now() })
           }

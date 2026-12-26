@@ -113,7 +113,7 @@ export const SESSION_ITEM_DEFS: Record<SessionItemKind, SessionItemDef> = {
     id: 'learn_step',
     label: 'Learn the London — one step',
     minutes: 10,
-    detail: 'The Learn flow lives in the Openings tab (Learn the London). Open Train, then switch to Openings and do the next step.',
+    detail: 'The Learn flow lives in the Openings tab, under Learn. Switch to Openings, open Learn, and do the next step.',
     mixArea: 'openings',
   },
   opening_practice: {
