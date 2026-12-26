@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
-import { Dumbbell, TrendingDown, X, Zap } from 'lucide-react';
+import { Dumbbell, HelpCircle, TrendingDown, X, Zap } from 'lucide-react';
 import { buildPostGameDebrief, formatEvalCp } from '../services/postGameDebrief.ts';
 import { formatMoveLabel } from '../services/analysisService.ts';
+import { makeMoveKey, saveThoughtNote } from '../services/db.ts';
 import type { EvaluatedMove, GameAnalysisResult } from '../types/chess.ts';
 
 interface PostGameDebriefPanelProps {
@@ -20,10 +21,43 @@ function resultLabel(result: 'win' | 'loss' | 'draw'): string {
 export function PostGameDebriefPanel({ game, onDrillMove, onGoToTrain }: PostGameDebriefPanelProps) {
   const [dismissed, setDismissed] = useState(false);
   const debrief = useMemo(() => buildPostGameDebrief(game), [game]);
+  // Socratic debrief — a coach asks what the student considered BEFORE
+  // giving the verdict. The verdict (turning point, best move, remember
+  // reason) stays hidden until the student answers or skips, and their
+  // read is kept as a thought note on the turning-point move (the same
+  // IndexedDB store the app already loads for games), so it survives a
+  // reload and shows next to the verdict.
+  const [revealed, setRevealed] = useState(false);
+  const [answer, setAnswer] = useState('');
+  const [savedAnswer, setSavedAnswer] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   if (dismissed || !debrief) return null;
 
   const { turningPoint, moveToRemember, drillMove } = debrief;
+  const needsQuestion = !debrief.cleanGame && turningPoint !== null && !revealed;
+
+  const revealVerdict = () => {
+    const note = answer.trim();
+    if (turningPoint && note) {
+      void saveThoughtNote({
+        key: makeMoveKey(turningPoint.gameId, turningPoint.ply),
+        gameId: turningPoint.gameId,
+        ply: turningPoint.ply,
+        note,
+        skipped: false,
+        updatedAt: Date.now(),
+      })
+        .then(() => setSavedAnswer(note))
+        .catch(() => {
+          // The verdict still reveals: a storage failure must not block
+          // the debrief, and the answer stays on screen for this session.
+          setSavedAnswer(note);
+          setSaveError('Your read could not be saved on this device.');
+        });
+    }
+    setRevealed(true);
+  };
 
   return (
     <section
@@ -52,7 +86,56 @@ export function PostGameDebriefPanel({ game, onDrillMove, onGoToTrain }: PostGam
         </button>
       </div>
 
-      {debrief.cleanGame ? (
+      {needsQuestion && turningPoint ? (
+        <div className="bg-white/10 rounded-lg p-4 space-y-3">
+          <p className="text-xs font-semibold flex items-center gap-1.5">
+            <HelpCircle size={13} className="text-[#F5C518]" />
+            Before the coach&apos;s verdict — what did you consider here?
+          </p>
+          <p className="text-xs text-white/70 leading-relaxed">
+            The game turned on{' '}
+            <span className="text-white font-medium">
+              {formatMoveLabel(turningPoint.moveNumber, turningPoint.playerColor, turningPoint.playedMoveSan)}
+            </span>
+            . Before you see what the coach says, write what you were
+            thinking at that moment — what you saw, what you missed, what
+            you were worried about.
+          </p>
+          <textarea
+            value={answer}
+            onChange={(e) => setAnswer(e.target.value)}
+            rows={3}
+            placeholder="e.g. I thought my queen was safe and wanted to attack on the kingside…"
+            aria-label="What did you consider at the turning point?"
+            className="w-full rounded-lg bg-white/10 border border-white/20 px-3 py-2 text-xs text-white placeholder:text-white/40 focus:outline-none focus:border-[#F5C518]"
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={revealVerdict}
+              className="h-9 px-4 inline-flex items-center gap-1.5 rounded-lg bg-white text-[#14171A] text-xs font-semibold hover:bg-[#EDEDEA] cursor-pointer"
+            >
+              Reveal the coach&apos;s read
+            </button>
+            <span className="text-[11px] text-white/50">
+              Your answer is kept as a note on this move.
+            </span>
+          </div>
+        </div>
+      ) : (
+        <>
+          {savedAnswer && (
+            <div className="bg-white/10 rounded-lg px-4 py-3 space-y-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-white/60">
+                Your read, before the verdict
+              </p>
+              <p className="text-xs text-white/90 leading-relaxed">{savedAnswer}</p>
+              {saveError && (
+                <p role="alert" className="text-[11px] text-[#FCA5A5]">{saveError}</p>
+              )}
+            </div>
+          )}
+          {debrief.cleanGame ? (
         <div className="bg-white/10 rounded-lg p-4 space-y-2">
           <p className="text-xs font-semibold">Nothing to fix from this game.</p>
           <p className="text-xs text-white/70 leading-relaxed">
@@ -153,6 +236,8 @@ export function PostGameDebriefPanel({ game, onDrillMove, onGoToTrain }: PostGam
             )}
           </div>
         </div>
+      )}
+        </>
       )}
     </section>
   );

@@ -11,6 +11,8 @@ import {
 } from '../services/archiveSummary.ts';
 import { WeeklyPrescriptionPanel } from './WeeklyPrescriptionPanel.tsx';
 import { TiltCoachPanel } from './TiltCoachPanel.tsx';
+import { CoachNotebookCard } from './CoachNotebookCard.tsx';
+import { GameOfTheWeekCard } from './GameOfTheWeekCard.tsx';
 import { MarkdownText } from '../utils/markdown.tsx';
 
 interface CoachTabProps {
@@ -169,6 +171,19 @@ export function CoachTab({
 
       {/* Tranche 2: time & tilt coaching, grounded in the full archive. */}
       <TiltCoachPanel games={games} archive={archive} />
+
+      {/* Game of the week: the single most instructive recent loss, with a
+          deep review of its key flagged moves. */}
+      <GameOfTheWeekCard
+        games={games}
+        onAskPosition={(fen, question) =>
+          onAskPosition(fen, question, effectivePlayerContext)
+        }
+      />
+
+      {/* Coach's notebook: observations recomputed from the archive and
+          loaded games, each with its stated rule and example games. */}
+      <CoachNotebookCard games={games} archive={archive} />
 
       {/* Coach-profile refresh: the stored profile the coach answers from
           is treated as fresh for 7 days, so after a big batch of new

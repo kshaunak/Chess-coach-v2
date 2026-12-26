@@ -229,7 +229,7 @@ const CATALOGUE: CatalogueLine[] = [
     colour: 'white',
     name: 'London System',
     firstMoves: '1. d4 d5 2. Bf4',
-    mainLine: '1. d4 d5 2. Bf4 Nf6 3. e3 e6 4. Nf3 c5 5. c3 Nc6 6. Nbd7',
+    mainLine: '1. d4 d5 2. Bf4 Nf6 3. e3 e6 4. Nf3 c5 5. c3 Nc6 6. Nbd2',
     why: 'The lowest-theory White system: the same setup works against almost anything Black plays, so the clock and the blunders go down.',
     theoryLoad: 'low',
     character: 'solid',

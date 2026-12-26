@@ -18,7 +18,7 @@
  * time left", never "on time".
  */
 import { useMemo, useState } from 'react';
-import { AlertTriangle, Clock3, Coffee, Moon, TrendingDown } from 'lucide-react';
+import { Activity, AlertTriangle, Clock3, Coffee, Gauge, Moon, Timer, TrendingDown } from 'lucide-react';
 import type { GameAnalysisResult } from '../types/chess.ts';
 import {
   buildArchiveTiltPatternNote,
@@ -27,6 +27,7 @@ import {
   findTimeTroubleLosses,
   tiltPatternFromArchive,
 } from '../services/tiltCoach.ts';
+import { buildLiveSessionWatch } from '../services/liveSessionWatch.ts';
 import { formatArchiveUpdated, type ArchiveSummary } from '../services/archiveSummary.ts';
 import { recordTrainingActivity } from '../services/weeklyCheckIn.ts';
 
@@ -53,6 +54,7 @@ export interface TiltCoachPanelProps {
 export function TiltCoachPanel({ games, archive }: TiltCoachPanelProps) {
   const pattern = useMemo(() => tiltPatternFromArchive(archive ?? null), [archive]);
   const live = useMemo(() => detectLiveSessionTilt(games), [games]);
+  const watch = useMemo(() => buildLiveSessionWatch(games), [games]);
   const thrownWins = useMemo(() => findThrownWins(games), [games]);
   const timeTroubleLosses = useMemo(() => findTimeTroubleLosses(games), [games]);
   const patternNote = useMemo(
@@ -99,6 +101,145 @@ export function TiltCoachPanel({ games, archive }: TiltCoachPanelProps) {
           {patternNote}
         </p>
       )}
+
+      {/* Live session watch — the session in progress, from recent games. */}
+      <div className="rounded-lg border border-[#EFEFEA] bg-[#FAF9F7] p-3.5 space-y-2.5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="text-xs font-semibold text-[#14171A] flex items-center gap-1.5">
+            <Activity size={13} />
+            Live session watch
+          </h3>
+          {watch.session ? (
+            <span className="text-[11px] font-mono text-[#6B7280] tabular-nums">
+              {watch.session.games.length}{' '}
+              {watch.session.games.length === 1 ? 'game' : 'games'} ·{' '}
+              {new Date(watch.session.startedAtMs).toLocaleTimeString('en-IN', {
+                hour: '2-digit',
+                minute: '2-digit',
+              })}
+              {' – '}
+              {new Date(watch.session.endedAtMs).toLocaleTimeString('en-IN', {
+                hour: '2-digit',
+                minute: '2-digit',
+              })}
+            </span>
+          ) : (
+            <span className="text-[11px] text-[#6B7280]">No games in the last 24 hours</span>
+          )}
+        </div>
+
+        {!watch.session ? (
+          <p className="text-xs text-[#6B7280] leading-relaxed">
+            Nothing to watch yet — play a game and this spot will tell you whether
+            you&apos;re rushing, running low on time, or should stop for the day.
+          </p>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={
+                  watch.verdict === 'stop'
+                    ? 'inline-flex items-center rounded-full bg-[#FEE2E2] text-[#991B1B] px-2.5 py-0.5 text-xs font-semibold'
+                    : watch.verdict === 'slow-down'
+                      ? 'inline-flex items-center rounded-full bg-[#FEF3C7] text-[#92400E] px-2.5 py-0.5 text-xs font-semibold'
+                      : 'inline-flex items-center rounded-full bg-[#DCFCE7] text-[#14532D] px-2.5 py-0.5 text-xs font-semibold'
+                }
+              >
+                {watch.verdict === 'stop'
+                  ? 'Stop for now'
+                  : watch.verdict === 'slow-down'
+                    ? 'Slow down'
+                    : 'Keep playing'}
+              </span>
+              <span className="text-xs text-[#374151] tabular-nums">
+                {watch.wins}W · {watch.losses}L · {watch.draws}D this session
+              </span>
+            </div>
+
+            {watch.reasons.length > 0 && (
+              <ul className="space-y-1 text-xs text-[#374151] leading-relaxed">
+                {watch.reasons.map((reason) => (
+                  <li key={reason} className="flex items-start gap-1.5">
+                    <span aria-hidden="true">·</span>
+                    <span>{reason}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {watch.reasons.length === 0 && (
+              <p className="text-xs text-[#374151] leading-relaxed">
+                No rushing, time trouble or losing streak in this session so far.
+              </p>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <p className="text-xs text-[#374151] leading-relaxed tabular-nums">
+                <span className="font-semibold text-[#14171A] flex items-center gap-1.5">
+                  <Gauge size={13} /> Rushing
+                </span>
+                {watch.rushing.avgImpulsePerGame === null ? (
+                  'No clock data in this session, so rushing can\u2019t be measured.'
+                ) : (
+                  <>
+                    <strong>{watch.rushing.totalImpulseMoves}</strong> rushed moves
+                    (&lt;5s, plenty of clock left) across{' '}
+                    <strong>{watch.rushing.clockGames}</strong>{' '}
+                    {watch.rushing.clockGames === 1 ? 'game' : 'games'} with clock data
+                    {watch.rushing.worstGame
+                      ? ` — most in one game: ${watch.rushing.worstGame.impulseMoves} vs ${watch.rushing.worstGame.opponent}`
+                      : ''}
+                    .
+                  </>
+                )}
+              </p>
+              <p className="text-xs text-[#374151] leading-relaxed tabular-nums">
+                <span className="font-semibold text-[#14171A] flex items-center gap-1.5">
+                  <Timer size={13} /> Time trouble
+                </span>
+                {watch.timeTrouble.gamesWithScramble === 0 &&
+                watch.timeTrouble.totalTimePressureMoves === 0 ? (
+                  'No game ended with very little time left.'
+                ) : (
+                  <>
+                    <strong>{watch.timeTrouble.gamesWithScramble}</strong>{' '}
+                    {watch.timeTrouble.gamesWithScramble === 1 ? 'game' : 'games'} ended
+                    with very little time left
+                    {watch.timeTrouble.totalTimePressureMoves > 0
+                      ? `; ${watch.timeTrouble.totalTimePressureMoves} moves played under time pressure in total`
+                      : ''}
+                    .
+                  </>
+                )}
+              </p>
+            </div>
+
+            <p className="text-xs text-[#374151] leading-relaxed tabular-nums">
+              Blunders by game this session:{' '}
+              {watch.blundersPerGame.map((n, i) => (
+                <span key={watch.session?.games[i]?.gameId ?? i}>
+                  {i > 0 ? ' · ' : ''}
+                  game {i + 1}: <strong>{n}</strong>
+                </span>
+              ))}
+              .
+            </p>
+
+            {watch.advice && (
+              <p className="text-xs text-[#374151] leading-relaxed bg-white border border-[#EFEFEA] rounded-lg px-3 py-2">
+                {watch.advice}
+              </p>
+            )}
+
+            <p className="text-[11px] text-[#6B7280] leading-relaxed">
+              {watch.hasMissingClockData &&
+                'Some games in this session have no clock data, so the rushing figures cover only the games that do. '}
+              Blunders by game are a description of today, not a pattern — the
+              archive doesn&apos;t store a per-game-of-session pattern, so no claim
+              like &ldquo;game 3 is worse&rdquo; can be made from your history.
+            </p>
+          </>
+        )}
+      </div>
 
       {showNudge && (
         <div

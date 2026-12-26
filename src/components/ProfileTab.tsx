@@ -10,6 +10,7 @@ import type {
 } from '../types/chess.ts';
 import { ChessInsightsSection } from './ChessInsightsSection.tsx';
 import { BeatPastSelfPanel } from './BeatPastSelfPanel.tsx';
+import { BlunderDiagnosisCard } from './BlunderDiagnosisCard.tsx';
 import {
   ARCHIVE_NOT_LOADED_MESSAGE,
   formatArchiveLine,
@@ -516,6 +517,11 @@ export function ProfileTab({
         </p>
       )}
 
+
+      {/* Root-cause blunder diagnosis: phase / piece / cause, from the
+          loaded analysed games. Causes are only labelled when the data
+          supports them — cloud moves with no clock data stay unclassified. */}
+      <BlunderDiagnosisCard games={games} />
 
       {/* Chess Insights (auto-computed from analyzed games) */}
       <ChessInsightsSection games={games} />

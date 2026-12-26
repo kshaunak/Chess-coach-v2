@@ -5,6 +5,7 @@ import {
   Bot,
   CheckCircle2,
   ChevronRight,
+  GraduationCap,
   HelpCircle,
   Loader2,
   RotateCcw,
@@ -26,15 +27,20 @@ import {
   RECOMMENDED_OPENINGS,
   type RecommendedOpening,
 } from '../services/repertoireAdvisor.ts';
-import { findOpeningPlan } from '../data/openingPlans.ts';
 import {
-  legalMoveUci,
-  StockfishEngineWorker,
-  type BotElo,
-} from '../services/engineWorker.ts';
+  buildLondonLearnSteps,
+  learnQuestionMastered,
+  loadLearnMastery,
+} from '../services/londonLearn.ts';
+import { findOpeningPlan } from '../data/openingPlans.ts';
+import { legalMoveUci, StockfishEngineWorker } from '../services/engineWorker.ts';
 import { playChessSound, playMoveSoundForSan } from '../utils/soundEffects.ts';
 import { usePromotionPicker } from './PromotionPicker.tsx';
 import { EvalBar } from './EvalBar.tsx';
+import { PlayVsBotBoard } from './PlayVsBotBoard.tsx';
+// Bot strength lives in the shared board now; re-exported here so
+// existing imports keep working.
+export { BOT_ELO_CHOICES, botEloLabel } from './PlayVsBotBoard.tsx';
 import type { PromotionPiece } from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
 
@@ -59,6 +65,16 @@ interface OpeningRepertoireTrainerProps {
   botLineRequest?: BotLineRequest | null;
   /** Called once a botLineRequest has been taken over by the trainer. */
   onBotLineRequestHandled?: () => void;
+  /** Open the Learn-the-London flow (top-bar button). */
+  onLearnLondon?: () => void;
+  /**
+   * A Learn practice game finished: the game's SANs (tabiya included),
+   * for the Learn panel's post-game opening review. Only fires for
+   * requests with `learnPractice`.
+   */
+  onBotGameEnded?: (result: { gameSans: string[] }) => void;
+  /** Back to the Learn panel's practice step after a practice game. */
+  onLearnPracticeReview?: () => void;
 }
 
 interface RepertoireLine {
@@ -139,53 +155,13 @@ export interface BotLineRequest {
   mainLine: string;
   /** Changes on every request, so re-tapping the same card re-opens it. */
   nonce: number;
-}
-
-/** One move played in a bot game. */
-interface BotPlayedMove {
-  san: string;
-  color: PlayerColor;
-  from: string;
-  to: string;
-  fenAfter: string;
-}
-
-/** Strengths offered by the bot-mode picker. Labels carry ≈ because
-    the numbers are approximate (see engineWorker botStrengthConfig). */
-export const BOT_ELO_CHOICES: Array<{ value: BotElo; label: string }> = [
-  { value: 800, label: '≈800' },
-  { value: 1000, label: '≈1000' },
-  { value: 1200, label: '≈1200' },
-  { value: 1400, label: '≈1400' },
-  { value: 1600, label: '≈1600' },
-  { value: 'full', label: 'Full strength' },
-];
-
-const DEFAULT_BOT_ELO: BotElo = 1200;
-const BOT_ELO_STORAGE_KEY = 'chess_coach_bot_elo_v1';
-
-function loadBotElo(): BotElo {
-  try {
-    const raw = window.localStorage.getItem(BOT_ELO_STORAGE_KEY);
-    if (raw === 'full') return 'full';
-    const n = Number(raw);
-    if (n === 800 || n === 1000 || n === 1200 || n === 1400 || n === 1600) return n;
-    return DEFAULT_BOT_ELO;
-  } catch {
-    return DEFAULT_BOT_ELO;
-  }
-}
-
-function saveBotElo(elo: BotElo): void {
-  try {
-    window.localStorage.setItem(BOT_ELO_STORAGE_KEY, elo === 'full' ? 'full' : String(elo));
-  } catch {
-    // ignore storage errors
-  }
-}
-
-export function botEloLabel(elo: BotElo): string {
-  return elo === 'full' ? 'full strength' : `≈${elo}`;
+  /**
+   * A Learn-flow practice game (London tabiya). The trainer reports the
+   * finished game's SANs back via onBotGameEnded so the Learn panel
+   * can review the opening phase — the game itself is the same
+   * opening-practice bot game as any advisor request.
+   */
+  learnPractice?: boolean;
 }
 
 /**
@@ -198,38 +174,6 @@ export function sansFromMainLine(mainLine: string): string[] {
     .split(/\s+/)
     .map((t) => t.trim())
     .filter((t) => t.length > 0 && !/^\d+\.+$/.test(t));
-}
-
-/** "1. e4 e5 2. Nf3" for a bot game's moves, for the end-of-game banner. */
-function formatBotMoves(moves: BotPlayedMove[]): string {
-  const parts: string[] = [];
-  for (let i = 0; i < moves.length; i++) {
-    const m = moves[i];
-    if (m.color === 'white') {
-      parts.push(`${Math.floor(i / 2) + 1}. ${m.san}`);
-    } else {
-      parts.push(m.san);
-    }
-  }
-  return parts.join(' ');
-}
-
-/** Terminal result for a bot-game position, from the user's perspective — null while the game goes on. */
-function botGameOverReason(fen: string, userColor: PlayerColor): string | null {
-  try {
-    const chess = new Chess(fen);
-    if (chess.isCheckmate()) {
-      const winner: PlayerColor = chess.turn() === 'w' ? 'black' : 'white';
-      return winner === userColor ? 'Checkmate — you win!' : 'Checkmate — the bot wins.';
-    }
-    if (chess.isStalemate()) return 'Stalemate — draw.';
-    if (chess.isInsufficientMaterial()) return 'Draw — insufficient material.';
-    if (chess.isThreefoldRepetition()) return 'Draw — threefold repetition.';
-    if (chess.isDraw()) return 'Draw.';
-    return null;
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -310,30 +254,6 @@ function replaySanLineToOpeningMoves(sans: string[]): ParsedOpeningMove[] {
   return out;
 }
 
-/** Replay a SAN list from the starting position into bot-game moves
-    (with from/to squares), so an opening tabiya can seed a bot game:
-    the board, the turn and the move list all start from the tabiya. */
-function replaySansToBotMoves(sans: string[]): BotPlayedMove[] {
-  const chess = new Chess();
-  const out: BotPlayedMove[] = [];
-  for (const san of sans) {
-    try {
-      const played = chess.move(san);
-      if (!played) break;
-      out.push({
-        san: played.san,
-        color: played.color === 'w' ? 'white' : 'black',
-        from: played.from,
-        to: played.to,
-        fenAfter: chess.fen(),
-      });
-    } catch {
-      break;
-    }
-  }
-  return out;
-}
-
 /**
  * Line list from the full archive (`archive.openings`, every line with
  * >= 3 games, counts and score %). This is the trainer's only line
@@ -371,7 +291,7 @@ function buildArchiveLines(
 }
 
 /** SAN list for a stored PGN (first 24 plies max, via replaySanLineToOpeningMoves). */
-function sansFromPgn(pgn: string): string[] {
+export function sansFromPgn(pgn: string): string[] {
   if (!pgn) return [];
   const chess = new Chess();
   try {
@@ -387,7 +307,7 @@ function sansFromPgn(pgn: string): string[] {
 }
 
 /** Worst slip (≥100cp drop within the first 24 plies) from a fetched analysis. */
-function leakFromAnalysis(
+export function leakFromAnalysis(
   analysis: GameAnalysisResult | undefined,
 ): RepertoireLine['leakMove'] {
   if (!analysis?.flaggedMoves) return undefined;
@@ -740,7 +660,7 @@ export function barEvalWhitePerspective(
 }
 
 /** One comparable number for an eval: mate dominates, in centipawns. */
-function effectiveCp(scoreCp: number, mate: number | null): number {
+export function effectiveCp(scoreCp: number, mate: number | null): number {
   if (mate !== null) return mate > 0 ? 100_000 : -100_000;
   return scoreCp;
 }
@@ -1170,6 +1090,9 @@ export function OpeningRepertoireTrainer({
   archiveLoaded,
   botLineRequest,
   onBotLineRequestHandled,
+  onLearnLondon,
+  onBotGameEnded,
+  onLearnPracticeReview,
 }: OpeningRepertoireTrainerProps) {
   // Lines come from the full archive, not from loaded games — the trainer
   // is populated on first open even when Review has loaded nothing yet.
@@ -1180,6 +1103,24 @@ export function OpeningRepertoireTrainer({
   // (the parent clears its copy once handed over — see the effect
   // below — so a later remount never re-opens the same request).
   const [activeBotRequest, setActiveBotRequest] = useState<BotLineRequest | null>(null);
+
+  // True while the running bot game is a Learn-flow practice game.
+  // Set when a `learnPractice` request is taken over; cleared the
+  // moment the student starts any other game, so a later game over
+  // is never misreported as a practice game.
+  const [learnGameActive, setLearnGameActive] = useState(false);
+
+  // Learn-the-London progress for the top-bar button. The trainer
+  // remounts whenever the Openings view switches, so a mount-time
+  // read is fresh after a Learn session.
+  const learnMasterySummary = useMemo(() => {
+    const mastery = loadLearnMastery();
+    const questions = buildLondonLearnSteps().filter((s) => s.try);
+    const mastered = questions.filter(
+      (s) => s.try && learnQuestionMastered(mastery, s.try.question.id),
+    ).length;
+    return { mastered, total: questions.length };
+  }, []);
   // A recommended line the archive already has is used as-is, never
   // duplicated; only a line with no games yet gets a synthetic entry.
   const advisorExistingLine = useMemo(() => {
@@ -1252,38 +1193,10 @@ export function OpeningRepertoireTrainer({
     [],
   );
 
-  // The bot's own engine instance, separate from the shared eval
-  // engine above: bot moves run strength-limited (Skill Level /
-  // UCI_Elo), and those options stay set on the instance between
-  // calls — a full-strength eval issued to a limited instance would be
-  // wrong, so the two never share a worker. Bot moves are serialised
-  // through their own queue for the same single-threaded reason.
-  const botWorkerRef = useRef<StockfishEngineWorker | null>(null);
-  const getBotEngine = useCallback(() => {
-    if (!botWorkerRef.current) {
-      botWorkerRef.current = new StockfishEngineWorker();
-    }
-    return botWorkerRef.current;
-  }, []);
-  const botQueueRef = useRef<Promise<unknown>>(Promise.resolve());
-  const queueBotMove = useCallback(
-    <T,>(fn: () => Promise<T>): Promise<T> => {
-      const run = botQueueRef.current.then(fn, fn);
-      botQueueRef.current = run.then(
-        () => undefined,
-        () => undefined,
-      );
-      return run;
-    },
-    [],
-  );
-  useEffect(
-    () => () => {
-      botWorkerRef.current?.terminate();
-      botWorkerRef.current = null;
-    },
-    [],
-  );
+  // The bot game (strength-limited engine, live eval, game-over
+  // reporting) lives in PlayVsBotBoard now — this component only
+  // decides WHICH game to open (line, fresh game, opening tabiya,
+  // Learn practice) and hands it over as props.
 
   // Openings the archive flags as a top leak (by opening name). Leak
   // details still come from the fetched example game; this only marks
@@ -1577,23 +1490,19 @@ export function OpeningRepertoireTrainer({
   const liveStandingEvalReqRef = useRef(0);
   const recordedRunRef = useRef<string | null>(null);
 
-  // "Play vs bot" game state: a free game from the line's opening
+  // "Play vs bot" drill mode: a free game from the line's opening
   // against the strength-limited bot, instead of the quiz's fixed
   // script. The user plays their colour and any legal move is
   // accepted — leaving the recorded line just shows an "off the line"
   // note, never a rejection. Bot games never count toward mastery.
+  // The game itself lives in PlayVsBotBoard: this component only
+  // decides WHICH game to open and hands it over as props. The board
+  // remounts (fresh game) whenever its key changes — a new line, a
+  // new fresh/opening game, or a new advisor request — and unmounts
+  // (game ends) when the user switches back to the quiz.
   const [drillMode, setDrillMode] = useState<DrillMode>('quiz');
-  const [botElo, setBotElo] = useState<BotElo>(() => loadBotElo());
-  const [botMoves, setBotMoves] = useState<BotPlayedMove[]>([]);
-  const [botThinking, setBotThinking] = useState(false);
-  const [botOver, setBotOver] = useState<{ reason: string } | null>(null);
-  const [botError, setBotError] = useState<string | null>(null);
-  const [botOffLine, setBotOffLine] = useState<{ ply: number; expectedSan: string } | null>(null);
-  /** Bumped by "Retry bot move" so the bot effect re-fires after a failure. */
-  const [botMoveNonce, setBotMoveNonce] = useState(0);
-  /** Generation token: a bot move that finishes after the game was
-      reset, ended, or left must never be applied to the new game. */
-  const botGameRef = useRef(0);
+  /** Bumped whenever a new bot game is started, so the board remounts even for the same line. */
+  const [botSessionNonce, setBotSessionNonce] = useState(0);
 
   // Reset board whenever drillLine changes
   const resetLine = useCallback((line: RepertoireLine | null) => {
@@ -1609,115 +1518,77 @@ export function OpeningRepertoireTrainer({
     if (!line) return;
   }, []);
 
-  /** Fresh bot game (startpos, bot to move first when you play Black). */
-  const resetBotGame = useCallback(() => {
-    botGameRef.current += 1;
-    setBotMoves([]);
-    setBotThinking(false);
-    setBotOver(null);
-    setBotError(null);
-    setBotOffLine(null);
-  }, []);
-
   const handleSetDrillMode = useCallback(
     (mode: DrillMode) => {
       if (mode === drillMode) return;
-      // Invalidate any bot move in flight — it must never land on the
-      // quiz board or on a fresh bot game.
-      botGameRef.current += 1;
-      setBotThinking(false);
       setDrillMode(mode);
       if (mode === 'quiz') {
         setFreshBotColor(null);
         setFreshOpening(null);
       }
-      if (mode === 'bot') resetBotGame();
     },
-    [drillMode, resetBotGame],
+    [drillMode],
   );
 
   /** Start a fresh game vs the bot from the starting position, playing
       the given colour. No line, no leak, no quiz — just a free game.
-      The bot moves first when you play Black (see the bot effect). */
-  const startFreshBotGame = useCallback(
-    (colour: PlayerColor) => {
-      botGameRef.current += 1;
-      setBotThinking(false);
-      setFreshChooserOpen(false);
-      setFreshOpening(null);
-      setFreshBotColor(colour);
-      setDrillMode('bot');
-      resetBotGame();
-    },
-    [resetBotGame],
-  );
+      The bot moves first when you play Black. */
+  const startFreshBotGame = useCallback((colour: PlayerColor) => {
+    setFreshChooserOpen(false);
+    setFreshOpening(null);
+    setFreshBotColor(colour);
+    setLearnGameActive(false);
+    setDrillMode('bot');
+    setBotSessionNonce((n) => n + 1);
+  }, []);
 
   /** Start a bot game from an opening's tabiya: the firstMoves are
       pre-played on the board and in the move list, you play the
       recommended side, and the bot moves first from the tabiya —
       every tabiya ends with the opponent to move (Italian 5 plies
       and London 3 plies end Black to move; Caro-Kann and QGD/Slav
-      4 plies end White to move), so the bot effect fires as soon
-      as the seeded position is on the board. */
-  const startOpeningBotGame = useCallback(
-    (opening: RecommendedOpening) => {
-      const tabiya = replaySansToBotMoves(sansFromMainLine(opening.firstMoves));
-      if (tabiya.length === 0) return;
-      botGameRef.current += 1;
-      setBotThinking(false);
-      setFreshChooserOpen(false);
-      setFreshOpening(opening);
-      setFreshBotColor(opening.colour);
-      setDrillMode('bot');
-      resetBotGame();
-      setBotMoves(tabiya);
-    },
-    [resetBotGame],
-  );
-
-  /** Restart the current bot game: an opening game restarts from its
-      tabiya (moves re-seeded), a free fresh game from the starting
-      position, a line game from the line's start. */
-  const restartBotGame = useCallback(() => {
-    resetBotGame();
-    if (freshOpening) {
-      setBotMoves(replaySansToBotMoves(sansFromMainLine(freshOpening.firstMoves)));
-    }
-  }, [resetBotGame, freshOpening]);
+      4 plies end White to move), so the bot moves as soon as the
+      seeded position is on the board. */
+  const startOpeningBotGame = useCallback((opening: RecommendedOpening) => {
+    if (sansFromMainLine(opening.firstMoves).length === 0) return;
+    setFreshChooserOpen(false);
+    setFreshOpening(opening);
+    setFreshBotColor(opening.colour);
+    setLearnGameActive(false);
+    setDrillMode('bot');
+    setBotSessionNonce((n) => n + 1);
+  }, []);
 
   /** Pick a line from the list: a fresh game (if one is running) ends
       and the line takes over the board. */
   const handleSelectLine = useCallback((lineId: string) => {
     setFreshBotColor(null);
     setFreshOpening(null);
+    setLearnGameActive(false);
     setSelectedLineId(lineId);
   }, []);
 
-  const handleSetBotElo = useCallback((elo: BotElo) => {
-    setBotElo(elo);
-    saveBotElo(elo);
-  }, []);
-
-  const endBotGame = useCallback(() => {
-    if (botOver) return;
-    botGameRef.current += 1;
-    setBotThinking(false);
-    setBotOver({ reason: 'Game ended — final position on the board.' });
-  }, [botOver]);
+  // A finished Learn practice game reports its SANs back to the
+  // parent once, for the Learn panel's post-game opening review.
+  // The SAN signature guards duplicate reports of the same game;
+  // `learnGameActive` guarantees only a practice game is ever
+  // reported. (The board fires onGameEnded when the game ends or
+  // the user ends it.)
+  const boardGameReportedRef = useRef<string | null>(null);
+  const handleBoardGameEnded = useCallback(
+    (result: { gameSans: string[] }) => {
+      if (!learnGameActive || !onBotGameEnded) return;
+      const sig = result.gameSans.join(' ');
+      if (boardGameReportedRef.current === sig) return;
+      boardGameReportedRef.current = sig;
+      onBotGameEnded(result);
+    },
+    [learnGameActive, onBotGameEnded],
+  );
 
   useEffect(() => {
     resetLine(drillLine);
   }, [drillLine, resetLine]);
-
-  // A new line means a new bot game — the old game's moves belong to
-  // the old opening. A fresh game has no line: a selected-line change
-  // behind it (e.g. switching the colour tab) must not wipe the game
-  // in progress. Picking a line clears freshBotColor first
-  // (handleSelectLine), so the reset still runs when a line takes over.
-  useEffect(() => {
-    if (freshBotColor) return;
-    resetBotGame();
-  }, [selectedLineId, freshBotColor, resetBotGame]);
 
   // Take over an advisor request (first effect): remember it for the
   // session and tell the parent its copy is handled, so a later
@@ -1758,9 +1629,10 @@ export function OpeningRepertoireTrainer({
     setSelectedLineId(target.id);
     setFreshBotColor(null);
     setFreshOpening(null);
+    setLearnGameActive(!!activeBotRequest.learnPractice);
     setDrillMode('bot');
-    resetBotGame();
-  }, [activeBotRequest, advisorExistingLine, advisorSyntheticLine, resetBotGame]);
+    setBotSessionNonce((n) => n + 1);
+  }, [activeBotRequest, advisorExistingLine, advisorSyntheticLine]);
 
   // Retry a failed engine correction for the selected line.
   const retryCorrection = useCallback(() => {
@@ -1786,19 +1658,6 @@ export function OpeningRepertoireTrainer({
     if (plyIndex <= 0) return drillSlice.startFen;
     return drillLine.moves[plyIndex - 1]?.fenAfter ?? STARTING_FEN;
   }, [drillLine, plyIndex, drillSlice]);
-
-  // Bot game position: the last played move's FEN, or the startpos
-  // before any move. The live eval effect keys off boardFen, so it
-  // tracks bot games exactly like quiz drills.
-  const botFen = useMemo(
-    () => (botMoves.length === 0 ? STARTING_FEN : botMoves[botMoves.length - 1].fenAfter),
-    [botMoves],
-  );
-  const botTurnColor: PlayerColor = botMoves.length % 2 === 0 ? 'white' : 'black';
-  const isBotUserTurn =
-    drillMode === 'bot' && !!drillLine && !botOver && botTurnColor === drillLine.color;
-  const isBotThinkingTurn =
-    drillMode === 'bot' && !!drillLine && !botOver && botTurnColor !== drillLine.color;
 
   // Step-through continuations for the "why" panel: your move + the
   // opponent's punishing reply (and PV), and the fix + the opponent's
@@ -1832,9 +1691,10 @@ export function OpeningRepertoireTrainer({
         ? whyContinuations.leakFenBefore
         : (whySteps?.[whyView.step - 1]?.fenAfter ?? whyContinuations.leakFenBefore)
       : null;
-  // The board shows the why step-through while it is active, otherwise
-  // the drill position — or the bot game position in bot mode.
-  const boardFen = drillMode === 'bot' ? botFen : (whyFen ?? currentFen);
+  // The board shows the why step-through while it is active,
+  // otherwise the drill position. (In bot mode the board belongs to
+  // PlayVsBotBoard, which runs its own live eval.)
+  const boardFen = whyFen ?? currentFen;
 
   // Standing eval for a line with no leak — the recorded average
   // after 10 moves when the archive has one, else the live on-device
@@ -1870,14 +1730,15 @@ export function OpeningRepertoireTrainer({
       ? barEvalWhitePerspective(liveEvalForBoard, drillLine.color)
       : null;
 
-  // Live eval of the board position, from your perspective. Debounced
-  // so fast move sequences (opponent auto-play, why step-through
-  // clicks) collapse into one search for the settled position, and
-  // queued behind leak corrections and best-move checks — it never
-  // blocks the drill, and the generation token drops results for
-  // positions the user has already moved past.
+  // Live eval of the board position, from your perspective. Quiz
+  // mode only — in bot mode PlayVsBotBoard runs its own live eval on
+  // its own worker. Debounced so fast move sequences (opponent
+  // auto-play, why step-through clicks) collapse into one search for
+  // the settled position, and queued behind leak corrections and
+  // best-move checks — it never blocks the drill, and the generation
+  // token drops results for positions the user has already moved past.
   useEffect(() => {
-    if (!drillLine) {
+    if (drillMode !== 'quiz' || !drillLine) {
       setLiveEvalLoading(false);
       return;
     }
@@ -1905,7 +1766,7 @@ export function OpeningRepertoireTrainer({
       })();
     }, 400);
     return () => window.clearTimeout(timer);
-  }, [boardFen, drillLine, getEngine, queueEngineEval]);
+  }, [boardFen, drillLine, drillMode, getEngine, queueEngineEval]);
 
   // Once a no-leak line's moves are loaded, compute its standing eval
   // live on the device: the Stockfish eval after the line's first 10
@@ -1986,76 +1847,6 @@ export function OpeningRepertoireTrainer({
 
     return () => window.clearTimeout(timer);
   }, [drillLine, currentMove, plyIndex, runComplete, whyView, drillMode]);
-
-  // Bot's turn: ask the strength-limited bot worker for a move and
-  // play it. The generation token drops the result when the game was
-  // reset, ended, or left while the bot was thinking; a null move (no
-  // PV at all) is an honest error with a retry, never an invented move.
-  useEffect(() => {
-    if (drillMode !== 'bot' || !drillLine || botOver || !isBotThinkingTurn || botThinking) {
-      return;
-    }
-    const gameToken = botGameRef.current;
-    const fen = botFen;
-    const botColor = botTurnColor;
-    setBotThinking(true);
-    setBotError(null);
-    void (async () => {
-      try {
-        const uci = await queueBotMove(() => getBotEngine().getBotMove(fen, botElo));
-        if (botGameRef.current !== gameToken) return;
-        if (!uci) {
-          setBotError('The bot could not pick a move — tap Retry bot move to try again.');
-          return;
-        }
-        const chess = new Chess(fen);
-        let played;
-        try {
-          played = chess.move({
-            from: uci.slice(0, 2),
-            to: uci.slice(2, 4),
-            promotion: uci.length > 4 ? (uci[4] as PromotionPiece) : undefined,
-          });
-        } catch {
-          played = null;
-        }
-        if (!played) {
-          setBotError('The bot could not pick a move — tap Retry bot move to try again.');
-          return;
-        }
-        playMoveSoundForSan(played.san);
-        setBotMoves((prev) => [
-          ...prev,
-          {
-            san: played.san,
-            color: botColor,
-            from: played.from,
-            to: played.to,
-            fenAfter: chess.fen(),
-          },
-        ]);
-        const over = botGameOverReason(chess.fen(), drillLine.color);
-        if (over) setBotOver({ reason: over });
-      } catch {
-        if (botGameRef.current !== gameToken) return;
-        setBotError('The bot could not move right now — tap Retry bot move to try again.');
-      } finally {
-        if (botGameRef.current === gameToken) setBotThinking(false);
-      }
-    })();
-  }, [
-    drillMode,
-    drillLine,
-    botOver,
-    isBotThinkingTurn,
-    botThinking,
-    botFen,
-    botTurnColor,
-    botElo,
-    botMoveNonce,
-    getBotEngine,
-    queueBotMove,
-  ]);
 
   // Record mastery when run completes — mastery requires
   // MASTERED_CONSECUTIVE_RUNS perfect runs in a row, not one lucky run.
@@ -2225,93 +2016,6 @@ export function OpeningRepertoireTrainer({
     [activeLine, currentFen, currentMove, executeDrop, isPlayerTurn, requestPromotion, runComplete],
   );
 
-  /**
-   * The user's move in a bot game: any legal move is accepted. Leaving
-   * the recorded line only sets the "off the line" note (cleared again
-   * when a later move rejoins it); at the leak ply the engine's fix
-   * counts as on the line, not a deviation. The bot then replies.
-   */
-  const executeBotDrop = useCallback(
-    (sourceSquare: string, targetSquare: string, promotion: PromotionPiece): boolean => {
-      if (drillMode !== 'bot' || !drillLine || !isBotUserTurn || botThinking || botOver) {
-        return false;
-      }
-      const board = new Chess(botFen);
-      let played;
-      try {
-        played = board.move({ from: sourceSquare, to: targetSquare, promotion });
-      } catch {
-        return false;
-      }
-      if (!played) return false;
-
-      playMoveSoundForSan(played.san);
-      const ply = botMoves.length + 1;
-      if (freshBotColor) {
-        // A fresh game has no line to be off from.
-        setBotOffLine(null);
-      } else {
-        const lineMove = activeLine?.moves[ply - 1];
-        if (lineMove && lineMove.color === drillLine.color) {
-          const isLeakPly = activeLine.leakMove?.ply === ply;
-          const fixSan =
-            isLeakPly && correction?.status === 'ready' ? correction.bestSan : null;
-          const expectedSan = fixSan ?? lineMove.san;
-          setBotOffLine(played.san === expectedSan ? null : { ply, expectedSan });
-        } else {
-          // Past the recorded line: nothing left to be off from.
-          setBotOffLine(null);
-        }
-      }
-      setBotMoves((prev) => [
-        ...prev,
-        {
-          san: played.san,
-          color: drillLine.color,
-          from: played.from,
-          to: played.to,
-          fenAfter: board.fen(),
-        },
-      ]);
-      const over = botGameOverReason(board.fen(), drillLine.color);
-      if (over) setBotOver({ reason: over });
-      return true;
-    },
-    [
-      drillMode,
-      drillLine,
-      isBotUserTurn,
-      botThinking,
-      botOver,
-      botFen,
-      botMoves.length,
-      activeLine,
-      correction,
-      freshBotColor,
-    ],
-  );
-
-  const { requestPromotion: requestBotPromotion, promotionPicker: botPromotionPicker } =
-    usePromotionPicker(
-      useCallback(
-        (from: string, to: string, piece: PromotionPiece) => {
-          void executeBotDrop(from, to, piece);
-        },
-        [executeBotDrop],
-      ),
-    );
-
-  const handleBotDrop = useCallback(
-    (sourceSquare: string, targetSquare: string | null): boolean => {
-      if (!drillLine || !isBotUserTurn || botThinking || botOver || !targetSquare) {
-        return false;
-      }
-      if (requestBotPromotion(botFen, sourceSquare, targetSquare)) return false;
-      return executeBotDrop(sourceSquare, targetSquare, 'q');
-    },
-    [drillLine, isBotUserTurn, botThinking, botOver, requestBotPromotion, botFen, executeBotDrop],
-  );
-
   const handleCheckStockfish = async () => {
     if (!drillLine || !currentMove || checkingEngine) return;
     // Evaluate the position BEFORE the move you are about to play — at
@@ -2410,13 +2114,6 @@ export function OpeningRepertoireTrainer({
     return out;
   }, [currentFen, currentMove, feedback?.arrow, isPlayerTurn, showHint]);
 
-  /** Bot mode: one arrow for the bot's last move, so its reply is visible. */
-  const botArrows = useMemo(() => {
-    const last = botMoves[botMoves.length - 1];
-    if (!last || last.color === drillLine?.color) return [];
-    return [{ startSquare: last.from, endSquare: last.to, color: '#0284C7' }];
-  }, [botMoves, drillLine]);
-
   const activePlan = useMemo(
     () => (activeLine ? findOpeningPlan(activeLine.opening, activeLine.ecoCode) : null),
     [activeLine],
@@ -2427,17 +2124,6 @@ export function OpeningRepertoireTrainer({
     enabled: isPlayerTurn && !runComplete && !checkingEngine && !whyView,
     turnColor: activeLine?.color,
     onMove: (from, to) => handleDrop(from, to),
-  });
-
-  const {
-    onSquareClick: onBotSquareClick,
-    onPieceDrop: onBotPieceDrop,
-    squareStyles: botSquareStyles,
-  } = useClickToMove({
-    fen: botFen,
-    enabled: drillMode === 'bot' && isBotUserTurn && !botThinking && !botOver,
-    turnColor: drillLine?.color,
-    onMove: (from, to) => handleBotDrop(from, to),
   });
 
   const leakCount = activeColorLines.filter((l) =>
@@ -2490,7 +2176,6 @@ export function OpeningRepertoireTrainer({
   return (
     <div className="space-y-5">
       {promotionPicker}
-      {botPromotionPicker}
       {/* Top Controls Bar */}
       <section className="bg-white border border-[#E5E5E0] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -2569,6 +2254,21 @@ export function OpeningRepertoireTrainer({
             <Bot size={12} />
             Fresh game vs bot
           </button>
+          {onLearnLondon && (
+            <button
+              type="button"
+              onClick={onLearnLondon}
+              className="h-8 px-2.5 inline-flex items-center gap-1.5 rounded-lg border border-[#D1D5DB] bg-white text-[#14171A] text-xs font-medium hover:bg-[#F3F4F6] cursor-pointer"
+            >
+              <GraduationCap size={12} />
+              Learn the London
+              {learnMasterySummary.total > 0 && learnMasterySummary.mastered > 0 && (
+                <span className="font-mono text-[11px] text-[#15803D]">
+                  {learnMasterySummary.mastered}/{learnMasterySummary.total}
+                </span>
+              )}
+            </button>
+          )}
         </div>
       </section>
 
@@ -2749,31 +2449,33 @@ export function OpeningRepertoireTrainer({
                       )}
                     </p>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className="font-mono text-[11px] text-[#6B7280] tabular-nums"
-                      title="Live Stockfish eval of the position on the board, from your perspective (depth 12)"
-                    >
-                      Eval{' '}
-                      {liveEvalForBoard
-                        ? formatEngineScore(liveEvalForBoard.scoreCp, liveEvalForBoard.mate)
-                        : liveEvalLoading
-                          ? 'evaluating…'
-                          : '—'}
-                    </span>
-                    <span className="font-mono text-[11px] text-[#6B7280] tabular-nums">
-                      {drillMode === 'bot'
-                        ? `${botMoves.length} ${botMoves.length === 1 ? 'ply' : 'plies'} played`
-                        : `${Math.min(plyIndex, drillLine.moves.length)}/${drillLine.moves.length} plies`}
-                    </span>
-                  </div>
+                  {/* Quiz mode only: in bot mode the board shows its
+                      own live eval chip and ply count. */}
+                  {drillMode === 'quiz' && (
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className="font-mono text-[11px] text-[#6B7280] tabular-nums"
+                        title="Live Stockfish eval of the position on the board, from your perspective (depth 12)"
+                      >
+                        Eval{' '}
+                        {liveEvalForBoard
+                          ? formatEngineScore(liveEvalForBoard.scoreCp, liveEvalForBoard.mate)
+                          : liveEvalLoading
+                            ? 'evaluating…'
+                            : '—'}
+                      </span>
+                      <span className="font-mono text-[11px] text-[#6B7280] tabular-nums">
+                        {`${Math.min(plyIndex, drillLine.moves.length)}/${drillLine.moves.length} plies`}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Drill mode: quiz the line as played, or play it out
                     against a weakened bot that plays like a club
                     opponent instead of the engine's best moves. The
-                    strength picker stays visible in the drill view and
-                    applies to the bot's next move. */}
+                    bot game itself (strength picker, board, eval bar,
+                    controls) lives in PlayVsBotBoard below. */}
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="inline-flex p-0.5 bg-[#F1F1ED] rounded-lg" role="tablist" aria-label="Drill mode">
                     <button
@@ -2804,53 +2506,7 @@ export function OpeningRepertoireTrainer({
                       Play vs bot
                     </button>
                   </div>
-                  {drillMode === 'bot' && (
-                    <label className="inline-flex items-center gap-1.5 text-xs text-[#5C6470]">
-                      Bot strength
-                      <select
-                        value={botElo === 'full' ? 'full' : String(botElo)}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          handleSetBotElo(v === 'full' ? 'full' : (Number(v) as BotElo));
-                        }}
-                        className="h-8 rounded-lg border border-[#D1D5DB] bg-white px-2 text-xs font-medium text-[#14171A] cursor-pointer"
-                        aria-label="Bot strength"
-                      >
-                        {BOT_ELO_CHOICES.map((c) => (
-                          <option key={String(c.value)} value={String(c.value)}>
-                            {c.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
                 </div>
-                {drillMode === 'bot' && (
-                  <p className="text-[11px] text-[#6B7280]">
-                    The bot replies as {botEloLabel(botElo)} — strengths are approximate
-                    (Stockfish&apos;s own scale, not a human rating). Changing strength
-                    applies to the bot&apos;s next move. The live eval bar still uses
-                    full-strength Stockfish.
-                  </p>
-                )}
-
-                {/* Opening practice: name, main line and key ideas for
-                    the opening in play, so the aim is visible while
-                    the game runs. */}
-                {freshOpening && (
-                  <div className="rounded-lg bg-[#F0F9FF] border border-[#BAE6FD] px-3.5 py-3 text-xs text-[#0C4A6E] space-y-1.5">
-                    <div className="font-semibold text-[#082F49]">
-                      {freshOpening.name} — what to aim for
-                    </div>
-                    <p className="leading-relaxed">{freshOpening.why}</p>
-                    <p className="font-mono text-[11px] text-[#075985]">
-                      Main line: {freshOpening.mainLine}
-                    </p>
-                    <p className="text-[11px] leading-relaxed">
-                      Practice: {freshOpening.drill}
-                    </p>
-                  </div>
-                )}
 
                 {/* The fix for this line's slip, from the on-device engine —
                     shown before the drill starts, so you know what you are
@@ -3054,6 +2710,61 @@ export function OpeningRepertoireTrainer({
                 </div>
                 )}
 
+                {/* Bot mode is the one shared board (PlayVsBotBoard):
+                    a line game plays from move 1 with the line attached
+                    for "off the line" notes, a fresh game has no line,
+                    an opening game is seeded with its tabiya. The board
+                    remounts on every new game (see botSessionNonce), so
+                    switching lines or starting a fresh game never
+                    carries the old game's moves over. */}
+                {drillMode === 'bot' ? (
+                  <PlayVsBotBoard
+                    key={`${drillLine.id}:${botSessionNonce}`}
+                    initialFen={STARTING_FEN}
+                    seedSans={
+                      freshOpening ? sansFromMainLine(freshOpening.firstMoves) : []
+                    }
+                    userColor={drillLine.color}
+                    lineSans={
+                      freshBotColor
+                        ? undefined
+                        : activeLine?.moves.map((m) => ({ san: m.san, color: m.color }))
+                    }
+                    leakFix={
+                      activeLine?.leakMove && correction?.status === 'ready'
+                        ? { ply: activeLine.leakMove.ply, san: correction.bestSan }
+                        : null
+                    }
+                    openingInfo={
+                      freshOpening
+                        ? {
+                            name: freshOpening.name,
+                            why: freshOpening.why,
+                            mainLine: freshOpening.mainLine,
+                            drill: freshOpening.drill,
+                          }
+                        : undefined
+                    }
+                    gameOverHint={
+                      freshOpening
+                        ? `Restart the game to play the ${freshOpening.name} again, or pick a line from the list to play one of your openings.`
+                        : freshBotColor
+                          ? 'Restart the game to play again, or pick a line from the list to play one of your openings.'
+                          : 'Restart the game to play the line again, or switch back to Quiz to drill it as played.'
+                    }
+                    onGameEnded={handleBoardGameEnded}
+                    onReviewGame={
+                      learnGameActive && onLearnPracticeReview
+                        ? onLearnPracticeReview
+                        : undefined
+                    }
+                    reviewGameLabel="See your coach's opening review"
+                    onExit={() => handleSetDrillMode('quiz')}
+                    exitLabel="Back to quiz"
+                    onNextLine={handleNextLine}
+                  />
+                ) : (
+                <>
                 {/* Live eval bar beside the board — the same shared bar
                     Review uses, fed by the same live eval as the header
                     chip, so the two always agree. White's share sits at
@@ -3083,13 +2794,11 @@ export function OpeningRepertoireTrainer({
                         position: boardFen,
                         boardOrientation: drillLine.color,
                         allowDragging:
-                          drillMode === 'bot'
-                            ? isBotUserTurn && !botThinking && !botOver
-                            : isPlayerTurn && !runComplete && !checkingEngine && !whyView,
-                        onSquareClick: drillMode === 'bot' ? onBotSquareClick : onSquareClick,
-                        onPieceDrop: drillMode === 'bot' ? onBotPieceDrop : onPieceDrop,
-                        squareStyles: drillMode === 'bot' ? botSquareStyles : squareStyles,
-                        arrows: drillMode === 'bot' ? botArrows : arrows,
+                          isPlayerTurn && !runComplete && !checkingEngine && !whyView,
+                        onSquareClick,
+                        onPieceDrop,
+                        squareStyles,
+                        arrows,
                         darkSquareStyle: { backgroundColor: '#739552' },
                         lightSquareStyle: { backgroundColor: '#EBECD0' },
                         showNotation: true,
@@ -3098,40 +2807,13 @@ export function OpeningRepertoireTrainer({
                     />
                   </div>
                 </div>
+                </>
+                )}
 
-                {/* Action row — bot controls in bot mode, step-through
-                    controls while the why view is on the board. */}
-                {drillMode === 'bot' ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={restartBotGame}
-                        className="h-8 px-3 inline-flex items-center gap-1.5 rounded-lg border border-[#D1D5DB] bg-white text-xs font-medium text-[#14171A] hover:bg-[#F3F4F6] cursor-pointer"
-                      >
-                        <RotateCcw size={12} />
-                        Restart game
-                      </button>
-                      <button
-                        type="button"
-                        onClick={endBotGame}
-                        disabled={!!botOver}
-                        className="h-8 px-3 inline-flex items-center gap-1.5 rounded-lg border border-[#D1D5DB] bg-white text-xs font-medium text-[#14171A] hover:bg-[#F3F4F6] disabled:opacity-45 cursor-pointer"
-                      >
-                        End game
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={handleNextLine}
-                      className="h-8 px-3.5 inline-flex items-center gap-1 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
-                    >
-                      Next line
-                      <ChevronRight size={13} />
-                    </button>
-                  </div>
-                ) : whyView ? (
+                {/* Action row — the bot board has its own Restart/End
+                    controls; in quiz mode this is the step-through /
+                    drill controls. */}
+                {drillMode === 'bot' ? null : whyView ? (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2">
                     <div className="text-xs font-medium text-[#78350F]">
                       {whyView.kind === 'old' ? 'Your move' : 'The fix'} — step{' '}
@@ -3219,61 +2901,9 @@ export function OpeningRepertoireTrainer({
                 </div>
                 )}
 
-                {/* Feedback banner — bot game status in bot mode. */}
-                {drillMode === 'bot' ? (
-                  botOver ? (
-                    <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-3.5 py-3 flex items-start gap-2.5 text-xs text-[#14532D]">
-                      <Trophy size={16} className="shrink-0 mt-0.5 text-[#15803D]" />
-                      <div>
-                        <div className="font-semibold text-sm">{botOver.reason}</div>
-                        <p className="mt-0.5 font-mono text-[11px] opacity-90">
-                          {formatBotMoves(botMoves) || 'No moves played yet.'}
-                        </p>
-                        <p className="mt-1 text-[11px] opacity-90">
-                          {freshOpening
-                            ? `Restart the game to play the ${freshOpening.name} again, or pick a line from the list to play one of your openings.`
-                            : freshBotColor
-                              ? 'Restart the game to play again, or pick a line from the list to play one of your openings.'
-                              : 'Restart the game to play the line again, or switch back to Quiz to drill it as played.'}
-                        </p>
-                      </div>
-                    </div>
-                  ) : botError ? (
-                    <div
-                      role="alert"
-                      className="rounded-lg bg-[#FEF2F2] border border-[#FECACA] px-3.5 py-2.5 text-xs text-[#7F1D1D] flex items-start justify-between gap-2"
-                    >
-                      <span>{botError}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setBotError(null);
-                          setBotMoveNonce((n) => n + 1);
-                        }}
-                        className="shrink-0 h-7 px-2.5 rounded-lg border border-[#D1D5DB] bg-white text-[#14171A] font-medium hover:bg-[#F3F4F6] cursor-pointer"
-                      >
-                        Retry bot move
-                      </button>
-                    </div>
-                  ) : botThinking ? (
-                    <p className="text-xs text-[#5C6470]">
-                      Bot ({botEloLabel(botElo)}) is thinking…
-                    </p>
-                  ) : botOffLine ? (
-                    <div className="rounded-lg bg-[#FFFBEB] border border-[#FDE68A] px-3.5 py-2.5 text-xs text-[#92400E]">
-                      Off the line — your {activeLine.opening} line continues{' '}
-                      {moveLabel(moveNumberForPly(botOffLine.ply), drillLine.color, botOffLine.expectedSan)}{' '}
-                      here. Keep playing — the bot replies as {botEloLabel(botElo)}, not with
-                      the book move.
-                    </div>
-                  ) : (
-                    <p className="text-xs text-[#5C6470]">
-                      {isBotUserTurn
-                        ? `Your turn (${drillLine.color}) — play a move; the bot replies as ${botEloLabel(botElo)}.`
-                        : 'Bot to move…'}
-                    </p>
-                  )
-                ) : whyView ? (
+                {/* Feedback banner — quiz mode only; the bot board
+                    shows its own game status. */}
+                {drillMode === 'bot' ? null : whyView ? (
                   <p className="text-xs text-[#5C6470]">
                     Stepping through {whyView.kind === 'old' ? 'your move' : 'the fix'} — use
                     Prev / Next to walk the line on the board, then Back to drill to resume

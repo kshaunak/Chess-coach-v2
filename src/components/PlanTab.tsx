@@ -17,6 +17,12 @@ import {
 } from '../services/weeklyCheckIn.ts';
 import { WeeklyCheckInPanel } from './WeeklyCheckInPanel.tsx';
 import { getAllPlans } from '../services/db.ts';
+import { DailySessionCard } from './DailySessionCard.tsx';
+import { HomeworkTrackerCard } from './HomeworkTrackerCard.tsx';
+import { TrainingMixCard } from './TrainingMixCard.tsx';
+import { AimReviewCard } from './AimReviewCard.tsx';
+import { BoardHomeworkCard } from './BoardHomeworkCard.tsx';
+import { computeAimReview, computeTrainingMix } from '../services/planFeatures.ts';
 
 interface PlanTabProps {
   currentPlan: WeeklyPlan | null;
@@ -155,6 +161,26 @@ export function PlanTab({
     return computeStreak([...active]);
   }, [trainingLog, archivedGames, puzzleProgress]);
 
+  // Worker 2 batch — the five Plan features. All computed from the same
+  // props the tab already receives; nothing here invents a number.
+  const trainingMix = useMemo(
+    () => computeTrainingMix({ trainingLog, puzzleProgress, archivedGames }),
+    [trainingLog, puzzleProgress, archivedGames],
+  );
+  const aimReview = useMemo(
+    () => computeAimReview(snapshots, archive),
+    [snapshots, archive],
+  );
+  const hasBlunders = useMemo(
+    () =>
+      games.some((g) =>
+        g.flaggedMoves.some(
+          (m) => m.classification === 'blunder' || m.classification === 'mistake',
+        ),
+      ),
+    [games],
+  );
+
   // Slice B — leak trend from the full archive: beat-past-self per opening
   // (recent vs older window, blunders per game). The loaded-games
   // leakDecay prop is no longer displayed; when the archive is null the
@@ -210,6 +236,19 @@ export function PlanTab({
           </button>
         </div>
       )}
+
+      {/* Worker 2 batch — daily session, checked homework, training mix,
+          aim review, board homework. All additive; the weekly plan and
+          check-in above are untouched. */}
+      <DailySessionCard
+        neglectedArea={trainingMix.neglected}
+        hasBlunders={hasBlunders}
+        onGoToTrain={onGoToTrain}
+      />
+      <HomeworkTrackerCard archivedGames={archivedGames} games={games} />
+      <TrainingMixCard mix={trainingMix} />
+      <AimReviewCard review={aimReview} />
+      <BoardHomeworkCard games={games} />
 
       <section className="bg-white border border-[#E5E5E0] rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>

@@ -36,6 +36,7 @@ import {
 } from '../services/retestLoop.ts';
 import { EndgameDrillsPanel } from './EndgameDrillsPanel.tsx';
 import { PersonalLessonsPanel } from './PersonalLessonsPanel.tsx';
+import { ThinkingTrainer } from './ThinkingTrainer.tsx';
 import { usePromotionPicker } from './PromotionPicker.tsx';
 import { hasDifferentPromotion, type PromotionPiece } from '../utils/promotion.ts';
 import { recordPuzzleRatingResult, usePuzzleRating } from '../utils/puzzleRating.ts';
@@ -87,7 +88,7 @@ export function TrainTab({
   onRecordLichessAttempt,
   archive,
 }: TrainTabProps) {
-  const [mode, setMode] = useState<'own' | 'personal' | 'lichess' | 'endgames' | 'blindspots'>('own');
+  const [mode, setMode] = useState<'own' | 'personal' | 'lichess' | 'endgames' | 'blindspots' | 'thinking'>('own');
   const puzzleRating = usePuzzleRating();
   const [boardTheme] = useBoardTheme();
   const [multiMoveEnabled, setMultiMoveEnabled] = useState(true);
@@ -1431,6 +1432,19 @@ export function TrainTab({
           >
             Blind spots
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'thinking'}
+            onClick={() => setMode('thinking')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+              mode === 'thinking'
+                ? 'bg-white text-[#14171A] shadow-xs'
+                : 'text-[#5C6470] hover:text-[#14171A]'
+            }`}
+          >
+            Thinking routine
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -1495,6 +1509,8 @@ export function TrainTab({
         <PersonalLessonsPanel archive={archive} />
       ) : mode === 'endgames' ? (
         <EndgameDrillsPanel getEngine={getEngine} />
+      ) : mode === 'thinking' ? (
+        <ThinkingTrainer moves={allMoves} getEngine={getEngine} />
       ) : mode === 'own' ? (
         <>
           {/* Slice C: weakest-opening drill — from the full archive's top leak, not from loaded games. */}

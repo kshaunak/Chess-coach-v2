@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import { Chessboard } from 'react-chessboard';
 import {
+  Bot,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -14,13 +15,14 @@ import {
   Upload,
 } from 'lucide-react';
 import { StockfishEngineWorker } from '../services/engineWorker.ts';
-import type { MultiPvLine } from '../types/chess.ts';
+import type { MultiPvLine, PlayerColor } from '../types/chess.ts';
 import { formatEvalCp } from '../services/analysisService.ts';
 import { useBoardTheme } from '../utils/boardTheme.ts';
 import { playChessSound, playMoveSoundForSan } from '../utils/soundEffects.ts';
 import { usePromotionPicker } from './PromotionPicker.tsx';
 import type { PromotionPiece } from '../utils/promotion.ts';
 import { useClickToMove } from '../utils/useClickToMove.ts';
+import { PlayVsBotBoard } from './PlayVsBotBoard.tsx';
 
 const STARTING_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 const ARROW_COLORS = ['#16A34A', '#2563EB', '#D97706'];
@@ -30,7 +32,46 @@ function evalWinBarPct(scoreCp: number): number {
   return Math.max(4, Math.min(96, 50 + (clamped / 900) * 46));
 }
 
-export function AnalysisAndLocalBoard() {
+/**
+ * A bot game a parent wants this board to open — e.g. a Review game
+ * position or a drilled blunder. `nonce` changes on every request so
+ * re-playing the same position still opens a fresh game.
+ */
+export interface AnalysisBoardBotGameRequest {
+  fen: string;
+  /** FEN the seed SANs replay from; default is the starting position. */
+  seedFen?: string;
+  /** Moves already played to reach `fen` — seeded into the game record. */
+  seedSans?: string[];
+  userColor: PlayerColor;
+  title?: string;
+  subtitle?: string;
+  nonce: number;
+}
+
+export interface AnalysisAndLocalBoardProps {
+  /** Open a bot game from this position (see above). Not passed by
+      the Review tab yet — the Analyse-mode "Play this position vs
+      bot" action covers analysed and pasted positions today. */
+  initialBotGame?: AnalysisBoardBotGameRequest | null;
+  /** Called once a request has been taken over, so the parent can clear its copy. */
+  onInitialBotGameHandled?: () => void;
+}
+
+interface BotGameSession {
+  key: number;
+  fen: string;
+  seedFen?: string;
+  seedSans?: string[];
+  userColor: PlayerColor;
+  title: string;
+  subtitle?: string;
+}
+
+export function AnalysisAndLocalBoard({
+  initialBotGame,
+  onInitialBotGameHandled,
+}: AnalysisAndLocalBoardProps = {}) {
   const [boardTheme] = useBoardTheme();
   const [positions, setPositions] = useState<string[]>([STARTING_FEN]);
   const [movesSan, setMovesSan] = useState<string[]>([]);
@@ -45,12 +86,73 @@ export function AnalysisAndLocalBoard() {
   const [importError, setImportError] = useState<string | null>(null);
   const [copiedLabel, setCopiedLabel] = useState<'fen' | 'pgn' | null>(null);
 
+  // Board mode: 'analyse' is the free engine board as before;
+  // 'bot' is the one shared PlayVsBotBoard. The analysis position
+  // (positions/movesSan/plyIndex) is untouched by a bot game, so
+  // coming back to analysis shows exactly the position you left.
+  const [mode, setMode] = useState<'analyse' | 'bot'>('analyse');
+  const [botGame, setBotGame] = useState<BotGameSession | null>(null);
+  /** Colour chooser for "Play this position vs bot". */
+  const [botChooserOpen, setBotChooserOpen] = useState(false);
+
+  const startBotGame = useCallback(
+    (game: Omit<BotGameSession, 'key'>) => {
+      setBotGame({ ...game, key: Date.now() });
+      setBotChooserOpen(false);
+      setMode('bot');
+    },
+    [],
+  );
+
+  // Take over a parent-requested bot game (Review position, drilled
+  // blunder). Handled once per nonce, so a parent re-render never
+  // re-opens the same game.
+  const botRequestNonceRef = useRef(-1);
+  useEffect(() => {
+    if (!initialBotGame) return;
+    if (botRequestNonceRef.current === initialBotGame.nonce) return;
+    botRequestNonceRef.current = initialBotGame.nonce;
+    startBotGame({
+      fen: initialBotGame.fen,
+      seedFen: initialBotGame.seedFen,
+      seedSans: initialBotGame.seedSans,
+      userColor: initialBotGame.userColor,
+      title: initialBotGame.title ?? 'Play this position vs bot',
+      subtitle: initialBotGame.subtitle,
+    });
+    onInitialBotGameHandled?.();
+  }, [initialBotGame, onInitialBotGameHandled, startBotGame]);
+
+  /** Back to analysis: the bot game ends (its board unmounts) and
+      the analysis position is exactly where it was left. */
+  const exitBotGame = useCallback(() => {
+    setMode('analyse');
+    setBotGame(null);
+  }, []);
 
   const engineRef = useRef<StockfishEngineWorker | null>(null);
   const evalAbortRef = useRef<AbortController | null>(null);
 
   const currentFen = positions[plyIndex] ?? STARTING_FEN;
   const turn = currentFen.split(' ')[1] === 'b' ? 'black' : 'white';
+
+  /** Play the current analysis position vs the bot, as the given
+      colour. The analysed line up to the current ply seeds the game,
+      so the game record includes how the position was reached; if it
+      is the bot's turn at this position, the bot moves first. */
+  const startBotGameFromPosition = useCallback(
+    (colour: PlayerColor) => {
+      startBotGame({
+        fen: currentFen,
+        seedFen: positions[0] ?? STARTING_FEN,
+        seedSans: movesSan.slice(0, plyIndex),
+        userColor: colour,
+        title: 'Play this position vs bot',
+        subtitle: `${plyIndex} ${plyIndex === 1 ? 'ply' : 'plies'} in · you play ${colour}`,
+      });
+    },
+    [currentFen, movesSan, plyIndex, positions, startBotGame],
+  );
 
   useEffect(() => {
     return () => {
@@ -61,6 +163,13 @@ export function AnalysisAndLocalBoard() {
   }, []);
 
   useEffect(() => {
+    // In bot mode the shared board runs its own live eval on its own
+    // worker — the analysis engine stays idle until you come back.
+    if (mode !== 'analyse') {
+      evalAbortRef.current?.abort();
+      setEvaluating(false);
+      return;
+    }
     if (!engineOn) {
       evalAbortRef.current?.abort();
       setLines([]);
@@ -105,7 +214,7 @@ export function AnalysisAndLocalBoard() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [currentFen, depth, engineOn]);
+  }, [currentFen, depth, engineOn, mode]);
 
   const gameOverState = useMemo(() => {
     const chess = new Chess(currentFen);
@@ -282,6 +391,29 @@ export function AnalysisAndLocalBoard() {
     onMove: (from, to) => handlePieceDrop(from, to),
   });
 
+  // Bot mode is the one shared board: same strength picker, live
+  // eval bar, game-over detection and controls as the trainer's bot
+  // games. The analysis position is preserved underneath, so going
+  // back to analysis shows exactly the position you left.
+  if (mode === 'bot' && botGame) {
+    return (
+      <PlayVsBotBoard
+        key={botGame.key}
+        initialFen={botGame.fen}
+        seedFen={botGame.seedFen}
+        seedSans={botGame.seedSans}
+        userColor={botGame.userColor}
+        title={botGame.title}
+        subtitle={botGame.subtitle}
+        darkSquare={boardTheme.dark}
+        lightSquare={boardTheme.light}
+        gameOverHint="Restart the game to play this position again, or go back to analysis."
+        onExit={exitBotGame}
+        exitLabel="Back to analysis"
+      />
+    );
+  }
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       {promotionPicker}
@@ -377,8 +509,54 @@ export function AnalysisAndLocalBoard() {
               <RotateCcw size={12} />
               Reset
             </button>
+            <button
+              type="button"
+              onClick={() => setBotChooserOpen((v) => !v)}
+              disabled={!!gameOverState}
+              title={
+                gameOverState
+                  ? 'This position is already over — load or play to a live position to play it vs the bot.'
+                  : 'Play this position against the bot'
+              }
+              aria-expanded={botChooserOpen}
+              className="h-8 px-2.5 inline-flex items-center gap-1 rounded-md border border-[#E5E5E0] bg-[#14171A] text-xs font-medium text-white hover:bg-[#2A2F36] disabled:opacity-40 cursor-pointer"
+            >
+              <Bot size={12} />
+              Play vs bot
+            </button>
           </div>
         </div>
+        {botChooserOpen && (
+          <div className="max-w-[480px] mx-auto flex flex-wrap items-center gap-2 rounded-lg bg-[#F0F9FF] border border-[#BAE6FD] px-3 py-2.5">
+            <p className="text-xs text-[#0C4A6E]">
+              Play this position vs the bot — pick your side
+              {turn === 'black' ? ' (Black to move — the bot moves first if you play White)' : ' (White to move — the bot moves first if you play Black)'}:
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => startBotGameFromPosition('white')}
+                className="h-8 px-3.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
+              >
+                Play White
+              </button>
+              <button
+                type="button"
+                onClick={() => startBotGameFromPosition('black')}
+                className="h-8 px-3.5 rounded-lg bg-[#14171A] text-white text-xs font-semibold hover:bg-[#2A2F36] cursor-pointer"
+              >
+                Play Black
+              </button>
+              <button
+                type="button"
+                onClick={() => setBotChooserOpen(false)}
+                className="h-8 px-3 rounded-lg border border-[#D1D5DB] bg-white text-xs font-medium text-[#14171A] hover:bg-[#F3F4F6] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
       <aside className="lg:col-span-6 space-y-4">

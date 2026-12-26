@@ -20,6 +20,8 @@ import { checkLichessOpeningExplorer } from '../services/lichessApi.ts';
 import { StockfishEngineWorker } from '../services/engineWorker.ts';
 import { findOpeningPlan } from '../data/openingPlans.ts';
 import { OpeningRepertoireTrainer, type BotLineRequest } from './OpeningRepertoireTrainer.tsx';
+import { LondonLearnPanel } from './LondonLearnPanel.tsx';
+import { londonOpening } from '../services/londonLearn.ts';
 import { OpponentScoutPanel } from './OpponentScoutPanel.tsx';
 import { usePromotionPicker } from './PromotionPicker.tsx';
 import { hasDifferentPromotion, type PromotionPiece } from '../utils/promotion.ts';
@@ -47,7 +49,9 @@ interface DrillFeedback {
 }
 
 export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: OpeningsTabProps) {
-  const [openingsView, setOpeningsView] = useState<'trainer' | 'stats' | 'scout'>('trainer');
+  const [openingsView, setOpeningsView] = useState<'trainer' | 'stats' | 'scout' | 'learn'>(
+    'trainer',
+  );
   const [colorFilter, setColorFilter] = useState<'all' | PlayerColor>('all');
   const [explorerNotes, setExplorerNotes] = useState<Record<string, string>>({});
   const [checkingKey, setCheckingKey] = useState<string | null>(null);
@@ -64,6 +68,30 @@ export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: Op
   // bot" on a recommendation card). Cleared once the trainer takes it
   // over, so switching views later never re-opens it.
   const [botLineRequest, setBotLineRequest] = useState<BotLineRequest | null>(null);
+
+  // SANs of a finished Learn practice game (tabiya included). The
+  // trainer reports them when a `learnPractice` game ends; the Learn
+  // panel consumes them (jumps to its practice step, reviews the
+  // opening phase) and clears the copy, so a remount never
+  // re-reviews the same game.
+  const [learnPracticeResult, setLearnPracticeResult] = useState<{
+    gameSans: string[];
+    key: number;
+  } | null>(null);
+
+  /** Start a Learn practice game: the London tabiya in the trainer's
+      bot mode, flagged so the finished game comes back for review. */
+  const handleLearnPracticeGame = useCallback(() => {
+    const london = londonOpening();
+    setBotLineRequest({
+      name: 'London System',
+      colour: 'white',
+      mainLine: london?.firstMoves ?? '1. d4 d5 2. Bf4',
+      nonce: Date.now(),
+      learnPractice: true,
+    });
+    setOpeningsView('trainer');
+  }, []);
 
   const engineRef = useRef<StockfishEngineWorker | null>(null);
   useEffect(() => {
@@ -430,13 +458,23 @@ export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: Op
         <span className="text-xs text-[#6B7280]">
           {openingsView === 'trainer'
             ? 'Quiz yourself on your real opening lines & fix early slips'
-            : openingsView === 'scout'
-              ? 'Check any Chess.com player’s favorite and weakest openings'
-              : 'Win rates, eval after move 10, explorer check & 6-ply tree'}
+            : openingsView === 'learn'
+              ? 'Learn the London System — ideas first, then the opponent’s tries, then practice'
+              : openingsView === 'scout'
+                ? 'Check any Chess.com player’s favorite and weakest openings'
+                : 'Win rates, eval after move 10, explorer check & 6-ply tree'}
         </span>
       </div>
 
-      {openingsView === 'trainer' ? (
+      {openingsView === 'learn' ? (
+        <LondonLearnPanel
+          getEngine={getEngine}
+          practiceMoves={learnPracticeResult?.gameSans ?? null}
+          onPracticeGame={handleLearnPracticeGame}
+          onPracticeMovesConsumed={() => setLearnPracticeResult(null)}
+          onExit={() => setOpeningsView('trainer')}
+        />
+      ) : openingsView === 'trainer' ? (
         <OpeningRepertoireTrainer
           games={games}
           archivedGames={archivedGames}
@@ -445,6 +483,11 @@ export function OpeningsTab({ games, archivedGames, archive, archiveLoaded }: Op
           archiveLoaded={archiveLoaded}
           botLineRequest={botLineRequest}
           onBotLineRequestHandled={() => setBotLineRequest(null)}
+          onLearnLondon={() => setOpeningsView('learn')}
+          onBotGameEnded={(result) =>
+            setLearnPracticeResult({ gameSans: result.gameSans, key: Date.now() })
+          }
+          onLearnPracticeReview={() => setOpeningsView('learn')}
         />
       ) : openingsView === 'scout' ? (
         <OpponentScoutPanel lastOpponent={games[0]?.opponent ?? null} />

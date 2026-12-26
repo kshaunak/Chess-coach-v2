@@ -51,13 +51,16 @@ import type {
   PositionEvalEntry,
   StoredGameHeader,
   StoredGameRecord,
+  ThoughtNoteRecord,
 } from '../types/chess.ts';
 import {
   getGameFullEval,
   getGameRecord,
   getMeta,
+  getThoughtsForGames,
   makeMoveKey,
   saveGameFullEval,
+  saveThoughtNote,
   setMeta,
 } from '../services/db.ts';
 import { classifyGamePhase, extractPlyClocksFromPgn, parseTimeControlHeader } from '../services/analysisService.ts';
@@ -773,6 +776,48 @@ export function GameReviewPanel({
     isScoringGame,
   ]);
   const activeFen = activePlyObj ? activePlyObj.fenAfter : STARTING_FEN;
+
+  // Socratic tip — a coach asks what the student considered BEFORE giving
+  // the answer. Tapping "Deeper AI tip" first opens a short "What did you
+  // consider here?" prompt; the answer is kept as a thought note on the
+  // move (the IndexedDB `thoughts` store App already loads per game) and
+  // shown next to the tip once it arrives. The one-shot behaviour is
+  // unchanged: a stored tip is never re-asked, and a move that already has
+  // a note goes straight to the tip.
+  const [socraticAsking, setSocraticAsking] = useState(false);
+  const [socraticDraft, setSocraticDraft] = useState('');
+  const [socraticSaving, setSocraticSaving] = useState(false);
+  const [sessionThoughts, setSessionThoughts] = useState<Record<string, ThoughtNoteRecord>>({});
+  const [gameThoughts, setGameThoughts] = useState<Record<string, ThoughtNoteRecord>>({});
+  // The key the tip is stored under (flaggedKey, computed below from
+  // displayFlaggedMove) shares gameId/ply with activeFlaggedMove — the
+  // enrich preserves both — so this early key is the same key.
+  const socraticKey = activeFlaggedMove
+    ? makeMoveKey(activeFlaggedMove.gameId, activeFlaggedMove.ply)
+    : null;
+  const socraticNotes = useMemo(
+    () => ({ ...gameThoughts, ...sessionThoughts }),
+    [gameThoughts, sessionThoughts],
+  );
+  const socraticNote = socraticKey ? socraticNotes[socraticKey] ?? null : null;
+
+  useEffect(() => {
+    if (!selectedGameId) return;
+    let cancelled = false;
+    void getThoughtsForGames([selectedGameId]).then((map) => {
+      if (!cancelled) setGameThoughts(map);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedGameId]);
+
+  // A new flagged move gets a fresh prompt — never a stale draft or an
+  // open question left over from the previous move.
+  useEffect(() => {
+    setSocraticAsking(false);
+    setSocraticDraft('');
+  }, [socraticKey]);
 
   const showingBeforePosition = Boolean(
     activePlyObj &&
@@ -1809,6 +1854,53 @@ export function GameReviewPanel({
   const flaggedBestMoveSan =
     displayFlaggedMove?.bestMoveSan ?? prevEvalEntry?.bestMoveSan ?? null;
 
+  // Socratic tip handlers — the question comes before the existing
+  // onExplainMove call, which is invoked unchanged.
+  const socraticMove = displayFlaggedMove ?? activeFlaggedMove;
+  const handleTipButton = () => {
+    if (!socraticMove) return;
+    // A move that already has a note (this session or a previous one)
+    // goes straight to the tip — never re-ask the same question.
+    if (socraticNote && !socraticNote.skipped) {
+      onExplainMove(socraticMove);
+      return;
+    }
+    setSocraticDraft(socraticNote?.note ?? '');
+    setSocraticAsking(true);
+  };
+  const handleSubmitSocratic = () => {
+    if (!socraticMove || !socraticKey) return;
+    const note = socraticDraft.trim();
+    setSocraticAsking(false);
+    if (note) {
+      const record: ThoughtNoteRecord = {
+        key: socraticKey,
+        gameId: socraticMove.gameId,
+        ply: socraticMove.ply,
+        note,
+        skipped: false,
+        updatedAt: Date.now(),
+      };
+      setSocraticSaving(true);
+      void saveThoughtNote(record)
+        .then(() => {
+          setSessionThoughts((prev) => ({ ...prev, [socraticKey]: record }));
+        })
+        .catch(() => {
+          // The tip still arrives: a storage failure must not block the
+          // explanation, and the answer stays on screen for this session.
+          setSessionThoughts((prev) => ({ ...prev, [socraticKey]: record }));
+        })
+        .finally(() => setSocraticSaving(false));
+    }
+    onExplainMove(socraticMove);
+  };
+  const handleSkipSocratic = () => {
+    if (!socraticMove) return;
+    setSocraticAsking(false);
+    onExplainMove(socraticMove);
+  };
+
   const playerIsWhite = selectedGame?.playerColor === 'white';
   const playerAccuracy = playerIsWhite ? whiteAccuracy : blackAccuracy;
   const opponentAccuracy = playerIsWhite ? blackAccuracy : whiteAccuracy;
@@ -2333,7 +2425,7 @@ export function GameReviewPanel({
                         {!flaggedExplanation ? (
                           <button
                             type="button"
-                            onClick={() => onExplainMove(displayFlaggedMove ?? activeFlaggedMove)}
+                            onClick={handleTipButton}
                             disabled={isAnyExplanationLoading}
                             className="text-[11px] font-bold text-[#3D6A1A] hover:underline disabled:opacity-50 cursor-pointer whitespace-nowrap"
                           >
@@ -2343,8 +2435,50 @@ export function GameReviewPanel({
                       </div>
                     )}
 
+                    {/* Socratic step: the coach asks what you considered
+                        BEFORE giving the tip. The tip itself is still
+                        requested through the existing onExplainMove handler. */}
+                    {activeFlaggedMove && socraticAsking && !flaggedExplanation && (
+                      <div className="mt-2 pt-2 border-t border-[#E6E4DF] space-y-2">
+                        <p className="text-[12px] font-semibold text-[#262522]">
+                          Before the tip — what did you consider here?
+                        </p>
+                        <textarea
+                          value={socraticDraft}
+                          onChange={(e) => setSocraticDraft(e.target.value)}
+                          rows={2}
+                          placeholder="e.g. I thought the knight was pinned and wanted to push…"
+                          aria-label="What did you consider here?"
+                          className="w-full rounded-lg bg-white border border-[#D6D3CC] px-2.5 py-2 text-[12px] text-[#262522] placeholder:text-[#8F8C86] focus:outline-none focus:border-[#81B64C]"
+                        />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleSubmitSocratic}
+                            disabled={isAnyExplanationLoading || socraticSaving}
+                            className="h-8 px-3 text-[11px] font-bold bg-[#538E2C] text-white rounded-lg hover:bg-[#487E26] disabled:opacity-50 cursor-pointer"
+                          >
+                            {socraticSaving ? 'Saving…' : 'Get the coach’s tip'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleSkipSocratic}
+                            disabled={isAnyExplanationLoading}
+                            className="text-[11px] font-semibold text-[#4B5563] underline disabled:opacity-50 cursor-pointer"
+                          >
+                            Skip — just show the tip
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     {flaggedExplanation && (
                       <div className="mt-1.5 pt-1.5 border-t border-[#E6E4DF] text-[12px] text-[#262522] space-y-1">
+                        {socraticNote && !socraticNote.skipped && socraticNote.note && (
+                          <p className="text-[11px] text-[#403D39] leading-snug">
+                            <strong>Your read:</strong> {socraticNote.note}
+                          </p>
+                        )}
                         <div className="text-[10px] font-bold uppercase tracking-wide text-[#6B6761]">
                           {THEME_LABELS[flaggedExplanation.theme] ?? flaggedExplanation.theme}
                         </div>
