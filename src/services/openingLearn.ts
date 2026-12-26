@@ -27,6 +27,7 @@
  *   panel, not copied here.
  */
 
+import { Chess } from 'chess.js';
 import { RECOMMENDED_OPENINGS } from './repertoireAdvisor.ts';
 import {
   buildLondonLearnSteps,
@@ -234,6 +235,49 @@ export const LEARN_CONTENTS: LearnContent[] = [
   caroKannLearnContent,
   qgdSlavLearnContent,
 ];
+
+/**
+ * Position-based London detection — a game counts as a London as White
+ * when White opens d4, then plays Bf4 by White's 3rd move at the latest,
+ * with no c4 played before Bf4.
+ *
+ * Why this exists: the archive search matches the opening *name*, and
+ * Chess.com names a game by its earliest distinctive move order. A
+ * game that goes 1. d4 d5 2. Nf3 ... Bf4 is a London by transposition,
+ * but Chess.com calls it "Queen's Pawn Opening: Zukertort Variation",
+ * so the name search misses it — and the Learn flow told the student
+ * he had never played the London at all. The c4 guard keeps Queen's
+ * Gambit lines out: a game that plays c4 first and Bf4 later is a
+ * Queen's Gambit with a bishop on f4, not a London.
+ *
+ * Verified by replaying the SANs with chess.js (verbose moves, so
+ * check/capture suffixes can't fool the match) — see
+ * scripts/verify-london-detection.ts. Illegal or truncated input
+ * returns false, never throws.
+ */
+export function isLondonByPosition(sans: string[]): boolean {
+  const chess = new Chess();
+  // White's moves are the even plies: 0 (move 1), 2 (move 2), 4 (move 3).
+  // Bf4 must land by White's 3rd move, so only the first 5 plies matter.
+  const plies = Math.min(sans.length, 5);
+  for (let ply = 0; ply < plies; ply++) {
+    let moved;
+    try {
+      moved = chess.move(sans[ply]);
+    } catch {
+      return false;
+    }
+    if (!moved) return false;
+    if (ply % 2 !== 0) continue; // Black's moves don't decide it.
+    if (ply === 0) {
+      if (!(moved.piece === 'p' && moved.to === 'd4')) return false;
+    } else {
+      if (moved.piece === 'p' && moved.to === 'c4') return false;
+      if (moved.piece === 'b' && moved.to === 'f4') return true;
+    }
+  }
+  return false;
+}
 
 export function getLearnContent(id: string): LearnContent | null {
   return LEARN_CONTENTS.find((c) => c.id === id) ?? null;

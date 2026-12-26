@@ -50,6 +50,7 @@ import {
   fenAfterSans,
   fensForSans,
   getLearnContent,
+  isLondonByPosition,
   learnQuestionMastered,
   LEARN_MASTERED_RUNS,
   loadLearnMasteryFor,
@@ -752,7 +753,7 @@ export function OpeningLearnPanel({
     try {
       // One search per term (the Slav also matches "Queen's Gambit
       // Declined"); ids merge below, newest-first by date after fetch.
-      const ids: string[] = [];
+      const nameIds: string[] = [];
       for (const term of content.ownGamesSearchTerms) {
         const res = await searchArchiveGames({ opening: term, sort: 'newest' }, 8);
         if (!res.ok) {
@@ -764,10 +765,31 @@ export function OpeningLearnPanel({
           return;
         }
         for (const id of res.data.games.map((g) => g.gameId).filter(Boolean)) {
-          if (!ids.includes(id)) ids.push(id);
+          if (!nameIds.includes(id)) nameIds.push(id);
         }
-        if (ids.length >= 8) break;
+        if (nameIds.length >= 8) break;
       }
+      // London-only: games that reach the London by transposition carry
+      // a different opening name — 1. d4 d5 2. Nf3 is the "Zukertort
+      // Variation" on Chess.com — so the name search misses them. Search
+      // that family too; the position matcher below decides which of
+      // these are actually Londons, so nothing extra can sneak in.
+      const transposedIds = new Set<string>();
+      if (content.id === 'london') {
+        const res = await searchArchiveGames({ opening: 'Zukertort', sort: 'newest' }, 8);
+        if (!res.ok) {
+          setOwnGames({
+            status: 'error',
+            games: [],
+            error: 'Your archive could not be searched right now. Check your connection and try again.',
+          });
+          return;
+        }
+        for (const id of res.data.games.map((g) => g.gameId).filter(Boolean)) {
+          if (!nameIds.includes(id)) transposedIds.add(id);
+        }
+      }
+      const ids = [...nameIds, ...transposedIds];
       if (ids.length === 0) {
         setOwnGames({ status: 'ready', games: [] });
         return;
@@ -794,6 +816,11 @@ export function OpeningLearnPanel({
         if (g.playerColor !== content.colour || !g.pgn) continue;
         const sans = sansFromPgn(g.pgn).slice(0, OPENING_PHASE_PLIES);
         if (sans.length < 4) continue;
+        // Name-search hits count as-is. Transposed candidates only count
+        // when the position matcher says so (d4 + Bf4 by White's 3rd
+        // move, no c4 first) — a Zukertort that never played Bf4, or a
+        // Queen's Gambit that played Bf4 later, is not a London.
+        if (!nameIds.includes(g.gameId) && !isLondonByPosition(sans)) continue;
         const studentSans = sans.filter(
           (_, i) => (i % 2 === 0) === (studentColour === 'white'),
         );
