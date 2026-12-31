@@ -45,7 +45,9 @@ export function getWhiteBarPercent(entry: EvalBarEntry | null): number {
 }
 
 export function formatEvalBarLabel(entry: EvalBarEntry | null): string {
-  if (!entry) return '0.0';
+  // No eval cached: never render a fake draw. '—' is the honest label
+  // (the panel's title already says "No eval cached yet" in this case).
+  if (!entry) return '—';
   if (entry.isCheckmate) return '#';
   if (entry.isDraw) return '0.00';
   if (entry.mateWhite !== null && entry.mateWhite !== 0) {

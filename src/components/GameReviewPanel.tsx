@@ -214,31 +214,18 @@ function winProbabilityForEntry(entry: PositionEvalEntry, side: PlayerColor): nu
   return winProbabilityFromCp(cp);
 }
 
-function computeSampleStdDev(values: number[]): number {
-  if (values.length < 2) return 0;
-  const mean = values.reduce((a, b) => a + b, 0) / values.length;
-  const variance = values.reduce((sum, v) => sum + (v - mean) * (v - mean), 0) / values.length;
-  return Math.sqrt(variance);
-}
-
 /**
- * Volatility-weighted + harmonic mean game accuracy (similar to Chess.com CAPS2).
+ * Plain mean of the per-move CAPS scores — the published Chess.com method.
+ * (Previously a 50/50 blend of a volatility-weighted mean and a harmonic
+ * mean, which pulled the number away from Chess.com's on the TalleresCBA
+ * game.) Per-move formula and win-probability curve unchanged.
  */
 function computeSideAccuracy(
   plies: ParsedPly[],
   evalsByPly: Record<number, PositionEvalEntry>,
   side: PlayerColor,
 ): number | undefined {
-  const halfWindow = Math.max(2, Math.min(4, Math.floor(plies.length / 20)));
-  const whiteWinProbs: Array<number | null> = [];
-  for (let i = 0; i <= plies.length; i++) {
-    const entry = evalsByPly[i];
-    whiteWinProbs.push(entry ? winProbabilityForEntry(entry, 'white') : null);
-  }
-
-  let weightedSum = 0;
-  let totalWeight = 0;
-  let harmonicDenom = 0;
+  let sum = 0;
   let count = 0;
 
   for (const p of plies) {
@@ -255,26 +242,12 @@ function computeSideAccuracy(
       Math.min(100, 103.1668 * Math.exp(-0.04354 * lost) - 3.1669),
     );
 
-    const lo = Math.max(0, p.ply - 1 - halfWindow);
-    const hi = Math.min(plies.length, p.ply + halfWindow);
-    const windowVals: number[] = [];
-    for (let k = lo; k <= hi; k++) {
-      const v = whiteWinProbs[k];
-      if (v !== null) windowVals.push(v);
-    }
-    const volatility = computeSampleStdDev(windowVals);
-    const weight = Math.max(0.5, Math.min(12, volatility));
-
-    weightedSum += moveAcc * weight;
-    totalWeight += weight;
-    harmonicDenom += 1 / Math.max(10, moveAcc);
+    sum += moveAcc;
     count += 1;
   }
 
-  if (count === 0 || totalWeight === 0 || harmonicDenom === 0) return undefined;
-  const weightedMean = weightedSum / totalWeight;
-  const harmonicMean = count / harmonicDenom;
-  return Number(((weightedMean + harmonicMean) / 2).toFixed(1));
+  if (count === 0) return undefined;
+  return Number((sum / count).toFixed(1));
 }
 
 interface PhaseSummaryItem {
@@ -846,7 +819,17 @@ export function GameReviewPanel({
         return {
           ply: activeFlaggedMove.ply - 1,
           scoreWhiteCp: isWhite ? activeFlaggedMove.evalBeforeCp : -activeFlaggedMove.evalBeforeCp,
-          mateWhite: null,
+          // Mate distance, mover's perspective on the flagged move ->
+          // White's perspective here. Null for analyses stored before
+          // mateBefore was recorded (then the clamped ±1000 cp is all we
+          // have; the auto-eval below replaces this synthetic entry with
+          // a real engine eval that carries the true mate distance).
+          mateWhite:
+            activeFlaggedMove.mateBefore != null
+              ? isWhite
+                ? activeFlaggedMove.mateBefore
+                : -activeFlaggedMove.mateBefore
+              : null,
           // Cloud-loaded flagged moves carry no best-move squares: the
           // template below would produce the bogus UCI
           // "undefinedundefined". Prefer the stored UCI, else null.
@@ -867,7 +850,15 @@ export function GameReviewPanel({
       return {
         ply: activeFlaggedMove.ply,
         scoreWhiteCp: isWhite ? activeFlaggedMove.evalAfterCp : -activeFlaggedMove.evalAfterCp,
-        mateWhite: null,
+        // Mate distance, mover's perspective on the flagged move ->
+        // White's perspective here. See the showingBeforePosition branch
+        // above for why this can still be null for older stored analyses.
+        mateWhite:
+          activeFlaggedMove.mateAfter != null
+            ? isWhite
+              ? activeFlaggedMove.mateAfter
+              : -activeFlaggedMove.mateAfter
+            : null,
         bestMoveUci: null,
         bestMoveSan: null,
         pvSan: [],
@@ -894,19 +885,17 @@ export function GameReviewPanel({
   }, [flipped, selectedGame?.playerColor]);
 
   // Compute Chess.com move classifications (Book, Brilliant !!, Great !, Best, etc.)
+  // from the REVIEW evals (evalsByPly) only. The stored flagged set
+  // (depth-12 analysis) is deliberately NOT consulted here — it stays the
+  // source for drills/coach features, but display labels must follow the
+  // deeper review evals, or a move the review scores as a small drop still
+  // shows as a mistake (TalleresCBA game: 46.b4 was flagged at depth 12
+  // but drops only 134cp at depth 18, an inaccuracy).
   const plyClasses = useMemo(() => {
     const map = new Map<number, { classification: ChessComMoveClass; dropCp: number }>();
     for (let i = 0; i < plies.length; i++) {
       const p = plies[i];
       const prevSan = i > 0 ? plies[i - 1].san : undefined;
-      const flagged = flaggedByPly.get(p.ply);
-      if (flagged) {
-        map.set(p.ply, {
-          classification: classifyFlaggedMoveChessCom(flagged),
-          dropCp: flagged.evalDrop,
-        });
-        continue;
-      }
       const before = evalsByPly[p.ply - 1];
       const after = evalsByPly[p.ply];
       if (before && after) {
@@ -956,7 +945,7 @@ export function GameReviewPanel({
       }
     }
     return map;
-  }, [evalsByPly, flaggedByPly, plies, selectedGame?.opening]);
+  }, [evalsByPly, plies, selectedGame?.opening]);
 
   // Play crisp offline chess sound when stepping forward/jumping inside the same game
   useEffect(() => {
@@ -1000,7 +989,7 @@ export function GameReviewPanel({
         description: selectedGame
           ? `Tap Next or use the arrow keys to step through every move with instant commentary.`
           : 'Select an analyzed game to review move by move.',
-        evalLabel: displayedEvalEntry ? formatChessComScore(displayedEvalEntry) : '0.0',
+        evalLabel: displayedEvalEntry ? formatChessComScore(displayedEvalEntry) : '—',
       };
     }
 
@@ -1588,7 +1577,14 @@ export function GameReviewPanel({
   }, [evaluateSingleFen, fullEvalRecord, isScoringGame, plies, reviewDepth, selectedGame]);
 
   const handleEvalCurrentPosition = useCallback(async () => {
-    if (!selectedGame || adhocLoading || activeEvalEntry || isScoringGame) return;
+    if (!selectedGame || adhocLoading || isScoringGame) return;
+    // A cached entry that is shallower than the target depth is stale and
+    // must not be trusted: it can miss a forced mate entirely (the
+    // Mosab_gamal position after 31...Qxd4+ scored 0.00 at depth 12 and
+    // mate -4 at depth 14). Re-evaluate it at the target depth instead of
+    // returning early just because an entry exists.
+    const targetDepth = Math.max(12, reviewDepth);
+    if (activeEvalEntry && (activeEvalEntry.depth ?? 0) >= targetDepth) return;
     setAdhocLoading(true);
     setAdhocError(null);
     try {
@@ -1618,6 +1614,49 @@ export function GameReviewPanel({
       setAdhocLoading(false);
     }
   }, [activeEvalEntry, activeFen, adhocLoading, currentPly, evaluateSingleFen, fullEvalRecord, isScoringGame, plies, reviewDepth, selectedGame]);
+
+  // Auto-repair a stale or missing eval for the position on screen.
+  // Analyses stored at depth 12 can be wrong (the Mosab_gamal mate in 4
+  // scored 0.00 at depth 12); the Review target depth is 14. When the
+  // user steps to a ply whose cached entry is missing or shallower than
+  // the target, evaluate it on-device at the target depth and save it —
+  // the same single-position eval the Show/Best buttons already use.
+  // This upgrades the record lazily, one position at a time, as the user
+  // browses, so a stale game corrects itself without a manual
+  // "Score all moves". Guarded out while a variation, a drill retry, or
+  // a full-game score is running.
+  // The attempted-key ref stops a retry loop if the engine keeps failing
+  // for one ply: an attempt is recorded before it runs, so a failed eval
+  // is not retried until the user leaves and comes back to that ply.
+  const autoEvalAttemptedRef = useRef<string>('');
+  useEffect(() => {
+    if (
+      !selectedGame ||
+      isExploringVariation ||
+      isRetryingMistake ||
+      isScoringGame ||
+      adhocLoading
+    ) {
+      return;
+    }
+    const targetDepth = Math.max(12, reviewDepth);
+    const entry = evalsByPly[currentPly];
+    if (entry && (entry.depth ?? 0) >= targetDepth) return;
+    const key = `${selectedGame.gameId}:${currentPly}`;
+    if (autoEvalAttemptedRef.current === key) return;
+    autoEvalAttemptedRef.current = key;
+    void handleEvalCurrentPosition();
+  }, [
+    adhocLoading,
+    currentPly,
+    evalsByPly,
+    handleEvalCurrentPosition,
+    isExploringVariation,
+    isRetryingMistake,
+    isScoringGame,
+    reviewDepth,
+    selectedGame,
+  ]);
 
   const handleJumpNextMistake = useCallback(() => {
     if (sortedFlaggedPlies.length === 0) return;

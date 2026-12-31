@@ -730,8 +730,14 @@ export function detectBrilliantOrGreat(params: {
     }
   }
 
-  // Great (!): punished opponent's immediate mistake/blunder with the exact top move
-  if (prevOpponentDropCp >= 130 && afterMoverCp >= -60 && beforeMoverCp < 700) {
+  // Great (!): punished opponent's immediate mistake/blunder with the exact top move.
+  // The >=130cp swing already marks the critical moment, so there is no
+  // absolute-eval ("blowout") guard: in a position that is already winning,
+  // the exact reply can still be the only move that keeps the win — in the
+  // TalleresCBA game 47.Nf7+ (after 46...Rd6, +13.86) is that move, and the
+  // old beforeMoverCp < 700 guard excluded it, leaving Great 0. A true
+  // "only move" check needs multi-PV and is a follow-up.
+  if (prevOpponentDropCp >= 130 && afterMoverCp >= -60) {
     return 'great';
   }
 

@@ -8,7 +8,7 @@ import { StockfishEngineWorker } from './engineWorker.ts';
  * concurrently. The lite build does not support multi-threaded search, so
  * the Stockfish `Threads` UCI option is never touched — parallelism comes
  * only from running several single-threaded engines side by side, all at
- * the same ANALYSIS_DEPTH (12) as the sequential path.
+ * the same ANALYSIS_DEPTH (14) as the sequential path.
  *
  * The pool is deliberately dumb: it owns engine lifetimes (init / recycle /
  * terminate) and nothing else. Game dispatch, per-game analysis

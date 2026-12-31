@@ -114,7 +114,7 @@ export function buildGameSummary(input: {
   const resultWord =
     game.result === 'win' ? 'won' : game.result === 'loss' ? 'lost' : 'drew';
   const acc =
-    playerAccuracy !== undefined ? ` at ${playerAccuracy.toFixed(0)}% accuracy` : '';
+    playerAccuracy !== undefined ? ` at ${playerAccuracy.toFixed(1)}% accuracy` : '';
   const biggest = turningPoints[0];
   const swingBit = biggest
     ? biggest.wentAgainstPlayer

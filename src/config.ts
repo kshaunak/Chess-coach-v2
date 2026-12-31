@@ -58,7 +58,7 @@ export const COACH_CHAT_HISTORY_LIMIT = 10;
 export const OUT_OF_BOOK_MIN_GAMES = 100;
 
 /** Engine depth for routine game analysis and puzzle tolerance checks. */
-export const DEFAULT_ANALYSIS_DEPTH = 12;
+export const DEFAULT_ANALYSIS_DEPTH = 14;
 
 /** Engine depth & lines for Coach position questions ("Ask about this position"). */
 export const POSITION_QUESTION_DEPTH = 14;

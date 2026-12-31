@@ -25,7 +25,15 @@ import {
 } from './engineWorker.ts';
 import { isMissedWinCp } from '../utils/moveNotation.ts';
 
-export const ANALYSIS_DEPTH = 12;
+/**
+ * Engine depth for routine game analysis. 14, not 12: the bundled
+ * Stockfish 19 Lite WASM engine needs depth 14 to see a forced mate in 4
+ * (verified on the Mosab_gamal position after 31...Qxd4+: depth 12 and 13
+ * report cp 0, depth 14 reports mate -4). This also matches the Review
+ * tab's full-review target depth (DEFAULT_FULL_REVIEW_DEPTH = 14), so a
+ * freshly analysed game is no longer "not fully scored" on first view.
+ */
+export const ANALYSIS_DEPTH = 14;
 export const MISTAKE_THRESHOLD_CP = 150;
 export const BLUNDER_THRESHOLD_CP = 300;
 export const ALREADY_LOST_THRESHOLD_CP = -800;
@@ -756,6 +764,27 @@ export async function analyzeParsedGame(
     const bestMoveSan = convertUciToSan(move.fenBefore, bestMoveUci);
     const gamePhase = classifyGamePhase(move.moveNumber, move.fenBefore);
 
+    // Mate distances in the mover's perspective (matching evalBeforeCp /
+    // evalAfterCp), taken from the per-ply eval entries built above. Null
+    // when the engine saw no forced mate. The stored cp is clamped to
+    // ±1000 for mates, so without these the mate distance is lost and a
+    // flagged move that walks into (or out of) a mate can only ever show
+    // as ±10.0 in the Review tab's flagged-move fallback.
+    const beforeEntryForMate = evalsByPly[move.ply - 1];
+    const afterEntryForMate = evalsByPly[move.ply];
+    const mateBefore =
+      beforeEntryForMate?.mateWhite != null
+        ? playerIsWhite
+          ? beforeEntryForMate.mateWhite
+          : -beforeEntryForMate.mateWhite
+        : null;
+    const mateAfter =
+      afterEntryForMate?.mateWhite != null
+        ? playerIsWhite
+          ? afterEntryForMate.mateWhite
+          : -afterEntryForMate.mateWhite
+        : null;
+
     const flagged: EvaluatedMove = {
       id: `${game.gameId}_ply_${move.ply}`,
       gameId: game.gameId,
@@ -788,6 +817,8 @@ export async function analyzeParsedGame(
           : pvUciToSan(move.fenBefore, beforeEval.pv, PV_SAN_LIMIT),
       evalBeforeCp,
       evalAfterCp,
+      mateBefore,
+      mateAfter,
       evalBeforePawns: cpToPawns(evalBeforeCp),
       evalAfterPawns: cpToPawns(evalAfterCp),
       gamePhase,

@@ -189,6 +189,16 @@ export interface EvaluatedMove {
   pvSan?: string[];
   evalBeforeCp: number;
   evalAfterCp: number;
+  /**
+   * Mate distance in the mover's perspective (matching evalBeforeCp /
+   * evalAfterCp): positive = the mover mates in N, negative = the mover is
+   * mated in N, 0 = the position is checkmate, null = no forced mate.
+   * The stored cp is clamped to ±1000 for mates, so without these the
+   * mate distance is lost. Optional: analyses stored before this field
+   * existed (including every cloud row) simply lack it.
+   */
+  mateBefore?: number | null;
+  mateAfter?: number | null;
   evalBeforePawns?: number;
   evalAfterPawns?: number;
   gamePhase?: GamePhase;

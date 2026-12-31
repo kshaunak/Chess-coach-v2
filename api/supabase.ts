@@ -227,6 +227,10 @@ interface KeyMoment {
   eval_before?: unknown;
   eval_after?: unknown;
   label?: unknown;
+  // Mate distances in the mover's perspective (matching eval_before /
+  // eval_after). Optional: rows stored before this field existed lack them.
+  mate_before?: unknown;
+  mate_after?: unknown;
 }
 
 /** Rebuild a partial GameAnalysisResult from a stored analysis row + its game row. */
@@ -245,6 +249,11 @@ function analysisRowToClient(
     const evalAfterCp = typeof km.eval_after === 'number' ? km.eval_after : 0;
     const classification =
       typeof km.label === 'string' && km.label ? km.label : 'mistake';
+    // Mate distances survive the round-trip only for rows written after
+    // the fields were added; older rows have neither, so the Review tab
+    // falls back to the clamped cp (and re-evaluates on view).
+    const mateBefore = typeof km.mate_before === 'number' ? km.mate_before : null;
+    const mateAfter = typeof km.mate_after === 'number' ? km.mate_after : null;
     return {
       // Stable id, same shape as the browser-built analysis
       // (analysisService.ts): the Review tab keys flagged-move rows by it
@@ -262,6 +271,8 @@ function analysisRowToClient(
       playedMoveSan: typeof km.san === 'string' ? km.san : '',
       evalBeforeCp,
       evalAfterCp,
+      mateBefore,
+      mateAfter,
       evalDrop: evalBeforeCp - evalAfterCp,
       classification,
       playerColor: gameClient?.playerColor ?? 'white',
@@ -389,6 +400,11 @@ function toAnalysisRow(uid: string, raw: unknown): Record<string, unknown> | nul
       eval_before: evalBeforeCp,
       eval_after: evalAfterCp,
       label: classification,
+      // Mate distances (mover's perspective; null = no forced mate).
+      // Only written when the analysis recorded one, so old clients and
+      // old rows keep working unchanged.
+      ...(typeof m.mateBefore === 'number' ? { mate_before: m.mateBefore } : {}),
+      ...(typeof m.mateAfter === 'number' ? { mate_after: m.mateAfter } : {}),
     });
   }
   const analysedAt = asNumber(raw.analyzedAt);

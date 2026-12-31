@@ -427,7 +427,7 @@ export function AnalysisAndLocalBoard({
               />
             </div>
             <span className="font-mono text-xs font-bold text-[#14171A] tabular-nums w-14 text-right">
-              {lines.length > 0 ? formatEvalCp(topScoreCp) : evaluating ? '…' : '0.00'}
+              {lines.length > 0 ? formatEvalCp(topScoreCp) : evaluating ? '…' : '—'}
             </span>
           </div>
         )}
