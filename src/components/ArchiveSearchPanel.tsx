@@ -34,6 +34,14 @@ interface ArchiveSearchPanelProps {
   pinnedIds: ReadonlySet<string>;
   /** gameId currently being opened (fetch/analyse in progress). */
   openingGameId: string | null;
+  /**
+   * Bump to re-run the current search against Supabase. The panel only
+   * searches on mount / filter change and otherwise guards identical
+   * queries, so without this the `hasAnalysis` labels go stale the moment
+   * an analysis lands (e.g. auto-analysis finishing just after the panel
+   * loaded) until the user changes a filter or reloads.
+   */
+  refreshToken?: number;
   onTogglePin: (hit: ArchiveSearchHit) => void;
   onOpenGame: (gameId: string) => void;
 }
@@ -56,6 +64,7 @@ export function ArchiveSearchPanel({
   totalGamesCount,
   pinnedIds,
   openingGameId,
+  refreshToken = 0,
   onTogglePin,
   onOpenGame,
 }: ArchiveSearchPanelProps) {
@@ -74,6 +83,8 @@ export function ArchiveSearchPanel({
   const [error, setError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
   const requestIdRef = useRef(0);
+  // Last refreshToken that triggered a forced re-search (see below).
+  const lastRefreshTokenRef = useRef(refreshToken);
   // The filter signature of the last search that completed successfully.
   // The debounced effect re-runs whenever its deps change — including
   // when isOnline flips back after a network blip, which re-creates
@@ -99,12 +110,14 @@ export function ArchiveSearchPanel({
   }, [opponent, opening, from, to, timeClass, result, sort]);
 
   const runSearch = useCallback(
-    async (offset: number, append: boolean) => {
+    async (offset: number, append: boolean, force = false) => {
       if (!isSignedIn || !isOnline) return;
       // A re-run with unchanged filters (e.g. the effect firing again
-      // after an online flap) must not disturb the shown results.
+      // after an online flap) must not disturb the shown results — unless
+      // force is set (refreshToken bump: analyses landed since the last
+      // search, so the cached `hasAnalysis` flags may be stale).
       const key = searchKey();
-      if (!append && offset === 0 && key === lastSearchKeyRef.current) return;
+      if (!force && !append && offset === 0 && key === lastSearchKeyRef.current) return;
       const requestId = ++requestIdRef.current;
       abortRef.current?.abort();
       const controller = new AbortController();
@@ -144,7 +157,9 @@ export function ArchiveSearchPanel({
   );
 
   // Debounced search: runs on mount (whole library, newest first) and
-  // 400 ms after any filter change.
+  // 400 ms after any filter change. A refreshToken bump forces the same
+  // query to re-run (fresh `hasAnalysis` flags from Supabase) instead of
+  // hitting the identical-query guard above.
   useEffect(() => {
     if (!isSignedIn) {
       setResults([]);
@@ -160,11 +175,13 @@ export function ArchiveSearchPanel({
       // note below explains search needs internet.
       return;
     }
+    const force = refreshToken !== lastRefreshTokenRef.current;
+    lastRefreshTokenRef.current = refreshToken;
     const timer = window.setTimeout(() => {
-      void runSearch(0, false);
+      void runSearch(0, false, force);
     }, SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [isSignedIn, isOnline, runSearch]);
+  }, [isSignedIn, isOnline, runSearch, refreshToken]);
 
   const inputClass =
     'h-8 px-2 rounded-md bg-white border border-[#D1D5DB] text-xs text-[#14171A] disabled:opacity-50';

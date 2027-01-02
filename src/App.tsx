@@ -503,6 +503,12 @@ export default function App() {
   const [cacheWindowBusy, setCacheWindowBusy] = useState(false);
   // Archive search: gameId currently being fetched/analysed for opening.
   const [archiveOpeningGameId, setArchiveOpeningGameId] = useState<string | null>(null);
+  // Bump to force the archive search panel to re-query Supabase so its
+  // `hasAnalysis` labels flip once fresh analyses land — after an
+  // analysis run finishes, or after the delta sync pulls new analyses
+  // down. Without this the panel's identical-query guard keeps showing
+  // the labels from when it first loaded.
+  const [archiveRefreshToken, setArchiveRefreshToken] = useState(0);
   const [libraryPagesLoaded, setLibraryPagesLoaded] = useState(0);
   const [isLoadingMoreGames, setIsLoadingMoreGames] = useState(false);
 
@@ -1144,6 +1150,9 @@ export default function App() {
             for (const id of filled.data.analysisIds) {
               knownCloudAnalysisIdsRef.current.add(safeDocId(id));
             }
+            if (filled.data.analysisIds.length > 0) {
+              setArchiveRefreshToken((t) => t + 1);
+            }
             await setLastSupabaseSyncAt(new Date().toISOString());
           } else {
             console.warn(
@@ -1164,6 +1173,12 @@ export default function App() {
                 for (const a of fetched.data.analyses) {
                   await saveAnalysisResult(a);
                   knownCloudAnalysisIdsRef.current.add(safeDocId(a.gameId));
+                }
+                // New analyses pulled down: refresh the archive search
+                // labels so games analysed elsewhere (or by a run that
+                // finished before this sync) stop showing "Not analysed".
+                if (fetched.data.analyses.length > 0) {
+                  setArchiveRefreshToken((t) => t + 1);
                 }
               } else {
                 console.warn(
@@ -1992,6 +2007,11 @@ export default function App() {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
       }
+      // Fresh analyses may have landed in Supabase (this run, or an
+      // auto-run that just finished): refresh the archive search labels
+      // so "Not analysed" flips without an app reload. The panel's
+      // re-query is cheap (headers only, current page).
+      setArchiveRefreshToken((t) => t + 1);
     }
   }, [
     analysisScope,
@@ -4521,6 +4541,7 @@ export default function App() {
               totalGamesCount={displayCloudCounts?.games ?? 0}
               pinnedIds={pinnedGameIds}
               openingGameId={archiveOpeningGameId}
+              refreshToken={archiveRefreshToken}
               onTogglePin={(hit) => void handleToggleArchivePin(hit)}
               onOpenGame={(gameId) => void handleOpenArchiveGame(gameId)}
             />
@@ -4543,7 +4564,7 @@ export default function App() {
                       : 'text-[#5C6470] hover:text-[#14171A]'
                   }`}
                 >
-                  By game ({gameResults.length})
+                  By game ({gameResults.length}{totalAnalysesCount > gameResults.length ? ` of ${totalAnalysesCount.toLocaleString()}` : ''})
                 </button>
                 <button
                   type="button"
@@ -4566,29 +4587,36 @@ export default function App() {
               </p>
             </div>
 
-            {/* Paged library: only the most recent games are in memory. */}
-            {totalAnalysesCount > gameResults.length && (
+            {/* Paged library: only the most recent games are in memory.
+                Always shown (not just when more pages exist) so the
+                loaded count is never mistaken for the archive total:
+                loaded on this device / analysed on this device / games in
+                the full Supabase archive. */}
+            {(gameResults.length > 0 || totalAnalysesCount > 0) && (
               <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-[#E5E5E0] rounded-xl px-4 py-3 text-xs text-[#5C6470]">
                 <span>
                   Showing the {gameResults.length} most recent of{' '}
-                  {totalAnalysesCount.toLocaleString()} analyzed games
-                  {totalGamesCount > totalAnalysesCount
-                    ? ` (${(totalGamesCount - totalAnalysesCount).toLocaleString()} archived games not yet analyzed)`
-                    : ''}
+                  {totalAnalysesCount.toLocaleString()} analyzed games on this device
+                  {(displayCloudCounts?.games ?? totalGamesCount) > 0 &&
+                    ` · ${(displayCloudCounts?.games ?? totalGamesCount).toLocaleString()} games in the full archive`}
+                  {unanalyzedArchivedCount > 0 &&
+                    ` · ${unanalyzedArchivedCount.toLocaleString()} on this device not yet analyzed`}
                   .{' '}
                   {archiveSummary
                     ? formatArchiveLine(archiveSummary)
                     : ARCHIVE_NOT_LOADED_MESSAGE}
                   .
                 </span>
-                <button
-                  type="button"
-                  onClick={() => void handleLoadMoreGames()}
-                  disabled={isLoadingMoreGames}
-                  className="px-3 py-1.5 text-xs font-semibold bg-[#14171A] text-white rounded-lg hover:bg-[#2A2F36] disabled:opacity-50 cursor-pointer"
-                >
-                  {isLoadingMoreGames ? 'Loading…' : `Load ${LIBRARY_PAGE_SIZE} more`}
-                </button>
+                {totalAnalysesCount > gameResults.length && (
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadMoreGames()}
+                    disabled={isLoadingMoreGames}
+                    className="px-3 py-1.5 text-xs font-semibold bg-[#14171A] text-white rounded-lg hover:bg-[#2A2F36] disabled:opacity-50 cursor-pointer"
+                  >
+                    {isLoadingMoreGames ? 'Loading…' : `Load ${LIBRARY_PAGE_SIZE} more`}
+                  </button>
+                )}
               </div>
             )}
 

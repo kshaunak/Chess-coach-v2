@@ -131,6 +131,54 @@ const REVIEW_DEPTH_OPTIONS = [
 const DEPTH_META_KEY = 'game_review_depth';
 const RETRY_TOLERANCE_CP = 35;
 
+/**
+ * Watchdog for a single scoring position. The engine's own waits are
+ * bounded (20s per-position timeout, 5s readyok wait), but a wedged
+ * worker — or timers throttled while the tab is backgrounded — can still
+ * leave a position unsettled far longer. 60s is well above any healthy
+ * per-position cost, so hitting it means the worker is stuck, not slow.
+ */
+const SCORING_STALL_WATCHDOG_MS = 60_000;
+
+/** Thrown when a single position makes no progress for the watchdog window. */
+class ScoringStallError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ScoringStallError';
+  }
+}
+
+/**
+ * Rejects if `promise` does not settle within `timeoutMs`. The underlying
+ * promise keeps running (its own engine timeouts still apply); callers
+ * treat the rejection as a stall and recycle the worker. The timer is
+ * cleared on settle so a healthy position never leaks a pending timeout.
+ */
+function withStallWatchdog<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new ScoringStallError(`No progress for ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+/** "0:42" style elapsed time for the scoring progress bar. */
+function formatElapsedSeconds(totalSeconds: number): string {
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${String(seconds).padStart(2, '0')}`;
+}
+
 interface ParsedPly {
   ply: number; // 1-indexed
   moveNumber: number;
@@ -406,6 +454,12 @@ export function GameReviewPanel({
   const [isScoringGame, setIsScoringGame] = useState(false);
   const [scoringProgress, setScoringProgress] = useState<{ done: number; total: number } | null>(null);
   const [scoringError, setScoringError] = useState<string | null>(null);
+  // Live scoring status: which position the engine is on right now, how
+  // long the run has taken, and a non-fatal note when the watchdog had to
+  // skip a stalled position (shown in amber, not as an error).
+  const [scoringCurrent, setScoringCurrent] = useState<{ ply: number; label: string } | null>(null);
+  const [scoringElapsedSec, setScoringElapsedSec] = useState(0);
+  const [scoringNotice, setScoringNotice] = useState<string | null>(null);
 
   // Free-explore "What if?" variation state (non-destructive)
   const [variationBaseFen, setVariationBaseFen] = useState<string | null>(null);
@@ -537,6 +591,9 @@ export function GameReviewPanel({
     setIsScoringGame(false);
     setScoringProgress(null);
     setScoringError(null);
+    setScoringCurrent(null);
+    setScoringElapsedSec(0);
+    setScoringNotice(null);
     setIsPlaying(false);
     setKeyMomentsOnly(false);
     setFlipped(false);
@@ -1488,6 +1545,24 @@ export function GameReviewPanel({
 
     setIsScoringGame(true);
     setScoringError(null);
+    setScoringNotice(null);
+    setScoringCurrent(null);
+    setScoringElapsedSec(0);
+
+    // Elapsed-time ticker for the progress bar (cleared in finally).
+    const scoringStartMs = Date.now();
+    const elapsedTimer = window.setInterval(() => {
+      setScoringElapsedSec(Math.floor((Date.now() - scoringStartMs) / 1000));
+    }, 500);
+
+    // Human label for the position being evaluated ("24. Qf4").
+    const labelForPly = (ply: number): string => {
+      if (ply === 0) return 'start position';
+      const move = plies[ply - 1];
+      if (!move) return `ply ${ply}`;
+      const moveNo = Math.ceil(ply / 2);
+      return `${moveNo}${ply % 2 === 1 ? '.' : '...'} ${move.san}`;
+    };
 
     const workingMap: Record<number, PositionEvalEntry> = {
       ...(fullEvalRecord?.gameId === gameId ? fullEvalRecord.evalsByPly : {}),
@@ -1503,6 +1578,10 @@ export function GameReviewPanel({
 
     let done = positions.filter((pos) => isAlreadyDeepEnough(workingMap[pos.ply])).length;
     setScoringProgress({ done, total: positions.length });
+    // Positions the watchdog had to skip (recycled worker, resumed on
+    // the next unscored position). They stay unscored; "Finish scoring"
+    // retries them.
+    let stalledSkips = 0;
 
     try {
       if (!engineRef.current) {
@@ -1516,12 +1595,26 @@ export function GameReviewPanel({
         }
         if (isAlreadyDeepEnough(workingMap[pos.ply])) continue;
 
-        const entry = await evaluateSingleFen(
-          pos.fen,
-          pos.ply,
-          targetDepth,
-          controller.signal,
-        );
+        setScoringCurrent({ ply: pos.ply, label: labelForPly(pos.ply) });
+        let entry: PositionEvalEntry;
+        try {
+          entry = await withStallWatchdog(
+            evaluateSingleFen(pos.fen, pos.ply, targetDepth, controller.signal),
+            SCORING_STALL_WATCHDOG_MS,
+          );
+        } catch (err) {
+          if (err instanceof ScoringStallError) {
+            // The engine wedged on this position — its own 20s timeout
+            // never fired (e.g. throttled timers while the tab was
+            // backgrounded). Recycle the worker and move on instead of
+            // sitting silent on one position forever.
+            engineRef.current?.terminate();
+            engineRef.current = new StockfishEngineWorker();
+            stalledSkips += 1;
+            continue;
+          }
+          throw err;
+        }
         workingMap[pos.ply] = entry;
         done += 1;
 
@@ -1549,6 +1642,11 @@ export function GameReviewPanel({
       };
       setFullEvalRecord(finalRecord);
       await saveGameFullEval(finalRecord);
+      if (stalledSkips > 0) {
+        setScoringNotice(
+          `Skipped ${stalledSkips} stalled position${stalledSkips === 1 ? '' : 's'} — tap “Finish scoring” to retry.`,
+        );
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         if (Object.keys(workingMap).length > 0) {
@@ -1569,9 +1667,11 @@ export function GameReviewPanel({
         );
       }
     } finally {
+      window.clearInterval(elapsedTimer);
       if (scoringAbortRef.current === controller) {
         scoringAbortRef.current = null;
       }
+      setScoringCurrent(null);
       setIsScoringGame(false);
     }
   }, [evaluateSingleFen, fullEvalRecord, isScoringGame, plies, reviewDepth, selectedGame]);
@@ -2273,10 +2373,13 @@ export function GameReviewPanel({
                 <Loader2 size={14} className="animate-spin text-[#81B64C] shrink-0" />
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between text-[11px] text-[#E8E6E1] mb-1">
-                    <span>
-                      Scoring move {scoringProgress?.done ?? 0}/{scoringProgress?.total ?? totalPositions}
+                    <span className="truncate">
+                      Scoring {scoringCurrent ? scoringCurrent.label : '…'} ·{' '}
+                      {scoringProgress?.done ?? 0}/{scoringProgress?.total ?? totalPositions}
                     </span>
-                    <span className="font-mono tabular-nums text-[#A8A49E]">d{reviewDepth}</span>
+                    <span className="font-mono tabular-nums text-[#A8A49E] shrink-0">
+                      {formatElapsedSeconds(scoringElapsedSec)} · d{reviewDepth}
+                    </span>
                   </div>
                   <div className="h-1.5 bg-[#403D39] rounded-full overflow-hidden">
                     <div
@@ -2306,6 +2409,13 @@ export function GameReviewPanel({
               <div role="alert" className="mx-3 mb-2 text-[11px] text-[#FCA5A5] flex items-center gap-1.5">
                 <AlertCircle size={13} className="shrink-0" />
                 <span>{scoringError}</span>
+              </div>
+            )}
+
+            {scoringNotice && (
+              <div className="mx-3 mb-2 text-[11px] text-[#FBBF24] flex items-center gap-1.5">
+                <AlertCircle size={13} className="shrink-0" />
+                <span>{scoringNotice}</span>
               </div>
             )}
 
