@@ -509,6 +509,12 @@ export default function App() {
   // down. Without this the panel's identical-query guard keeps showing
   // the labels from when it first loaded.
   const [archiveRefreshToken, setArchiveRefreshToken] = useState(0);
+  // Single-game analysis upgrade in flight (Review → "Re-analyse at d14/d18").
+  // The ref mirrors the state so the handler can guard against a second
+  // upgrade starting before the state update has rendered.
+  const [reanalyzingGame, setReanalyzingGame] = useState<{ gameId: string; depth: number } | null>(null);
+  const reanalyzingGameRef = useRef<{ gameId: string; depth: number } | null>(null);
+  const reanalyzeControllerRef = useRef<AbortController | null>(null);
   const [libraryPagesLoaded, setLibraryPagesLoaded] = useState(0);
   const [isLoadingMoreGames, setIsLoadingMoreGames] = useState(false);
 
@@ -2025,6 +2031,191 @@ export default function App() {
     thoughts,
     username,
   ]);
+
+  // Re-run one game's stored analysis at a deeper depth (d14/d18) and
+  // REPLACE the stored analysis: overwrite locally (IndexedDB) and upsert
+  // to Supabase. push-analysis upserts on (user_id, game_id), so the
+  // existing row is replaced, not duplicated. New games are analysed at
+  // d12 automatically; this is the on-demand upgrade for a game worth a
+  // deeper look. The analyses row has no depth column, so the depth is
+  // recorded in the local record only (GameAnalysisResult.depth).
+  // The per-ply full-eval record is saved too, exactly as a batch run
+  // saves it; nothing else in the Review full-eval store is touched.
+  const handleReanalyzeGame = useCallback(
+    async (gameId: string, depth: number) => {
+      if (isAnalyzing || reanalyzingGameRef.current) return;
+      if (depth !== 14 && depth !== 18) return;
+      const trimmedUser = username.trim();
+      if (!trimmedUser || trimmedUser.toUpperCase() === DEFAULT_USERNAME) return;
+
+      const header = storedGames[gameId];
+      const rec =
+        header && 'pgn' in header
+          ? (header as StoredGameRecord)
+          : await getGameRecord(gameId);
+      if (!rec || !rec.pgn) {
+        setError({
+          title: 'Game not downloaded',
+          message: 'Open the game from the archive first so its PGN is on this device, then retry the upgrade.',
+        });
+        return;
+      }
+
+      // Same synthesis as runBatchAnalysis.parseRecord: rebuild the
+      // Chess.com raw shape from the stored record for parsing.
+      const playerSide = {
+        username: rec.username,
+        rating: rec.playerRating,
+        result: rec.result === 'win' ? 'win' : rec.result === 'draw' ? 'agreed' : 'resigned',
+      };
+      const oppSide = {
+        username: rec.opponent,
+        rating: rec.opponentRating,
+        result: rec.result === 'win' ? 'resigned' : rec.result === 'draw' ? 'agreed' : 'win',
+      };
+      const synthRaw: ChessComRawGame = {
+        url: rec.url,
+        pgn: rec.pgn,
+        end_time: rec.endTime,
+        time_class: rec.timeClass,
+        rules: 'chess',
+        eco: rec.ecoCode,
+        white: rec.playerColor === 'white' ? playerSide : oppSide,
+        black: rec.playerColor === 'black' ? playerSide : oppSide,
+      };
+      const parsed = parseGameForAnalysis(synthRaw, rec.username);
+      if (!parsed) {
+        setError({
+          title: 'Could not parse this game',
+          message: 'The stored PGN could not be parsed, so the upgrade did not run. The previous analysis is unchanged.',
+        });
+        return;
+      }
+      parsed.gameId = rec.gameId;
+
+      const controller = new AbortController();
+      reanalyzeControllerRef.current = controller;
+      reanalyzingGameRef.current = { gameId, depth };
+      setReanalyzingGame({ gameId, depth });
+      setError(null);
+      setProgress({
+        ...IDLE_PROGRESS,
+        phase: 'initializing_engine',
+        message: `Loading Stockfish to re-analyse vs ${rec.opponent} at d${depth}...`,
+        percent: 2,
+      });
+
+      try {
+        if (!engineRef.current) {
+          engineRef.current = new StockfishEngineWorker();
+        }
+        await engineRef.current.init();
+
+        let pendingFullEval: GameFullEvalRecord | null = null;
+        let lastProgressEmitMs = 0;
+        const result = await analyzeParsedGame(
+          parsed,
+          engineRef.current,
+          controller.signal,
+          {
+            onMoveProgress: (moveIndex, totalMovesInGame, san) => {
+              const now = Date.now();
+              if (
+                moveIndex !== 1 &&
+                moveIndex !== totalMovesInGame &&
+                now - lastProgressEmitMs < 150
+              ) {
+                return;
+              }
+              lastProgressEmitMs = now;
+              setProgress({
+                phase: 'analyzing',
+                message: `Re-analysing vs ${rec.opponent} at d${depth}: move ${moveIndex} of ${totalMovesInGame} (${san})`,
+                currentGameIndex: 1,
+                totalGames: 1,
+                currentGameOpponent: rec.opponent,
+                currentMoveIndex: moveIndex,
+                totalMovesInGame,
+                completedSteps: moveIndex - 1,
+                totalSteps: totalMovesInGame,
+                percent: Math.min(
+                  99,
+                  5 + ((moveIndex - 1) / Math.max(1, totalMovesInGame)) * 95,
+                ),
+                cachedCount: 0,
+              });
+            },
+            onFullEvalReady: (fullEval) => {
+              pendingFullEval = fullEval;
+            },
+          },
+          depth,
+        );
+
+        await saveAnalysisResult(result);
+        if (pendingFullEval) {
+          try {
+            await saveGameFullEval(pendingFullEval);
+            setFullEvalVersion((v) => v + 1);
+          } catch {
+            // Non-fatal if browser storage quota is nearly full
+          }
+        }
+        if (coachUser) {
+          pushOrQueue(
+            () => pushAnalysisToCloud(coachUser.uid, result),
+            () => queueAnalysisForSync(result),
+            () => {
+              knownCloudAnalysisIdsRef.current.add(safeDocId(result.gameId));
+              setCloudStatus((prev) => ({
+                ...prev,
+                cloudAnalysesCount: knownCloudAnalysisIdsRef.current.size,
+              }));
+              void saveKnownCloudCache(coachUser.uid);
+            },
+            true,
+          );
+        }
+
+        setGameResults((prev) =>
+          prev.map((g) => (g.gameId === result.gameId ? result : g)),
+        );
+        // The archive-search labels come from Supabase: force a re-search
+        // so this game flips to the new analysis without a reload.
+        setArchiveRefreshToken((t) => t + 1);
+        markActivity();
+        setProgress({
+          ...IDLE_PROGRESS,
+          phase: 'done',
+          message: `Re-analysed vs ${rec.opponent} at d${depth} — new flags and counts saved on this device and in Supabase.`,
+          totalGames: 1,
+          currentGameIndex: 1,
+          percent: 100,
+        });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setProgress((prev) => ({
+            ...prev,
+            phase: 'cancelled',
+            message: 'Re-analysis stopped; the previous analysis is unchanged.',
+          }));
+          return;
+        }
+        setError({
+          title: 'Re-analysis failed',
+          message: err instanceof Error ? err.message : 'Unexpected error.',
+        });
+        setProgress(IDLE_PROGRESS);
+      } finally {
+        reanalyzingGameRef.current = null;
+        setReanalyzingGame(null);
+        if (reanalyzeControllerRef.current === controller) {
+          reanalyzeControllerRef.current = null;
+        }
+      }
+    },
+    [coachUser, isAnalyzing, markActivity, pushOrQueue, saveKnownCloudCache, storedGames, username],
+  );
 
   // Totals are the source of truth; the in-memory maps only hold loaded pages.
   const unanalyzedArchivedCount = Math.max(0, totalGamesCount - totalAnalysesCount);
@@ -4641,6 +4832,8 @@ export default function App() {
                 explainErrors={explainErrors}
                 onExplainMove={(move) => void handleExplainMove(move)}
                 onAskAboutPosition={handleAskAboutPositionFromBoard}
+                onReanalyzeGame={(gameId, depth) => void handleReanalyzeGame(gameId, depth)}
+                reanalyzingGame={reanalyzingGame}
               />
             ) : (
               <>

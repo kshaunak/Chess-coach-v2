@@ -26,14 +26,15 @@ import {
 import { isMissedWinCp } from '../utils/moveNotation.ts';
 
 /**
- * Engine depth for routine game analysis. 14, not 12: the bundled
- * Stockfish 19 Lite WASM engine needs depth 14 to see a forced mate in 4
- * (verified on the Mosab_gamal position after 31...Qxd4+: depth 12 and 13
- * report cp 0, depth 14 reports mate -4). This also matches the Review
- * tab's full-review target depth (DEFAULT_FULL_REVIEW_DEPTH = 14), so a
- * freshly analysed game is no longer "not fully scored" on first view.
+ * Engine depth for routine (automatic/batch) game analysis. 12, not 14:
+ * batch speed matters more than the rare depth-12 blind spot (the bundled
+ * Stockfish 19 Lite WASM engine needs depth 14 to see a forced mate in 4 —
+ * verified on the Mosab_gamal position after 31...Qxd4+: depth 12 and 13
+ * report cp 0, depth 14 reports mate -4). A game can be upgraded to d14/d18
+ * on demand from Review, and the Review tab's on-view self-repair at depth
+ * 14 still catches a shallow flag when a game is opened.
  */
-export const ANALYSIS_DEPTH = 14;
+export const ANALYSIS_DEPTH = 12;
 export const MISTAKE_THRESHOLD_CP = 150;
 export const BLUNDER_THRESHOLD_CP = 300;
 export const ALREADY_LOST_THRESHOLD_CP = -800;
@@ -582,6 +583,7 @@ export async function analyzeParsedGame(
   engine: StockfishEngineWorker,
   signal?: AbortSignal,
   callbacks?: AnalyzeGameCallbacks,
+  depth: number = ANALYSIS_DEPTH,
 ): Promise<GameAnalysisResult> {
   await engine.newGame();
 
@@ -621,7 +623,7 @@ export async function analyzeParsedGame(
     );
 
     // 1. Evaluate position BEFORE my move (side to move = me -> already my perspective).
-    const beforeEval = await engine.evaluatePosition(move.fenBefore, ANALYSIS_DEPTH, signal);
+    const beforeEval = await engine.evaluatePosition(move.fenBefore, depth, signal);
     const evalBeforeCp = beforeEval.scoreCp;
     const beforeBestUci = beforeEval.bestMoveUci;
 
@@ -632,7 +634,7 @@ export async function analyzeParsedGame(
       bestMoveUci: beforeBestUci,
       bestMoveSan: beforeBestUci ? convertUciToSan(move.fenBefore, beforeBestUci) : null,
       pvSan: beforeEval.pvSan?.slice(0, 5) ?? [],
-      depth: beforeEval.depth ?? ANALYSIS_DEPTH,
+      depth: beforeEval.depth ?? depth,
     };
 
     if (peakEvalCp === undefined || evalBeforeCp > peakEvalCp) {
@@ -662,7 +664,7 @@ export async function analyzeParsedGame(
         bestMoveUci: null,
         bestMoveSan: null,
         pvSan: [],
-        depth: ANALYSIS_DEPTH,
+        depth: depth,
       };
     } else if (isBestMove) {
       evalAfterCp = evalBeforeCp;
@@ -695,10 +697,10 @@ export async function analyzeParsedGame(
         bestMoveUci: null,
         bestMoveSan: null,
         pvSan: beforeEval.pvSan?.slice(1, 5) ?? [],
-        depth: ANALYSIS_DEPTH,
+        depth: depth,
       };
     } else {
-      const afterEval = await engine.evaluatePosition(move.fenAfter, ANALYSIS_DEPTH, signal);
+      const afterEval = await engine.evaluatePosition(move.fenAfter, depth, signal);
       evalAfterCp = -afterEval.scoreCp;
       evalsByPly[move.ply] = {
         ply: move.ply,
@@ -707,7 +709,7 @@ export async function analyzeParsedGame(
         bestMoveUci: afterEval.bestMoveUci,
         bestMoveSan: afterEval.bestMoveUci ? convertUciToSan(move.fenAfter, afterEval.bestMoveUci) : null,
         pvSan: afterEval.pvSan?.slice(0, 5) ?? [],
-        depth: afterEval.depth ?? ANALYSIS_DEPTH,
+        depth: afterEval.depth ?? depth,
       };
     }
 
@@ -850,7 +852,7 @@ export async function analyzeParsedGame(
   if (!evalsByPly[0] && !signal?.aborted) {
     try {
       const startFen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
-      const startEval = await engine.evaluatePosition(startFen, ANALYSIS_DEPTH, signal);
+      const startEval = await engine.evaluatePosition(startFen, depth, signal);
       evalsByPly[0] = {
         ply: 0,
         scoreWhiteCp: Math.max(-MATE_CLAMP_CP, Math.min(MATE_CLAMP_CP, Math.round(startEval.scoreCp))),
@@ -858,7 +860,7 @@ export async function analyzeParsedGame(
         bestMoveUci: startEval.bestMoveUci,
         bestMoveSan: startEval.bestMoveUci ? convertUciToSan(startFen, startEval.bestMoveUci) : null,
         pvSan: startEval.pvSan?.slice(0, 5) ?? [],
-        depth: startEval.depth ?? ANALYSIS_DEPTH,
+        depth: startEval.depth ?? depth,
       };
     } catch {
       // Non-fatal if aborted or timed out
@@ -879,7 +881,7 @@ export async function analyzeParsedGame(
           bestMoveUci: null,
           bestMoveSan: null,
           pvSan: [],
-          depth: ANALYSIS_DEPTH,
+          depth: depth,
         };
       } else if (endChess.isGameOver()) {
         evalsByPly[game.lastPly.ply] = {
@@ -890,10 +892,10 @@ export async function analyzeParsedGame(
           bestMoveUci: null,
           bestMoveSan: null,
           pvSan: [],
-          depth: ANALYSIS_DEPTH,
+          depth: depth,
         };
       } else {
-        const endEval = await engine.evaluatePosition(game.lastPly.fenAfter, ANALYSIS_DEPTH, signal);
+        const endEval = await engine.evaluatePosition(game.lastPly.fenAfter, depth, signal);
         const whiteTurn = endChess.turn() === 'w';
         evalsByPly[game.lastPly.ply] = {
           ply: game.lastPly.ply,
@@ -905,7 +907,7 @@ export async function analyzeParsedGame(
           bestMoveUci: endEval.bestMoveUci,
           bestMoveSan: endEval.bestMoveUci ? convertUciToSan(game.lastPly.fenAfter, endEval.bestMoveUci) : null,
           pvSan: endEval.pvSan?.slice(0, 5) ?? [],
-          depth: endEval.depth ?? ANALYSIS_DEPTH,
+          depth: endEval.depth ?? depth,
         };
       }
     } catch {
@@ -916,7 +918,7 @@ export async function analyzeParsedGame(
   if (Object.keys(evalsByPly).length > 0) {
     callbacks?.onFullEvalReady?.({
       gameId: game.gameId,
-      depth: ANALYSIS_DEPTH,
+      depth: depth,
       totalPlies: totalPliesFinal,
       evalsByPly,
       updatedAt: Date.now(),
@@ -937,7 +939,7 @@ export async function analyzeParsedGame(
     result: game.result,
     opening: game.opening,
     ecoCode: game.ecoCode,
-    depth: ANALYSIS_DEPTH,
+    depth: depth,
     totalPlayerMoves: totalMoves,
     analyzedMoves,
     skippedMoves,

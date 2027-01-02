@@ -117,6 +117,14 @@ interface GameReviewPanelProps {
   explainErrors: Record<string, string>;
   onExplainMove: (move: EvaluatedMove) => void;
   onAskAboutPosition: (fen: string) => void;
+  /**
+   * Re-run the open game's stored analysis at a deeper depth (d14/d18),
+   * replacing the stored analysis on the device and in Supabase. New games
+   * are analysed at d12 automatically; this is the on-demand upgrade.
+   */
+  onReanalyzeGame?: (gameId: string, depth: number) => void;
+  /** Upgrade currently running (game + target depth), if any. */
+  reanalyzingGame?: { gameId: string; depth: number } | null;
 }
 
 const STARTING_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
@@ -426,6 +434,8 @@ export function GameReviewPanel({
   explainErrors,
   onExplainMove,
   onAskAboutPosition,
+  onReanalyzeGame,
+  reanalyzingGame = null,
 }: GameReviewPanelProps) {
   const [search, setSearch] = useState('');
   const [selectedGameId, setSelectedGameId] = useState<string | null>(
@@ -2364,6 +2374,54 @@ export function GameReviewPanel({
                     Chess.com
                   </a>
                 </div>
+
+                {/* Game analysis upgrade — re-run the stored analysis deeper.
+                    Separate from the Stockfish depth above: that depth is
+                    for the per-position Review scoring; this one replaces
+                    the stored batch analysis (flags, counts) on the device
+                    and in Supabase. */}
+                {selectedGame && onReanalyzeGame && (
+                  <div className="pt-2.5 mt-1 border-t border-[#3F3D39] space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[#C7C4BE] font-medium">Game analysis</span>
+                      <span className="text-[#A8A49E] font-mono tabular-nums">
+                        Analysed at d{selectedGame.depth ?? 12}
+                      </span>
+                    </div>
+                    {reanalyzingGame?.gameId === selectedGame.gameId ? (
+                      <p className="text-[11px] text-[#81B64C] inline-flex items-center gap-1.5">
+                        <Loader2 size={12} className="animate-spin" />
+                        Re-analysing at d{reanalyzingGame.depth}…
+                      </p>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {[14, 18]
+                          .filter((d) => d > (selectedGame.depth ?? 12))
+                          .map((d) => (
+                            <button
+                              key={d}
+                              type="button"
+                              disabled={isScoringGame || reanalyzingGame !== null}
+                              onClick={() => onReanalyzeGame(selectedGame.gameId, d)}
+                              title={`Re-run the stored analysis at depth ${d} (replaces the d${selectedGame.depth ?? 12} analysis on this device and in Supabase)`}
+                              className="h-8 px-3 inline-flex items-center gap-1.5 rounded-lg bg-[#3D3B37] text-[#E8E6E1] font-medium hover:bg-[#4B4945] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                            >
+                              Re-analyse at d{d}
+                            </button>
+                          ))}
+                        {(selectedGame.depth ?? 12) >= 18 && (
+                          <span className="text-[11px] text-[#A8A49E]">
+                            Already at the deepest analysis depth.
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    <p className="text-[10px] leading-relaxed text-[#8F8C86]">
+                      Replaces the stored analysis (flags, blunder/mistake counts) on this
+                      device and in Supabase. New games are analysed at d12 automatically.
+                    </p>
+                  </div>
+                )}
               </div>
             )}
 
