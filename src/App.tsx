@@ -115,6 +115,7 @@ import {
   getExplanationsForGames,
   getGameHeadersPage,
   getGameIds,
+  getGameFullEval,
   getGameRecord,
   getLastActivity,
   getLastSupabaseSyncAt,
@@ -235,6 +236,7 @@ import {
 } from './utils/soundEffects.ts';
 import { useWakeLock } from './utils/wakeLock.ts';
 import { enrichCloudFlaggedMove } from './utils/cloudMovePosition.ts';
+import { countFullEvalEntries, mergeFullEvalRecords } from './utils/fullEval.ts';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import type {
@@ -1604,6 +1606,52 @@ export default function App() {
   }, []);
 
   // Main analysis pipeline (fetches games, runs Stockfish depth 12, caches in IndexedDB, saves snapshot)
+  // Save a per-ply full-eval record and VERIFY it landed complete.
+  // The 2 Jan ArviiiiiRV game was analysed at d14 (flagged moves in
+  // Supabase, "Analysed at d14") yet Review showed "Scored 2/55": the
+  // stored eval record held only 2 entries. A bare saveGameFullEval in
+  // a swallowed try/catch can neither prove the record landed nor fill
+  // a hole, so every analysis path saves through here: merge with
+  // whatever is already stored (never shrink, never get shallower),
+  // re-read, and if the stored record is still short, retry once with
+  // the complete in-memory record. A genuine failure surfaces as a
+  // visible error instead of dropping silently.
+  const saveFullEvalVerified = useCallback(async (record: GameFullEvalRecord, label: string) => {
+    const want = record.totalPlies + 1;
+    const stored = await getGameFullEval(record.gameId).catch(() => null);
+    const merged = mergeFullEvalRecords(stored, record);
+    try {
+      await saveGameFullEval(merged);
+    } catch (err) {
+      setError({
+        title: 'Per-move evals not saved',
+        message: `The analysis for ${label} finished, but its per-move evals could not be saved on this device (${err instanceof Error ? err.message : 'storage error'}). Game Rating and move stats will be missing until the game is scored in Review.`,
+      });
+      setFullEvalVersion((v) => v + 1);
+      return;
+    }
+    const back = await getGameFullEval(record.gameId).catch(() => null);
+    if (countFullEvalEntries(back, record.totalPlies) >= want) {
+      setFullEvalVersion((v) => v + 1);
+      return;
+    }
+    // Stored record is short: retry once with the merged (complete) record.
+    try {
+      await saveGameFullEval(merged);
+    } catch {
+      // Fall through to the visible error below.
+    }
+    const back2 = await getGameFullEval(record.gameId).catch(() => null);
+    const got = countFullEvalEntries(back2, record.totalPlies);
+    if (got < want) {
+      setError({
+        title: 'Per-move evals incomplete',
+        message: `The analysis for ${label} saved only ${got} of ${want} per-move evals. Game Rating and move stats may be missing until the game is scored in Review.`,
+      });
+    }
+    setFullEvalVersion((v) => v + 1);
+  }, []);
+
   const handleAnalyze = useCallback(async (opts?: { openGameIdOnDone?: string }) => {
     if (isAnalyzing) return;
     setActiveTab('review');
@@ -1875,12 +1923,7 @@ export default function App() {
           );
         }
         if (pendingFullEval) {
-          try {
-            await saveGameFullEval(pendingFullEval);
-            setFullEvalVersion((v) => v + 1);
-          } catch {
-            // Non-fatal if browser storage quota is nearly full
-          }
+          await saveFullEvalVerified(pendingFullEval, `vs ${parsedGame.opponent}`);
         }
 
         if (controller.signal.aborted || abortControllerRef.current !== controller) {
@@ -2027,6 +2070,7 @@ export default function App() {
     isAnalyzing,
     markActivity,
     pushOrQueue,
+    saveFullEvalVerified,
     tags,
     thoughts,
     username,
@@ -2154,12 +2198,7 @@ export default function App() {
 
         await saveAnalysisResult(result);
         if (pendingFullEval) {
-          try {
-            await saveGameFullEval(pendingFullEval);
-            setFullEvalVersion((v) => v + 1);
-          } catch {
-            // Non-fatal if browser storage quota is nearly full
-          }
+          await saveFullEvalVerified(pendingFullEval, `vs ${rec.opponent}`);
         }
         if (coachUser) {
           pushOrQueue(
@@ -2214,7 +2253,7 @@ export default function App() {
         }
       }
     },
-    [coachUser, isAnalyzing, markActivity, pushOrQueue, saveKnownCloudCache, storedGames, username],
+    [coachUser, isAnalyzing, markActivity, pushOrQueue, saveFullEvalVerified, saveKnownCloudCache, storedGames, username],
   );
 
   // Totals are the source of truth; the in-memory maps only hold loaded pages.
@@ -2518,12 +2557,7 @@ export default function App() {
             await finishGame(async () => {
               await saveAnalysisResult(result);
               if (pendingFullEval) {
-                try {
-                  await saveGameFullEval(pendingFullEval);
-                  setFullEvalVersion((v) => v + 1);
-                } catch {
-                  // ignore
-                }
+                await saveFullEvalVerified(pendingFullEval, `vs ${parsed.opponent}`);
               }
               if (!mergedMap) return;
               mergedMap.set(result.gameId, result);
@@ -2609,7 +2643,7 @@ export default function App() {
         }
       }
     },
-    [batchWorkerChoice, coachUser, gameResults, markActivity, pushOrQueue],
+    [batchWorkerChoice, coachUser, gameResults, markActivity, pushOrQueue, saveFullEvalVerified],
   );
 
   // Analyze a configurable batch (100..1000 or all) of unanalyzed archived games from local IndexedDB
@@ -2889,12 +2923,7 @@ export default function App() {
         });
         await saveAnalysisResult(result);
         if (pendingFullEval) {
-          try {
-            await saveGameFullEval(pendingFullEval);
-            setFullEvalVersion((v) => v + 1);
-          } catch {
-            // Non-fatal if browser storage quota is nearly full
-          }
+          await saveFullEvalVerified(pendingFullEval, `vs ${rec.opponent}`);
         }
         if (coachUser) {
           pushOrQueue(
@@ -2957,6 +2986,7 @@ export default function App() {
       isAnalyzing,
       markActivity,
       pushOrQueue,
+      saveFullEvalVerified,
       saveKnownCloudCache,
     ],
   );
@@ -3139,12 +3169,7 @@ export default function App() {
 
       await saveAnalysisResult(result);
       if (pendingFullEval) {
-        try {
-          await saveGameFullEval(pendingFullEval);
-          setFullEvalVersion((v) => v + 1);
-        } catch {
-          // ignore
-        }
+        await saveFullEvalVerified(pendingFullEval, `vs ${rec.opponent}`);
       }
       if (coachUser) {
         pushOrQueue(
@@ -3206,6 +3231,7 @@ export default function App() {
     latestAutoGameId,
     markActivity,
     pushOrQueue,
+    saveFullEvalVerified,
     saveKnownCloudCache,
     storedGames,
   ]);

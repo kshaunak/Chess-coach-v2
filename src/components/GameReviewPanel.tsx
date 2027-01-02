@@ -71,6 +71,7 @@ import {
   computeTurningPoints,
   deriveHabitsToFix,
 } from '../services/coachLoop.ts';
+import { isFullEvalComplete, mergeFullEvalRecords, missingFullEvalPlies } from '../utils/fullEval.ts';
 import {
   confirmRushedCriticalMoves,
   findRushedCandidates,
@@ -462,6 +463,11 @@ export function GameReviewPanel({
   const [reviewDepth, setReviewDepth] = useState<number>(DEFAULT_FULL_REVIEW_DEPTH);
   const [fullEvalRecord, setFullEvalRecord] = useState<GameFullEvalRecord | null>(null);
   const [isScoringGame, setIsScoringGame] = useState(false);
+  // True once the stored full-eval record for the selected game has been
+  // read (even when there is no record). Gates the auto-repair and the
+  // background repair below: neither may run while the record is still
+  // loading, or a stale null state would clobber the stored record.
+  const [fullEvalLoaded, setFullEvalLoaded] = useState(false);
   const [scoringProgress, setScoringProgress] = useState<{ done: number; total: number } | null>(null);
   const [scoringError, setScoringError] = useState<string | null>(null);
   // Live scoring status: which position the engine is on right now, how
@@ -485,6 +491,10 @@ export function GameReviewPanel({
   // Dedicated Stockfish worker for this panel (terminated on unmount)
   const engineRef = useRef<StockfishEngineWorker | null>(null);
   const scoringAbortRef = useRef<AbortController | null>(null);
+  // Background repair of a missing/partial full-eval record (see the
+  // repair effect below). `done` marks a session that finished, was
+  // aborted, or gave up, so it is never retried in a loop for this game.
+  const evalRepairRef = useRef<{ gameId: string; controller: AbortController; done: boolean } | null>(null);
   const variationAbortRef = useRef<AbortController | null>(null);
   const [adhocLoading, setAdhocLoading] = useState(false);
   const [adhocError, setAdhocError] = useState<string | null>(null);
@@ -505,6 +515,8 @@ export function GameReviewPanel({
     return () => {
       scoringAbortRef.current?.abort();
       variationAbortRef.current?.abort();
+      evalRepairRef.current?.controller.abort();
+      evalRepairRef.current = null;
       engineRef.current?.terminate();
       engineRef.current = null;
     };
@@ -597,6 +609,9 @@ export function GameReviewPanel({
   useEffect(() => {
     scoringAbortRef.current?.abort();
     scoringAbortRef.current = null;
+    evalRepairRef.current?.controller.abort();
+    evalRepairRef.current = null;
+    setFullEvalLoaded(false);
     clearVariation();
     setIsScoringGame(false);
     setScoringProgress(null);
@@ -619,7 +634,9 @@ export function GameReviewPanel({
     if (!selectedGameId) return;
     let cancelled = false;
     void getGameFullEval(selectedGameId).then((rec) => {
-      if (!cancelled && rec) setFullEvalRecord(rec);
+      if (cancelled) return;
+      if (rec) setFullEvalRecord(rec);
+      setFullEvalLoaded(true);
     });
     return () => {
       cancelled = true;
@@ -631,7 +648,9 @@ export function GameReviewPanel({
     if (!selectedGameId || fullEvalVersion === 0) return;
     let cancelled = false;
     void getGameFullEval(selectedGameId).then((rec) => {
-      if (!cancelled) setFullEvalRecord(rec);
+      if (cancelled) return;
+      setFullEvalRecord(rec);
+      setFullEvalLoaded(true);
     });
     return () => {
       cancelled = true;
@@ -1552,6 +1571,9 @@ export function GameReviewPanel({
     const targetDepth = reviewDepth;
     const controller = new AbortController();
     scoringAbortRef.current = controller;
+    // Scoring owns the engine now: stop any background eval repair.
+    evalRepairRef.current?.controller.abort();
+    if (evalRepairRef.current) evalRepairRef.current.done = true;
 
     setIsScoringGame(true);
     setScoringError(null);
@@ -1574,8 +1596,15 @@ export function GameReviewPanel({
       return `${moveNo}${ply % 2 === 1 ? '.' : '...'} ${move.san}`;
     };
 
+    // Read the stored record fresh: the state copy can be stale if a
+    // background writer (analysis, repair) saved after this render.
+    const storedRec = await getGameFullEval(gameId).catch(() => null);
     const workingMap: Record<number, PositionEvalEntry> = {
-      ...(fullEvalRecord?.gameId === gameId ? fullEvalRecord.evalsByPly : {}),
+      ...(storedRec?.gameId === gameId
+        ? storedRec.evalsByPly
+        : fullEvalRecord?.gameId === gameId
+          ? fullEvalRecord.evalsByPly
+          : {}),
     };
 
     const positions: Array<{ ply: number; fen: string }> = [
@@ -1650,8 +1679,11 @@ export function GameReviewPanel({
         blackAccuracy: computeSideAccuracy(plies, workingMap, 'black'),
         updatedAt: Date.now(),
       };
-      setFullEvalRecord(finalRecord);
-      await saveGameFullEval(finalRecord);
+      // Merge with the stored record (re-read first): never shrink it.
+      const storedFinal = await getGameFullEval(gameId).catch(() => null);
+      const mergedFinal = mergeFullEvalRecords(storedFinal, finalRecord);
+      setFullEvalRecord(mergedFinal);
+      await saveGameFullEval(mergedFinal);
       if (stalledSkips > 0) {
         setScoringNotice(
           `Skipped ${stalledSkips} stalled position${stalledSkips === 1 ? '' : 's'} — tap “Finish scoring” to retry.`,
@@ -1669,7 +1701,11 @@ export function GameReviewPanel({
             blackAccuracy: computeSideAccuracy(plies, workingMap, 'black'),
             updatedAt: Date.now(),
           };
-          await saveGameFullEval(partial);
+          // Merge with the stored record (re-read first): a partial save
+          // must fill holes, never overwrite a complete record.
+          const storedPartial = await getGameFullEval(gameId).catch(() => null);
+          const mergedPartial = mergeFullEvalRecords(storedPartial, partial);
+          await saveGameFullEval(mergedPartial);
         }
       } else {
         setScoringError(
@@ -1686,8 +1722,16 @@ export function GameReviewPanel({
     }
   }, [evaluateSingleFen, fullEvalRecord, isScoringGame, plies, reviewDepth, selectedGame]);
 
-  const handleEvalCurrentPosition = useCallback(async () => {
+  const handleEvalCurrentPosition = useCallback(async (source?: 'auto' | 'manual') => {
     if (!selectedGame || adhocLoading || isScoringGame) return;
+    // The background eval repair owns the engine while it runs: an
+    // automatic (step-through) eval stands down, an explicit tap wins
+    // and stops the repair.
+    if (source === 'auto' && evalRepairRef.current && !evalRepairRef.current.done) return;
+    if (source !== 'auto') {
+      evalRepairRef.current?.controller.abort();
+      if (evalRepairRef.current) evalRepairRef.current.done = true;
+    }
     // A cached entry that is shallower than the target depth is stale and
     // must not be trusted: it can miss a forced mate entirely (the
     // Mosab_gamal position after 31...Qxd4+ scored 0.00 at depth 12 and
@@ -1714,8 +1758,13 @@ export function GameReviewPanel({
         blackAccuracy: computeSideAccuracy(plies, nextMap, 'black'),
         updatedAt: Date.now(),
       };
-      setFullEvalRecord(updatedRecord);
-      await saveGameFullEval(updatedRecord);
+      // Merge with the stored record (re-read first): a writer that
+      // started before the record finished loading must not overwrite a
+      // complete record with a one-entry one.
+      const stored = await getGameFullEval(selectedGame.gameId).catch(() => null);
+      const merged = mergeFullEvalRecords(stored, updatedRecord);
+      setFullEvalRecord(merged);
+      await saveGameFullEval(merged);
     } catch (err) {
       setAdhocError(
         err instanceof Error ? err.message : 'Could not evaluate position.',
@@ -1749,21 +1798,32 @@ export function GameReviewPanel({
     ) {
       return;
     }
+    // Never before the stored record has loaded: evalsByPly is empty
+    // while it loads, so an eval here would save a one-entry record
+    // over the complete one. Never while the background repair owns the
+    // engine, and never while the record is incomplete — the repair
+    // fills the missing positions; this only tops up a complete record.
+    if (!fullEvalLoaded) return;
+    if (evalRepairRef.current && !evalRepairRef.current.done) return;
+    if (!isFullEvalComplete(fullEvalRecord, plies.length)) return;
     const targetDepth = Math.max(12, reviewDepth);
     const entry = evalsByPly[currentPly];
     if (entry && (entry.depth ?? 0) >= targetDepth) return;
     const key = `${selectedGame.gameId}:${currentPly}`;
     if (autoEvalAttemptedRef.current === key) return;
     autoEvalAttemptedRef.current = key;
-    void handleEvalCurrentPosition();
+    void handleEvalCurrentPosition('auto');
   }, [
     adhocLoading,
     currentPly,
     evalsByPly,
+    fullEvalLoaded,
+    fullEvalRecord,
     handleEvalCurrentPosition,
     isExploringVariation,
     isRetryingMistake,
     isScoringGame,
+    plies.length,
     reviewDepth,
     selectedGame,
   ]);
@@ -1785,6 +1845,75 @@ export function GameReviewPanel({
     }
     handleJumpNextMistake();
   }, [activeFlaggedMove, handleJumpNextMistake]);
+
+  // Background repair of a missing or partial per-ply eval record.
+  // The analysis (d12 auto, d14/d18 upgrade) saves a full record, but a
+  // record can still arrive partial — the 2 Jan ArviiiiiRV game showed
+  // "Scored 2/55" although its d14 analysis ran fine. When a game is
+  // opened and its stored analysis exists but the eval record is missing
+  // or partial, fill the missing positions here, at the ANALYSIS depth
+  // for that game (selectedGame.depth, default d12) — never the review
+  // depth, never d18 unless the analysis itself was d18. This is not
+  // Review scoring: it shows no scoring UI and never touches the Score
+  // all / Finish / Upgrade buttons, which stay manual. It aborts the
+  // moment scoring starts, the user asks for a position, the game
+  // changes, or the panel unmounts. A session that ends with positions
+  // still missing (stall, abort) is not retried in a loop for this game;
+  // reopening the game resumes it.
+  useEffect(() => {
+    if (!selectedGame || plies.length === 0 || !fullEvalLoaded || isScoringGame) return;
+    const session = evalRepairRef.current;
+    if (session && session.gameId === selectedGame.gameId) return;
+    const missing = missingFullEvalPlies(fullEvalRecord, plies.length);
+    if (missing.length === 0) return;
+    const analysisDepth = selectedGame.depth ?? 12;
+    const controller = new AbortController();
+    evalRepairRef.current = { gameId: selectedGame.gameId, controller, done: false };
+    const gameId = selectedGame.gameId;
+    const fens = new Map<number, string>();
+    fens.set(0, STARTING_FEN);
+    for (const p of plies) fens.set(p.ply, p.fenAfter);
+    void (async () => {
+      let working: Record<number, PositionEvalEntry> = { ...(fullEvalRecord?.evalsByPly ?? {}) };
+      try {
+        for (const ply of missing) {
+          if (controller.signal.aborted || scoringAbortRef.current) break;
+          const existing = working[ply];
+          if (existing && (existing.depth ?? 0) >= analysisDepth) continue;
+          const fen = fens.get(ply);
+          if (!fen) continue;
+          let entry: PositionEvalEntry;
+          try {
+            entry = await withStallWatchdog(
+              evaluateSingleFen(fen, ply, analysisDepth, controller.signal),
+              SCORING_STALL_WATCHDOG_MS,
+            );
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') break;
+            continue; // stall/engine error on one position: leave it for manual scoring
+          }
+          working[ply] = entry;
+          const updated: GameFullEvalRecord = {
+            gameId,
+            depth: analysisDepth,
+            totalPlies: plies.length,
+            evalsByPly: { ...working },
+            whiteAccuracy: computeSideAccuracy(plies, working, 'white'),
+            blackAccuracy: computeSideAccuracy(plies, working, 'black'),
+            updatedAt: Date.now(),
+          };
+          const stored = await getGameFullEval(gameId).catch(() => null);
+          const merged = mergeFullEvalRecords(stored, updated);
+          working = { ...merged.evalsByPly };
+          await saveGameFullEval(merged);
+          setFullEvalRecord(merged);
+        }
+      } finally {
+        const s = evalRepairRef.current;
+        if (s && s.controller === controller) s.done = true;
+      }
+    })();
+  }, [selectedGame, fullEvalLoaded, fullEvalRecord, plies, isScoringGame, evaluateSingleFen]);
 
   const handleActionShow = useCallback(() => {
     setIsPlaying(false);
